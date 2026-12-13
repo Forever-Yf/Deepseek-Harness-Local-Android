@@ -1,0 +1,103 @@
+name: Verify released APK on Android 14
+on:
+  workflow_dispatch:
+  push:
+    branches: ["feat/dsh-0.3.0-rc.1"]
+    paths: [".github/workflows/verify-android-rc.yml"]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - name: Verify the public signed APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/v1.7.0-rc.1/dsh-android-v1.7.0-rc.1-x86_64-release.apk"
+          curl --retry 3 --retry-delay 5 -fsSL "$url" -o dsh.apk
+          echo "9e672a84dd0c663fb352bd7ae3e816cb320f45ef5ec93dce5682bd0ebbb7bd93  dsh.apk" | sha256sum -c
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$signer" verify --print-certs dsh.apk | grep -F 'certificate SHA-256 digest: 0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443'
+      - name: Launch a clean hardware-accelerated Android 14 emulator
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          if ! test -w /dev/kvm; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          image="system-images;android-34;google_apis;x86_64"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          for n in 1 2 3; do
+            if sdkmanager --install emulator platform-tools "$image" > "$RUNNER_TEMP/sdk.log" 2>&1; then break; fi
+            tail -c 480 "$RUNNER_TEMP/sdk.log"
+            sleep 5
+          done
+          avdmanager create avd -n dsh -k "$image" -f <<<no
+          nohup emulator @dsh -accel on -no-window -no-boot-anim -no-snapshot -no-audio -no-metrics -gpu swiftshader_indirect -memory 3072 -cores 2 > "$RUNNER_TEMP/emu.log" 2>&1 </dev/null &
+          for i in {1..85}; do
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
+            sleep 3
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 || { tail -20 "$RUNNER_TEMP/emu.log"; exit 1; }
+          adb shell wm size 720x1600
+          adb shell wm density 320
+          adb shell wm dismiss-keyguard
+          adb shell svc power stayon true
+          for k in transition_animation_scale window_animation_scale animator_duration_scale; do adb shell settings put global "$k" 0; done
+          adb shell dumpsys webviewupdate | grep 'Current WebView package'
+      - name: Install the APK and complete onboarding with the defaults
+        run: |
+          set -euo pipefail
+          adb install -r dsh.apk
+          adb logcat -c
+          adb shell am start -W -n app.dsh.mobile/.MainActivity
+          python3 - <<'PY'
+          import subprocess as sp, re, time, xml.etree.ElementTree as ET
+          def adb(*a):return sp.check_output(["adb",*a],text=True,timeout=25)
+          for i in range(16):
+              time.sleep(2)
+              top=adb('shell','dumpsys','activity','activities')
+              line=next((s for s in top.splitlines() if 'mResumedActivity:' in s or 'topResumedActivity=' in s),'')
+              if '.MainActivity' in line and i>0:break
+              if 'OnboardingActivity' not in line:
+                  print("Waiting for onboarding", i, line[:120],flush=True)
+                  continue
+              xml=adb("exec-out","uiautomator","dump","/dev/tty")
+              target=None
+              if '<hierarchy' in xml and '</hierarchy>' in xml:
+                  root=ET.fromstring(xml[xml.index('<hierarchy'):xml.index('</hierarchy>')+12])
+                  target=next((e for e in root.iter('node') if e.get('resource-id','').endswith(':id/btnNext')),None)
+              x,y=535,1470
+              if target is not None:
+                  a,b,c,d=map(int,re.findall('[0-9]+',target.attrib['bounds']))
+                  x,y=(a+c)//2,(b+d)//2
+              print("Onboarding, default next", i,x,y,flush=True)
+              adb('shell','input','tap',str(x),str(y))
+          PY
+      - name: Check runtime, HTTP listener and WebView
+        run: |
+          set -euo pipefail
+          adb forward tcp:13080 tcp:3080
+          for i in {1..55}; do
+            adb logcat -d > "$RUNNER_TEMP/boot.log"
+            if curl -so /dev/null --max-time 4 http://127.0.0.1:13080/; then break; fi
+            sleep 3
+          done
+          sleep 16
+          adb logcat -d > "$RUNNER_TEMP/boot.log"
+          grep -E 'RuntimeInstaller.*(installing runtime|unzip:|runtime installed|runtime confirmed healthy)|Renderer process .*crash detected|render process gone|FATAL EXCEPTION|Process: app.dsh.mobile|EngineSupervisor.*boot step' "$RUNNER_TEMP/boot.log" | sed -E 's#https?://[^ ]+#<url>#g' | cut -c1-185 | tail -45 || true
+          adb shell dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -4 || true
+          adb shell pidof app.dsh.mobile
+          code=$(curl --max-time 12 -so /dev/null -w "%{http_code}" http://127.0.0.1:13080/ || true)
+          echo "DSH local HTTP status $code"
+          adb exec-out uiautomator dump /dev/tty > "$RUNNER_TEMP/ui.xml" || true
+          python3 -c 'import sys; s=open(sys.argv[1]).read(); print("WebView elements:",s.count("android.webkit.WebView"),"UI nodes:",s.count("<node "))' "$RUNNER_TEMP/ui.xml"
+          grep -qE 'runtime confirmed healthy|runtime installed|already installed' "$RUNNER_TEMP/boot.log"
+          [[ "$code" =~ ^[234][0-9][0-9]$ ]]
+          if grep -qE 'render process gone: crashed=true|Process: app.dsh.mobile,' "$RUNNER_TEMP/boot.log"; then exit 1; fi
+      - if: always()
+        run: adb emu kill || true
