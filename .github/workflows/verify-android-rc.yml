@@ -36,9 +36,33 @@ jobs:
             tail -c 480 "$RUNNER_TEMP/sdk.log"
             sleep 5
           done
-          avdmanager create avd -n dsh -k "$image" -f <<<no
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME/dsh.avd"
+          printf 'avd.ini.encoding=UTF-8\npath=%s/dsh.avd\ntarget=android-34\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/dsh.ini"
+          cat > "$ANDROID_AVD_HOME/dsh.avd/config.ini" <<'AVD'
+          AvdId=dsh
+          abi.type=x86_64
+          hw.cpu.arch=x86_64
+          image.sysdir.1=system-images/android-34/google_apis/x86_64/
+          tag.id=google_apis
+          hw.lcd.width=720
+          hw.lcd.height=1600
+          hw.lcd.density=320
+          hw.ramSize=3072
+          disk.dataPartition.size=6G
+          hw.gpu.enabled=yes
+          hw.gpu.mode=swiftshader_indirect
+          hw.keyboard=yes
+          showDeviceFrame=no
+          AVD
+          test -f "$ANDROID_HOME/system-images/android-34/google_apis/x86_64/system.img"
+          emulator -list-avds | grep -x dsh
+          adb start-server
           nohup emulator @dsh -accel on -no-window -no-boot-anim -no-snapshot -no-audio -no-metrics -gpu swiftshader_indirect -memory 3072 -cores 2 > "$RUNNER_TEMP/emu.log" 2>&1 </dev/null &
+          emulator_pid=$!
           for i in {1..85}; do
+            kill -0 "$emulator_pid" 2>/dev/null || { tail -25 "$RUNNER_TEMP/emu.log"; exit 1; }
             if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
             sleep 3
           done
@@ -100,4 +124,4 @@ jobs:
           [[ "$code" =~ ^[234][0-9][0-9]$ ]]
           if grep -qE 'render process gone: crashed=true|Process: app.dsh.mobile,' "$RUNNER_TEMP/boot.log"; then exit 1; fi
       - if: always()
-        run: adb emu kill || true
+        run: "$ANDROID_HOME/platform-tools/adb emu kill || true"
