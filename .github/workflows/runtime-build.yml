@@ -480,3 +480,37 @@ jobs:
                 "${API_BASE_URL}/releases/assets/${asset_id}" >/dev/null
             fi
           done <<< "$ASSETS"
+
+  # 仅本 fork 的显式 RC 发布提交。滚动运行时发布并通过校验后，交给原有
+  # tag 流程签名和发布。GITHUB_TOKEN 创建的 tag 不会递归触发 push 工作流。
+  tag-candidate:
+    needs: [decide, publish]
+    if: >-
+      github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' &&
+      vars.ENABLE_CI_IN_FORK == 'true' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.event.head_commit.message == 'release: v1.7.0-rc.1' &&
+      needs.decide.outputs.dsh_version == '0.3.0-rc.1'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tag the verified Android candidate and run the signed build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v1.7.0-rc.1
+        run: |
+          set -euo pipefail
+          V=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          test "$TAG" = "v$V"
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          if ! gh api "$repo/git/ref/tags/$TAG" --silent 2>/dev/null; then
+            gh api -X POST "$repo/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+          fi
+          test "$(gh api "$repo/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA"
+          gh api -X POST "$repo/actions/workflows/android-build.yml/dispatches" -f ref="$TAG"

@@ -184,6 +184,10 @@ PLUGIN_REF="${HARDSSH_VERSION:-}"
     echo "> ⚠️ 自动构建（\`main\` @ \`${SHORT}\`），未经过正式版本验证。"
     echo ""
   fi
+  if [ "$MODE" = "tag" ] && [ -f "docs/releases/$TAG.md" ]; then
+    cat "docs/releases/$TAG.md"
+    echo ""
+  fi
   echo "## 版本信息"
   echo ""
   echo "| 项目 | 值 |"
