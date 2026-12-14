@@ -41,10 +41,10 @@ env:
   # 这里只影响步骤内 date 等本地时间，发布说明脚本用的是 date -u，不受影响）。
   TZ: Asia/Shanghai
   # 内置 SSH 远程工作区插件（@xiaopb/dsh-hardssh）：不再从源码构建，
-  # 也不再塞进 runtime.zip。构建时解析 npm 最新版本，从上游 Release 取 tgz
+  # 也不再塞进 runtime.zip。构建时解析 npm 指定版本，从上游 Release 取 tgz
   # （与 npm 包同 integrity），组装成 APK 的 assets/hardssh/ 内置副本。
-  # 升级插件 = 让上游发版；需要钉死时在仓库 Variables 设置 HARDSSH_VERSION。
-  HARDSSH_VERSION: latest
+  # 使用已验证过 Cordis 兼容补丁的版本，升级时同步复查设置监听逻辑。
+  HARDSSH_VERSION: "0.2.13"
   # 内置「用户态插件」（@xiaopb/dsh-mobile-layout）：tgz 原样随 APK 分发，
   # App 首启用 `dsh plugin --profile web add <tgz>` 装进 profile，之后由 WebUI
   # 插件管理页接管（可开关/升级/卸载）。
@@ -78,11 +78,17 @@ jobs:
   # ---------------------------------------------------------------------------
   # 内置 SSH 远程工作区插件（@xiaopb/dsh-hardssh）
   #
-  # 设计约束（v1.4.20）：插件源码/发布包都不进入本仓库；CI 解析 npm 最新版本，
+  # 设计约束（v1.4.20）：插件源码/发布包都不进入本仓库；CI 解析 npm 指定版本，
   # 从上游 Release 取 tgz 并校验 npm integrity，组装成 APK 内置目录。
   # 纯 JS 包（ssh2/ws），与 ABI 无关，只构建一次，两个架构复用。
   # ---------------------------------------------------------------------------
+  # main's explicit RC commit dispatches the exact same SHA as a tag below.
+  # Build the signed APK matrix once, from that tag, after runtime verification.
   build-hardssh:
+    if: >-
+      github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
+      github.event_name != 'push' || github.ref != 'refs/heads/main' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.2'
     runs-on: ubuntu-24.04
     steps:
       - name: 校验 tag 格式（正式版 v1.2.3 / 试发行 v1.2.3-beta）
@@ -107,7 +113,7 @@ jobs:
 
       - name: 组装内置 SSH 插件（上游 Release tgz）
         env:
-          HARDSSH_VERSION: ${{ vars.HARDSSH_VERSION }}
+          HARDSSH_VERSION: ${{ vars.HARDSSH_VERSION || env.HARDSSH_VERSION }}
         run: |
           chmod +x scripts/pack-hardssh.sh
           ./scripts/pack-hardssh.sh dist
@@ -133,6 +139,10 @@ jobs:
   # + app/build.gradle.kts 的 bundledProfilePlugins 加一行。
   # ---------------------------------------------------------------------------
   pack-profile-plugins:
+    if: >-
+      github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
+      github.event_name != 'push' || github.ref != 'refs/heads/main' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.2'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -179,6 +189,10 @@ jobs:
   # 三级产物统一过下面的「运行时命令闭包」校验，安全网保持不变。
   # ---------------------------------------------------------------------------
   fetch-runtime:
+    if: >-
+      github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
+      github.event_name != 'push' || github.ref != 'refs/heads/main' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.2'
     strategy:
       fail-fast: false
       matrix:
@@ -283,6 +297,10 @@ jobs:
   # （MemoryStore/MemoryIndex 的断言只借它当编译期签名，运行时绝不碰 IO）。
   # ---------------------------------------------------------------------------
   jvm-behaviour:
+    if: >-
+      github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
+      github.event_name != 'push' || github.ref != 'refs/heads/main' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.2'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -1300,7 +1318,11 @@ jobs:
   build-monitor:
     name: Build monitor (Zusammenfassung)
     needs: [build-hardssh, fetch-runtime, build-apk, verify-startup, publish-preview, publish-edge, publish-release]
-    if: always()
+    if: >-
+      always() && (
+      github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
+      github.event_name != 'push' || github.ref != 'refs/heads/main' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.2')
     runs-on: ubuntu-24.04
     steps:
       - name: Ergebnis-Tabelle
@@ -1312,13 +1334,14 @@ jobs:
             echo "| build-hardssh (npm ${{ env.HARDSSH_VERSION }}) | ${{ needs.build-hardssh.result }} |"
             echo "| fetch-runtime (aarch64 + x86_64) | ${{ needs.fetch-runtime.result }} |"
             echo "| build-apk (arm64-v8a + x86_64) | ${{ needs.build-apk.result }} |"
+            echo "| verify-startup (Android 15) | ${{ needs.verify-startup.result }} |"
             echo "| publish-preview (每日定时) | ${{ needs.publish-preview.result }} |"
             echo "| publish-release (tag v*) | ${{ needs.publish-release.result }} |"
             echo "| publish-edge (push main) | ${{ needs.publish-edge.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Fehlschlag durchstellen
-        if: needs.build-hardssh.result != 'success' || needs.fetch-runtime.result != 'success' || needs.build-apk.result != 'success' || needs.publish-preview.result == 'failure' || needs.publish-release.result == 'failure' || needs.publish-edge.result == 'failure'
+        if: needs.build-hardssh.result != 'success' || needs.fetch-runtime.result != 'success' || needs.build-apk.result != 'success' || needs.verify-startup.result == 'failure' || needs.publish-preview.result == 'failure' || needs.publish-release.result == 'failure' || needs.publish-edge.result == 'failure'
         run: |
           echo "::error::Build leg failed (hardssh=${{ needs.build-hardssh.result }}, fetch-runtime=${{ needs.fetch-runtime.result }}, build-apk=${{ needs.build-apk.result }}, publish-release=${{ needs.publish-release.result }}, publish-edge=${{ needs.publish-edge.result }})"
           exit 1

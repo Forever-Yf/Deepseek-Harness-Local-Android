@@ -39,6 +39,10 @@ on:
         description: "跳过资产/指纹检查，强制重建"
         type: boolean
         default: false
+      release_candidate:
+        description: "校验并发布 Android v1.7.0-rc.2（仅限本 fork 的 main 分支）"
+        type: boolean
+        default: false
   push:
     branches: ["**"]
     paths:
@@ -481,15 +485,19 @@ jobs:
             fi
           done <<< "$ASSETS"
 
-  # 仅本 fork 的显式 RC 发布提交。滚动运行时发布并通过校验后，交给原有
+  # 仅本 fork 的显式 RC 发布提交或手动勾选发布。复用或发布的运行时通过校验后，交给原有
   # tag 流程签名和发布。GITHUB_TOKEN 创建的 tag 不会递归触发 push 工作流。
   tag-candidate:
     needs: [decide, publish]
     if: >-
+      !cancelled() && needs.decide.result == 'success' &&
+      (needs.publish.result == 'success' ||
+       (needs.decide.outputs.build == 'false' && needs.publish.result == 'skipped')) &&
       github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' &&
       vars.ENABLE_CI_IN_FORK == 'true' &&
-      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      github.event.head_commit.message == 'release: v1.7.0-rc.2' &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && github.event.head_commit.message == 'release: v1.7.0-rc.2') ||
+       (github.event_name == 'workflow_dispatch' && inputs.release_candidate == true)) &&
       needs.decide.outputs.dsh_version == '0.3.0-rc.1'
     runs-on: ubuntu-24.04
     permissions:
@@ -503,10 +511,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: v1.7.0-rc.2
+          EXPECTED_SHA: ${{ needs.decide.outputs.scripts_sha }}
+          EXPECTED_DSH: ${{ needs.decide.outputs.dsh_version }}
         run: |
           set -euo pipefail
           V=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
           test "$TAG" = "v$V"
+          gh release download runtime --pattern runtime-inputs.json --dir "$RUNNER_TEMP"
+          jq -e --arg sha "$EXPECTED_SHA" --arg ver "$EXPECTED_DSH" \
+            '.scriptsSha256 == $sha and .dshVersion == $ver' "$RUNNER_TEMP/runtime-inputs.json"
           repo="repos/$GITHUB_REPOSITORY"
           test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
           if ! gh api "$repo/git/ref/tags/$TAG" --silent 2>/dev/null; then
