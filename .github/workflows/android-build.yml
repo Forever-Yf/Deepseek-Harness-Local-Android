@@ -910,7 +910,7 @@ jobs:
     needs: [build-apk]
     if: >-
       github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' &&
-      startsWith(github.ref, 'refs/tags/v')
+      (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/test/android-startup-rc2')
     runs-on: ubuntu-24.04
     timeout-minutes: 21
     permissions:
