@@ -53,7 +53,7 @@ env:
   # 出问题时无法复现。升级版本 = 改这一行（顺手看上游 README 的兼容表）。
   # 仍需临时覆盖时，仓库 Variables 里的 MOBILE_LAYOUT_VERSION 优先级更高。
   #
-  # 与 vendor/mobile-layout 和 DSH 0.3.0-rc.1 兼容性测试所用版本一致。
+  # 与 vendor/mobile-layout 和 DSH 0.3.0-rc.2 兼容性测试所用版本一致。
   MOBILE_LAYOUT_VERSION: "0.4.12"
   # update: 2026-11-12 —— solution-explorer 原先没有默认值，matrix 里只有
   # version_var 名，pack-profile-plugin.sh 的 ${!VERSION_VAR:-latest} 就会退回 latest。
@@ -82,13 +82,13 @@ jobs:
   # 从上游 Release 取 tgz 并校验 npm integrity，组装成 APK 内置目录。
   # 纯 JS 包（ssh2/ws），与 ABI 无关，只构建一次，两个架构复用。
   # ---------------------------------------------------------------------------
-  # main's explicit RC commit dispatches the exact same SHA as a tag below.
+  # The release branch's explicit RC commit dispatches the exact same SHA as a tag below.
   # Build the signed APK matrix once, from that tag, after runtime verification.
   build-hardssh:
     if: >-
       github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
-      github.event_name != 'push' || github.ref != 'refs/heads/main' ||
-      github.event.head_commit.message != 'release: v1.7.0-rc.2'
+      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.3' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.3'
     runs-on: ubuntu-24.04
     steps:
       - name: 校验 tag 格式（正式版 v1.2.3 / 试发行 v1.2.3-beta）
@@ -141,8 +141,8 @@ jobs:
   pack-profile-plugins:
     if: >-
       github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
-      github.event_name != 'push' || github.ref != 'refs/heads/main' ||
-      github.event.head_commit.message != 'release: v1.7.0-rc.2'
+      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.3' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.3'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -191,8 +191,11 @@ jobs:
   fetch-runtime:
     if: >-
       github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
-      github.event_name != 'push' || github.ref != 'refs/heads/main' ||
-      github.event.head_commit.message != 'release: v1.7.0-rc.2'
+      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.3' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.3'
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -210,6 +213,7 @@ jobs:
           node-version: "24.24.0"
 
       - name: 安装兜底构建依赖
+        if: github.ref_type != 'tag'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq apt dpkg-dev zip unzip
@@ -224,6 +228,25 @@ jobs:
           FP: ${{ steps.fp.outputs.sha }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" = "refs/tags/v1.7.0-rc.3" ]; then
+            # 使用与模拟器测试完全相同的 ZIP。构建产物过期后只允许同一版本同一哈希的归档。
+            abi="${{ matrix.abi }}"
+            lock="docs/releases/$GITHUB_REF_NAME.json"
+            test "$(jq -r .scriptsSha256 "$lock")" = "$FP"
+            digest=$(jq -er --arg abi "$abi" '.sha256[$abi]' "$lock")
+            if ! gh run download "$(jq -r .run "$lock")" -n "runtime-$abi" -D staged; then
+              gh release download "$GITHUB_REF_NAME" -p "runtime-$abi.zip" -O runtime.zip
+            else
+              mv staged/runtime.zip runtime.zip
+            fi
+            echo "$digest  runtime.zip" | sha256sum -c -
+            python3 scripts/make-runtime-meta.py runtime.zip runtime-meta.json
+            jq -e --arg abi "$abi" '.abi == $abi and .engineVersion == "0.3.0-rc.2"' runtime-meta.json
+            unzip -q runtime.zip -d validated
+            node scripts/verify-engine-android.mjs validated 0.3.0-rc.2
+            exit 0
+          fi
           chmod +x scripts/fetch-runtime.sh scripts/build-runtime.sh scripts/collect-termux-runtime.sh
           # 把加载到手的包与「当前仓库的运行时脚本」对一下指纹：不一致说明 prerelease
           # 还是旧补丁产物，此时应当先重建运行时，而不是拿旧包去撞打包门禁。
@@ -299,8 +322,8 @@ jobs:
   jvm-behaviour:
     if: >-
       github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
-      github.event_name != 'push' || github.ref != 'refs/heads/main' ||
-      github.event.head_commit.message != 'release: v1.7.0-rc.2'
+      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.3' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.3'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -780,6 +803,10 @@ jobs:
           ACTUAL=$("$APKSIGNER" verify --print-certs "$APK" \
             | sed -n 's/^.*certificate SHA-256 digest: //p' | head -1 | tr -d '[:space:]:' | tr 'A-Z' 'a-z')
           EXPECTED=$(printf '%s' "${{ vars.RELEASE_CERT_SHA256 }}" | tr -d ':' | tr 'A-Z' 'a-z')
+          if [ "$GITHUB_REF" = "refs/tags/v1.7.0-rc.3" ]; then
+            # Match the certificate from the previous signed ARM64 release.
+            test "$ACTUAL" = "0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443"
+          fi
           if [ -n "$EXPECTED" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
             echo "::error::release certificate mismatch: expected $EXPECTED, got $ACTUAL"
             exit 1
@@ -949,6 +976,13 @@ jobs:
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
           "$signer" verify --print-certs "$apk"
           echo "APK_UNDER_TEST=$apk" >> "$GITHUB_ENV"
+      - name: Verify the previous signed build for an in-place upgrade test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download v1.7.0-rc.2 -p dsh-android-v1.7.0-rc.2-x86_64-release.apk -O previous.apk
+          echo '3ec0a739e5c2accb6a8bcc6f12e099ec2b8cb89a6482b8e22eb1fcb2204c96b9  previous.apk' | sha256sum -c -
       - name: Launch a clean hardware-accelerated Android 15 emulator
         run: |
           set -euo pipefail
@@ -1002,25 +1036,38 @@ jobs:
           for k in transition_animation_scale window_animation_scale animator_duration_scale; do adb shell settings put global "$k" 0; done
           adb shell dumpsys webviewupdate | grep 'Current WebView package'
       - name: Verify workspace, health, occupied ports, and restarts
-        run: python3 -u scripts/test-android-startup.py "$APK_UNDER_TEST"
+        run: python3 -u scripts/test-android-startup.py "$APK_UNDER_TEST" previous.apk
 
   publish-release:
     if: >-
       !cancelled() &&
-      (github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' || needs.verify-startup.result == 'success') &&
+      (github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' || (needs.verify-startup.result == 'success' && needs.jvm-behaviour.result == 'success')) &&
       (github.repository == 'Soodok/Deepseek-Harness-Local-Android' ||
        vars.ENABLE_CI_IN_FORK == 'true')
       && startsWith(github.ref, 'refs/tags/v')
       && needs.build-apk.result == 'success'
-    needs: [build-apk, verify-startup]
+    needs: [build-apk, verify-startup, jvm-behaviour]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           fetch-tags: true
+
+      - name: Require successful clean-install tests on the pinned build
+        if: github.ref == 'refs/tags/v1.7.0-rc.3'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          lock="docs/releases/$GITHUB_REF_NAME.json"
+          run=$(jq -er .run "$lock")
+          commit=$(jq -er .commit "$lock")
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e --arg commit "$commit" \
+            '.head_sha == $commit and .conclusion == "success" and .event == "push"'
 
       - name: 校验 tag 与 versionName 一致
         id: ver
@@ -1224,7 +1271,7 @@ jobs:
        vars.ENABLE_CI_IN_FORK == 'true')
       && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main'
-      && github.event.head_commit.message != 'release: v1.7.0-rc.2'
+      && github.event.head_commit.message != 'release: v1.7.0-rc.3'
       && needs.build-apk.result == 'success'
     needs: [build-apk]
     runs-on: ubuntu-24.04
@@ -1321,8 +1368,8 @@ jobs:
     if: >-
       always() && (
       github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
-      github.event_name != 'push' || github.ref != 'refs/heads/main' ||
-      github.event.head_commit.message != 'release: v1.7.0-rc.2')
+      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.3' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.3')
     runs-on: ubuntu-24.04
     steps:
       - name: Ergebnis-Tabelle
