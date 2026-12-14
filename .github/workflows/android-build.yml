@@ -905,13 +905,96 @@ jobs:
   # 前置：仓库 Secrets 已配置 RELEASE_*（见 docs/RELEASE.md）；build-apk 里 tag
   # 构建会强制要求签名材料，缺失即失败，不会产出「看起来能发」的 unsigned 包。
   # ---------------------------------------------------------------------------
+  # Verify the full signed APK on a clean emulator before publishing this fork's release.
+  verify-startup:
+    needs: [build-apk]
+    if: >-
+      github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' &&
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 21
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsh-android-apk-x86_64-full
+          path: candidate
+      - name: Verify the signed release build
+        run: |
+          set -euo pipefail
+          apk=$(find candidate -name '*-release.apk' -print -quit)
+          test -f "$apk"
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$signer" verify --print-certs "$apk"
+          echo "APK_UNDER_TEST=$apk" >> "$GITHUB_ENV"
+      - name: Launch a clean hardware-accelerated Android 15 emulator
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          if ! test -w /dev/kvm; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          image="system-images;android-35;google_apis;x86_64"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          for n in 1 2 3; do
+            if sdkmanager --install emulator platform-tools "$image" > "$RUNNER_TEMP/sdk.log" 2>&1; then break; fi
+            tail -c 480 "$RUNNER_TEMP/sdk.log"
+            sleep 5
+          done
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME/dsh.avd"
+          printf 'avd.ini.encoding=UTF-8\npath=%s/dsh.avd\ntarget=android-35\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/dsh.ini"
+          cat > "$ANDROID_AVD_HOME/dsh.avd/config.ini" <<'AVD'
+          AvdId=dsh
+          abi.type=x86_64
+          hw.cpu.arch=x86_64
+          image.sysdir.1=system-images/android-35/google_apis/x86_64/
+          tag.id=google_apis
+          hw.lcd.width=720
+          hw.lcd.height=1600
+          hw.lcd.density=320
+          hw.ramSize=3072
+          disk.dataPartition.size=6G
+          hw.gpu.enabled=yes
+          hw.gpu.mode=swiftshader_indirect
+          hw.keyboard=yes
+          showDeviceFrame=no
+          AVD
+          test -f "$ANDROID_HOME/system-images/android-35/google_apis/x86_64/system.img"
+          emulator -list-avds | grep -x dsh
+          adb start-server
+          nohup emulator @dsh -accel on -no-window -no-boot-anim -no-snapshot -no-audio -no-metrics -gpu swiftshader_indirect -memory 3072 -cores 2 > "$RUNNER_TEMP/emu.log" 2>&1 </dev/null &
+          emulator_pid=$!
+          for i in {1..85}; do
+            kill -0 "$emulator_pid" 2>/dev/null || { tail -25 "$RUNNER_TEMP/emu.log"; exit 1; }
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
+            sleep 3
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 || { tail -20 "$RUNNER_TEMP/emu.log"; exit 1; }
+          adb shell wm size 720x1600
+          adb shell wm density 320
+          adb shell wm dismiss-keyguard
+          adb shell svc power stayon true
+          for k in transition_animation_scale window_animation_scale animator_duration_scale; do adb shell settings put global "$k" 0; done
+          adb shell dumpsys webviewupdate | grep 'Current WebView package'
+      - name: Verify workspace, health, occupied ports, and restarts
+        run: python3 -u scripts/test-android-startup.py "$APK_UNDER_TEST"
+
   publish-release:
     if: >-
+      !cancelled() &&
+      (github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' || needs.verify-startup.result == 'success') &&
       (github.repository == 'Soodok/Deepseek-Harness-Local-Android' ||
        vars.ENABLE_CI_IN_FORK == 'true')
       && startsWith(github.ref, 'refs/tags/v')
       && needs.build-apk.result == 'success'
-    needs: [build-apk]
+    needs: [build-apk, verify-startup]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -1123,6 +1206,7 @@ jobs:
        vars.ENABLE_CI_IN_FORK == 'true')
       && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main'
+      && github.event.head_commit.message != 'release: v1.7.0-rc.2'
       && needs.build-apk.result == 'success'
     needs: [build-apk]
     runs-on: ubuntu-24.04
@@ -1215,7 +1299,7 @@ jobs:
   # ---------------------------------------------------------------------------
   build-monitor:
     name: Build monitor (Zusammenfassung)
-    needs: [build-hardssh, fetch-runtime, build-apk, publish-preview, publish-edge, publish-release]
+    needs: [build-hardssh, fetch-runtime, build-apk, verify-startup, publish-preview, publish-edge, publish-release]
     if: always()
     runs-on: ubuntu-24.04
     steps:

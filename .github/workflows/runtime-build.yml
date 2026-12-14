@@ -489,7 +489,7 @@ jobs:
       github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' &&
       vars.ENABLE_CI_IN_FORK == 'true' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      github.event.head_commit.message == 'release: v1.7.0-rc.1' &&
+      github.event.head_commit.message == 'release: v1.7.0-rc.2' &&
       needs.decide.outputs.dsh_version == '0.3.0-rc.1'
     runs-on: ubuntu-24.04
     permissions:
@@ -502,7 +502,7 @@ jobs:
       - name: Tag the verified Android candidate and run the signed build
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v1.7.0-rc.1
+          TAG: v1.7.0-rc.2
         run: |
           set -euo pipefail
           V=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
