@@ -43,7 +43,7 @@ env:
   # 内置 SSH 远程工作区插件（@xiaopb/dsh-hardssh）：不再从源码构建，
   # 也不再塞进 runtime.zip。构建时解析 npm 指定版本，从上游 Release 取 tgz
   # （与 npm 包同 integrity），组装成 APK 的 assets/hardssh/ 内置副本。
-  # 使用已验证过 Cordis 兼容补丁的版本，升级时同步复查设置监听逻辑。
+  # 固定已验证过 Cordis 兼容补丁的版本。升级时需复查设置监听逻辑。
   HARDSSH_VERSION: "0.2.13"
   # 内置「用户态插件」（@xiaopb/dsh-mobile-layout）：tgz 原样随 APK 分发，
   # App 首启用 `dsh plugin --profile web add <tgz>` 装进 profile，之后由 WebUI
@@ -53,7 +53,7 @@ env:
   # 出问题时无法复现。升级版本 = 改这一行（顺手看上游 README 的兼容表）。
   # 仍需临时覆盖时，仓库 Variables 里的 MOBILE_LAYOUT_VERSION 优先级更高。
   #
-  # 与 vendor/mobile-layout 和 DSH 0.3.0-rc.2 兼容性测试所用版本一致。
+  # 与 DSH 0.3.0-rc.2 兼容性测试所用版本一致。
   MOBILE_LAYOUT_VERSION: "0.4.12"
   # update: 2026-11-12 —— solution-explorer 原先没有默认值，matrix 里只有
   # version_var 名，pack-profile-plugin.sh 的 ${!VERSION_VAR:-latest} 就会退回 latest。
@@ -213,7 +213,7 @@ jobs:
           node-version: "24.24.0"
 
       - name: 安装兜底构建依赖
-        if: github.ref_type != 'tag'
+        if: github.ref != 'refs/tags/v1.7.0-rc.3'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq apt dpkg-dev zip unzip
@@ -945,17 +945,14 @@ jobs:
                 "${API_BASE_URL}/releases/assets/${asset_id}" >/dev/null
             fi
           done <<< "$ASSETS"
-  # ---------------------------------------------------------------------------
-  # 正式发布（v1.4.18）：tag v* 触发，发布 debug + release 两个变体。
-  # 前置：仓库 Secrets 已配置 RELEASE_*（见 docs/RELEASE.md）；build-apk 里 tag
-  # 构建会强制要求签名材料，缺失即失败，不会产出「看起来能发」的 unsigned 包。
-  # ---------------------------------------------------------------------------
-  # Verify the full signed APK on a clean emulator before publishing this fork's release.
+  # PR 和贡献分支检查完整调试包。此 fork 发布前另用签名包验证覆盖安装。
   verify-startup:
     needs: [build-apk]
     if: >-
-      github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' &&
-      startsWith(github.ref, 'refs/tags/v')
+      (github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && startsWith(github.ref, 'refs/tags/v')) ||
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.event.repository.fork &&
+       github.ref_type == 'branch' && github.ref_name != github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 21
     permissions:
@@ -968,22 +965,25 @@ jobs:
         with:
           name: dsh-android-apk-x86_64-full
           path: candidate
-      - name: Verify the signed release build
+      - name: 检查 x86_64 完整包及签名
         run: |
           set -euo pipefail
-          apk=$(find candidate -name '*-release.apk' -print -quit)
+          variant=debug
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then variant=release; fi
+          apk=$(find candidate -name "*-$variant.apk" -print -quit)
           test -f "$apk"
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
           "$signer" verify --print-certs "$apk"
           echo "APK_UNDER_TEST=$apk" >> "$GITHUB_ENV"
-      - name: Verify the previous signed build for an in-place upgrade test
+      - name: 校验用于覆盖安装测试的旧签名包
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           gh release download v1.7.0-rc.2 -p dsh-android-v1.7.0-rc.2-x86_64-release.apk -O previous.apk
           echo '3ec0a739e5c2accb6a8bcc6f12e099ec2b8cb89a6482b8e22eb1fcb2204c96b9  previous.apk' | sha256sum -c -
-      - name: Launch a clean hardware-accelerated Android 15 emulator
+      - name: 启动全新 Android 15 模拟器
         run: |
           set -euo pipefail
           test -c /dev/kvm
@@ -1035,9 +1035,17 @@ jobs:
           adb shell svc power stayon true
           for k in transition_animation_scale window_animation_scale animator_duration_scale; do adb shell settings put global "$k" 0; done
           adb shell dumpsys webviewupdate | grep 'Current WebView package'
-      - name: Verify workspace, health, occupied ports, and restarts
-        run: python3 -u scripts/test-android-startup.py "$APK_UNDER_TEST" previous.apk
+      - name: 验证默认工作区、引擎健康、端口冲突与重启
+        run: |
+          args=("$APK_UNDER_TEST")
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then args+=(previous.apk); fi
+          python3 -u scripts/test-android-startup.py "${args[@]}"
 
+  # ---------------------------------------------------------------------------
+  # 正式发布（v1.4.18）：tag v* 触发，发布 debug + release 两个变体。
+  # 前置：仓库 Secrets 已配置 RELEASE_*（见 docs/RELEASE.md）；build-apk 里 tag
+  # 构建会强制要求签名材料，缺失即失败，不会产出「看起来能发」的 unsigned 包。
+  # ---------------------------------------------------------------------------
   publish-release:
     if: >-
       !cancelled() &&

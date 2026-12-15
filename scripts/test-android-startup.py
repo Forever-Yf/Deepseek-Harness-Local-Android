@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 import http.client
 import json
+from pathlib import Path
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import re
@@ -133,7 +134,9 @@ def main():
         with zipfile.ZipFile(candidate) as apk:
             manifest = json.loads(apk.read("assets/runtime/MANIFEST.json"))
             version = manifest["runtime"]["version"]
-        assert "versionCode=415 " in adb("shell", "dumpsys", "package", PACKAGE)
+        gradle = (Path(__file__).resolve().parents[1] / "app/build.gradle.kts").read_text(encoding="utf-8")
+        code = re.search(r"^\s*versionCode\s*=\s*(\d+)\b", gradle, re.MULTILINE)
+        assert code and f"versionCode={code[1]} " in adb("shell", "dumpsys", "package", PACKAGE)
     with ThreadingHTTPServer((HOST, 0), Sentinel) as httpd:
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         cases = ((), (3080,), (3083,), (3080, 3083), (3080, 3083, 13080, 13083))
