@@ -139,7 +139,7 @@ rm -rf "$ROOT/data"
 # 新增包均无原生依赖（唯一 .wasm 是 libreoffice-kit-wasm 的 soffice.wasm，
 # 由 make-lite-runtime.py 在 lite 包里剥掉），node-pty/koffi 打桩路径不变。
 # 0.3.0 moved guarded creates to dsh-util-file-operations and changed the Messages request iterator.
-DSH_VERSION="${DSH_VERSION:-0.3.0-rc.2}"
+DSH_VERSION="${DSH_VERSION:-0.3.0-rc.3}"
 mkdir -p "$WORK/bundle" && cd "$WORK/bundle"
 printf '{"name":"dsh-runtime","private":true,"dependencies":{"@deepseek-ai/dsh":"%s"}}' \
   "$DSH_VERSION" > package.json

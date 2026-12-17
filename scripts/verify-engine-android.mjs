@@ -15,7 +15,7 @@ const dsh = load("./@deepseek-ai/dsh/package.json")
 assert.equal(dsh.version, expectedVersion)
 // Validate saved profiles against the schema in the actual shipped dependency.
 // Older manually staged engines can still intentionally reject this field.
-if (dsh.version === "0.3.0-rc.2") {
+if (["0.3.0-rc.2", "0.3.0-rc.3"].includes(dsh.version)) {
   const { AgentLoop } = await import(pathToFileURL(load.resolve("@deepseek-ai/dsh-agent-loop")))
   for (const agents of [null, [], [{ id: "legacy" }]]) {
     const config = AgentLoop.Config({ agents, maxParallelToolCalls: 4 })
@@ -26,6 +26,46 @@ if (dsh.version === "0.3.0-rc.2") {
 }
 assert(!existsSync(path.join(modules, "@deepseek-ai/dsh-cua-windows/native/bin/win-x64")),
   "Windows helper should not ship in Android runtime")
+// rc.3 defaults Computer Use on for desktop. Evaluate the packaged Web profile
+// with its own loader so an accidental change to Android admission fails CI.
+if (dsh.version === "0.3.0-rc.3") {
+  const fromBundle = name => import(pathToFileURL(load.resolve("@deepseek-ai/" + name)))
+  const { parseEntryYaml } = await fromBundle("cordis-plugin-include")
+  const { interpolate } = await fromBundle("cordis-plugin-loader")
+  const patch = await fs.readFile(load.resolve("@deepseek-ai/dsh-web-app/cua.patch.yml"), "utf8")
+  const entries = parseEntryYaml(patch).flatMap(row => row.insert ?? [])
+  const providers = entries.find(entry => entry.id === "cua-runtime").config
+  const disabled = (id, platform) => {
+    const entry = [...entries, ...providers].find(row => row.id === id)
+    assert(entry, "Missing CUA declaration: " + id)
+    return Boolean(interpolate({ process: { platform } }, entry.disabled))
+  }
+  for (const id of ["ui-cua", "cua-windows", "cua-macos"]) {
+    assert(disabled(id, "android"), id + " must remain disabled on Android")
+  }
+  assert(!disabled("ui-cua", "win32"), "desktop control case should remain enabled")
+  console.log("Desktop Computer Use providers disabled on Android")
+
+  // A GeckoView navigation with a cookie must still go through authentication.
+  // The empty credential registry rejects it. Foreign hosts/origins stop earlier.
+  const { Context } = await fromBundle("cordis")
+  const { ConnectionAuthentication, HostConnectionService } = await fromBundle("dsh-client-connection")
+  const ctx = new Context()
+  try {
+    new ConnectionAuthentication(ctx)
+    const service = new HostConnectionService(ctx, [])
+    const origin = { host: "127.0.0.1:3080", "sec-fetch-site": "cross-site" }
+    const navigation = { ...origin, cookie: "dsh-auth-test=invalid" }
+    const status = headers => service.admit({ headers }).rejection
+    assert.equal(status(origin), 403)
+    assert.equal(status(navigation), 401)
+    assert.equal(status({ ...navigation, host: "untrusted.invalid" }), 403)
+    assert.equal(status({ ...navigation, origin: "https://untrusted.invalid" }), 403)
+    console.log("GeckoView navigation preserves authentication, host and origin checks")
+  } finally {
+    await ctx.fiber.dispose()
+  }
+}
 const fileOps = path.join(modules, "@deepseek-ai/dsh-util-file-operations/lib/index.js")
 const { fileOperation } = await import(pathToFileURL(fileOps))
 const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-android-"))

@@ -34,7 +34,7 @@ on:
       dsh_version:
         description: "Upstream dsh version to embed"
         required: true
-        default: "0.3.0-rc.2"
+        default: "0.3.0-rc.3"
       force:
         description: "跳过资产/指纹检查，强制重建"
         type: boolean
@@ -50,6 +50,7 @@ on:
       - "scripts/make-lite-runtime.py"
       - "scripts/runtime-inputs-sha.py"
       - ".github/workflows/runtime-build.yml"
+      - "docs/releases/v1.7.0-rc.4.json"
   schedule:
     # GitHub 的 cron 固定按 UTC：20:00 UTC = 次日 04:00 Asia/Shanghai
     - cron: "0 20 1 * *"
@@ -67,7 +68,7 @@ concurrency:
 
 env:
   TZ: Asia/Shanghai
-  DEFAULT_DSH_VERSION: "0.3.0-rc.2"
+  DEFAULT_DSH_VERSION: "0.3.0-rc.3"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -180,7 +181,7 @@ jobs:
               ;;
             *)
               # 此版本的签名构建只接受预先测试并锁定哈希的运行时。
-              if [ "$PUSH_REF" = "refs/heads/release/v1.7.0-rc.3" ]; then
+              if [ "$PUSH_REF" = "refs/heads/release/v1.7.0-rc.4" ]; then
                 BUILD=false; PUBLISH=false; REASON="复用通过验证的运行时，不覆盖滚动资产"
               elif has_full_runtime && ! scripts_changed; then
                 REASON="runtime prerelease 齐全且脚本指纹一致 → 跳过（android-build 复用；改动验证请手动 dispatch + force）"
@@ -489,9 +490,9 @@ jobs:
     if: >-
       github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' &&
       vars.ENABLE_CI_IN_FORK == 'true' &&
-      github.event_name == 'push' && github.ref == 'refs/heads/release/v1.7.0-rc.3' &&
-      github.event.head_commit.message == 'release: v1.7.0-rc.3' &&
-      needs.decide.outputs.dsh_version == '0.3.0-rc.2' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/release/v1.7.0-rc.4' &&
+      github.event.head_commit.message == 'release: v1.7.0-rc.4' &&
+      needs.decide.outputs.dsh_version == '0.3.0-rc.3' &&
       needs.decide.outputs.publish == 'false'
     runs-on: ubuntu-24.04
     permissions:
@@ -504,7 +505,7 @@ jobs:
       - name: Verify the tested revision and dispatch the signed tag build
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v1.7.0-rc.3
+          TAG: v1.7.0-rc.4
           EXPECTED_SHA: ${{ needs.decide.outputs.scripts_sha }}
         run: |
           set -euo pipefail
@@ -513,10 +514,13 @@ jobs:
           test "$TAG" = "v$V"
           lock=docs/releases/$TAG.json
           test "$(jq -r .scriptsSha256 "$lock")" = "$EXPECTED_SHA"
-          run=$(jq -r .runtimeChecks "$lock")
-          commit=$(jq -r .commit "$lock")
-          gh api "$repo/actions/runs/$run" | jq -e --arg commit "$commit" \
-            '.head_sha == $commit and .conclusion == "success" and .event == "push"'
+          commit=$(jq -er .commit "$lock")
+          test "$(gh api "$repo/git/commits/$GITHUB_SHA" --jq '.parents[0].sha')" = "$commit"
+          for check in runtimeChecks run; do
+            run=$(jq -er --arg check "$check" '.[$check]' "$lock")
+            gh api "$repo/actions/runs/$run" | jq -e --arg commit "$commit" \
+              '.head_sha == $commit and .conclusion == "success" and .event == "push"'
+          done
           test "$(gh api "$repo/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" = "$GITHUB_SHA"
           if ! gh api "$repo/git/ref/tags/$TAG" --silent 2>/dev/null; then
             gh api -X POST "$repo/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
