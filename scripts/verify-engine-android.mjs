@@ -68,41 +68,6 @@ if (rc >= 3) {
     await ctx.fiber.dispose()
   }
 }
-// rc.4 still requests a description from the model, but accepts an omitted
-// one at execution. Exercise the bundled tool and executor on the build host.
-if (rc >= 4) {
-  const { Context } = await fromBundle("cordis")
-  const { default: Subprocess } = await fromBundle("dsh-subprocess-local")
-  const { default: BashExecutor } = await fromBundle("dsh-bash-local")
-  const { apply } = await fromBundle("dsh-tool-bash")
-  const ctx = new Context()
-  try {
-    await ctx.plugin(Subprocess)
-    await ctx.plugin(BashExecutor, { timeoutMs: 5000 })
-    let bash
-    apply({
-      shell: ctx.shell, shellEnv: { collect: () => ({}) },
-      systemPrompt: { section() {}, getSectionOrder: () => 0 },
-      tools: { register(tool) { bash = tool } }, inject() {},
-    }, { enableRunInBackground: false })
-    assert.equal(bash.name, "bash")
-    assert.deepEqual(bash.parameters.required, ["description", "command"])
-    const command = "printf ok"
-    const run = args => bash.execute(args, { signal: new AbortController().signal })
-    for (const args of [{ command }, { command, description: "Print a test marker" }]) {
-      const result = await run(args)
-      assert.equal(result.exitCode, 0)
-      assert.equal(result.stdout.text, "ok")
-    }
-    assert.deepEqual(bash.presentCall({ command }), { card: "terminal", title: command })
-    await assert.rejects(run({ command, description: "  " }), /invalid description/)
-    await assert.rejects(run({ command, description: null }), /"description" must be a string/)
-    await assert.rejects(run({ description: "Missing command" }), /missing required property "command"/)
-    console.log("Bash accepts omitted descriptions and rejects malformed arguments")
-  } finally {
-    await ctx.fiber.dispose()
-  }
-}
 const fileOps = path.join(modules, "@deepseek-ai/dsh-util-file-operations/lib/index.js")
 const { fileOperation } = await import(pathToFileURL(fileOps))
 const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-android-"))
@@ -145,8 +110,45 @@ try {
   await fs.rm(cwd, { recursive: true, force: true })
 }
 
-// Deliberately test the WASM route, even on a Linux runner with native sharp.
+// Select Android's subprocess path instead of the CI host's systemd scopes.
+// The same platform selection forces sharp to use its packaged WASM backend.
 Object.defineProperty(process, "platform", { value: "android" })
+// rc.4 still requests a description from the model, but accepts an omitted
+// one at execution. Exercise the bundled tool and executor on the build host.
+if (rc >= 4) {
+  const { Context } = await fromBundle("cordis")
+  const { default: Subprocess } = await fromBundle("dsh-subprocess-local")
+  const { default: BashExecutor } = await fromBundle("dsh-bash-local")
+  const { apply } = await fromBundle("dsh-tool-bash")
+  const ctx = new Context()
+  try {
+    await ctx.plugin(Subprocess)
+    await ctx.plugin(BashExecutor, { timeoutMs: 5000 })
+    let bash
+    apply({
+      shell: ctx.shell, shellEnv: { collect: () => ({}) },
+      systemPrompt: { section() {}, getSectionOrder: () => 0 },
+      tools: { register(tool) { bash = tool } }, inject() {},
+    }, { enableRunInBackground: false })
+    assert.equal(bash.name, "bash")
+    assert.deepEqual(bash.parameters.required, ["description", "command"])
+    const command = "printf ok"
+    const run = args => bash.execute(args, { signal: new AbortController().signal })
+    for (const args of [{ command }, { command, description: "Print a test marker" }]) {
+      const result = await run(args)
+      assert.equal(result.exitCode, 0)
+      assert.equal(result.stdout.text, "ok")
+    }
+    assert.deepEqual(bash.presentCall({ command }), { card: "terminal", title: command })
+    await assert.rejects(run({ command, description: "  " }), /invalid description/)
+    await assert.rejects(run({ command, description: null }), /"description" must be a string/)
+    await assert.rejects(run({ description: "Missing command" }), /missing required property "command"/)
+    console.log("Bash accepts omitted descriptions and rejects malformed arguments")
+  } finally {
+    await ctx.fiber.dispose()
+  }
+}
+
 const sharp = load("sharp")
 const png = await sharp({ create: { width: 4, height: 3, channels: 3, background: "#227766" } })
   .resize(2, 2).png().toBuffer()

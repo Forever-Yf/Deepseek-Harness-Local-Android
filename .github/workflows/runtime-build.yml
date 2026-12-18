@@ -49,6 +49,7 @@ on:
       - "scripts/trim-runtime.py"
       - "scripts/make-lite-runtime.py"
       - "scripts/runtime-inputs-sha.py"
+      - "scripts/verify-engine-android.mjs"
       - ".github/workflows/runtime-build.yml"
       - "docs/releases/v1.7.0-rc.5.json"
   schedule:
@@ -296,7 +297,7 @@ jobs:
       # 现在坏包在源头就被挡住，滚动 tag 里不会再出现「打包必挂」的运行时。
       # 断言必须与 build.gradle.kts 的 ptcOk / polyOk 保持逐字一致。
       # ---------------------------------------------------------------------
-      - name: Test DSH 0.3 file writes, directory reads and WASM image conversion
+      - name: Test DSH Android compatibility, Bash and WASM image conversion
         if: startsWith(needs.decide.outputs.dsh_version, '0.3.')
         env:
           ENGINE_VERSION: ${{ needs.decide.outputs.dsh_version }}
