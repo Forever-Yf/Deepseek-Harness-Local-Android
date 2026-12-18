@@ -1,18 +1,23 @@
 package app.dsh.mobile.engine
 
 import android.content.Context
+import android.os.Environment
 import android.util.Log
+import app.dsh.mobile.engine.BackupLayout.Companion.REGISTRY
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * 数据导出（issue #31 第一步：只导出，不导入）。
+ * 用户数据备份与合并恢复。
  *
  * ## 包里有什么
  *   manifest.json                  schemaVersion / 版本号 / 导出时间 / 各目录文件数
@@ -38,8 +43,12 @@ object DataExport {
     const val SCHEMA_VERSION = 1
 
     private const val TAG = "DataExport"
-    private const val REGISTRY = "storages/workspace.json"
-    private val DIRS = listOf("sessions", "workspaces")
+    private fun layout(ctx: Context) = BackupLayout(
+        EngineConfig.dshHome(ctx),
+        Environment.getExternalStorageDirectory(),
+        ctx.getExternalFilesDir(null),
+        EngineConfig.workspaces(ctx),
+    )
 
     data class Summary(
         val sessionFiles: Int,
@@ -62,107 +71,130 @@ object DataExport {
         out: OutputStream,
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): Summary {
-        val home = EngineConfig.dshHome(ctx)
-        log(ctx, "start: home=${home.absolutePath}")
-        try {
-            // 1) 先列清单：总数驱动进度，计数写进 manifest。目录项以 "/" 结尾（保留空目录）。
-            val entries = mutableListOf<Pair<String, File>>()
-            val counts = mutableMapOf<String, Int>()
-            var skippedLinks = 0
-            for (dir in DIRS) {
-                val root = File(home, dir)
-                // walkNoFollow 对列不出内容的目录是静默跳过的；导出不能接受「看似成功、其实缺数据」，
-                // 所以悬空软链 / 读不了的目录在这里显式报错。
-                if (EngineConfig.isSymbolicLink(root) && !root.exists()) {
-                    throw ExportException("$dir/ points to a missing location")
-                }
-                if (root.exists() && root.list() == null) throw ExportException("cannot list $dir/")
-                var n = 0
-                val complete = EngineConfig.walkNoFollow(
-                    root,
-                    skipDir = { it.name == "node_modules" },
-                ) { f, link ->
-                    val rel = "$dir/" + f.relativeTo(root).invariantSeparatorsPath
-                    when {
-                        link -> skippedLinks++
-                        f.isDirectory -> {
-                            if (f.list() == null) throw ExportException("cannot list $rel/")
-                            entries += "$rel/" to f
-                        }
-                        f.isFile -> { entries += rel to f; n++ }
-                    }
-                }
-                if (!complete) throw ExportException("too many entries under $dir/")
-                counts[dir] = n
-                log(
-                    ctx,
-                    "scan $dir: $n file(s) (path=${root.absolutePath}, " +
-                        "symlink=${EngineConfig.isSymbolicLink(root)})",
-                )
-            }
-            val registry = File(home, REGISTRY).takeIf { it.isFile }
-            if (registry != null) {
-                entries += REGISTRY to registry
-            } else {
-                log(ctx, "warning: $REGISTRY not found; exporting without the workspace registry")
-            }
-            val total = entries.count { !it.first.endsWith("/") }
-
-            val manifest = JSONObject()
-                .put("schemaVersion", SCHEMA_VERSION)
-                .put("appVersion", appVersion(ctx))
-                .put("engineVersion", engineVersion(ctx))
-                .put("exportedAt", java.time.Instant.now().toString())
-                .put(
-                    "counts",
-                    JSONObject()
-                        .put("sessions", counts["sessions"] ?: 0)
-                        .put("workspaces", counts["workspaces"] ?: 0)
-                        .put("workspaceRegistry", if (registry != null) 1 else 0),
-                )
-                .put("skippedSymlinks", skippedLinks)
-                .put(
-                    "excluded",
-                    JSONArray(listOf("profiles/", "engine/extensions/", "node_modules/", "symlinks")),
-                )
-
-            // 2) 写包。会话文件本身已是 zstd 压缩，用最快档位即可。
-            var done = 0
-            var bytes = 0L
-            val zip = ZipOutputStream(out.buffered())
-            zip.setLevel(Deflater.BEST_SPEED)
-            zip.putNextEntry(ZipEntry("manifest.json"))
-            zip.write(manifest.toString(2).toByteArray(Charsets.UTF_8))
-            zip.closeEntry()
-            onProgress(0, total)
-            for ((name, f) in entries) {
-                zip.putNextEntry(ZipEntry(name).apply { time = f.lastModified() })
-                if (!name.endsWith("/")) {
-                    try {
-                        f.inputStream().use { bytes += it.copyTo(zip) }
-                    } catch (e: IOException) {
-                        throw ExportException("cannot read $name: ${e.message}")
-                    }
-                    onProgress(++done, total)
-                }
-                zip.closeEntry()
-            }
-            zip.finish()
-            zip.flush()
-
-            val summary = Summary(
-                sessionFiles = counts["sessions"] ?: 0,
-                workspaceFiles = counts["workspaces"] ?: 0,
-                hasRegistry = registry != null,
-                skippedLinks = skippedLinks,
-                bytes = bytes,
-            )
-            log(ctx, "done: $summary")
-            return summary
+        return try {
+            exportTo(layout(ctx), out, appVersion(ctx), engineVersion(ctx), onProgress) { log(ctx, it) }
         } catch (e: Throwable) {
             log(ctx, "FAILED: ${e.javaClass.simpleName}: ${e.message}")
             throw e
         }
+    }
+
+    internal fun exportTo(
+        layout: BackupLayout,
+        out: OutputStream,
+        appVersion: String,
+        engineVersion: String,
+        onProgress: (Int, Int) -> Unit = { _, _ -> },
+        trace: (String) -> Unit = {},
+    ): Summary {
+        // 1) 先列清单：总数驱动进度，计数写进 manifest。目录项以 "/" 结尾（保留空目录）。
+        data class Entry(val name: String, val file: File, val size: Long)
+        val entries = mutableListOf<Entry>()
+        val counts = mutableMapOf<String, Int>()
+        var skippedLinks = 0
+        for ((prefix, root) in layout.exportRoots) {
+            val dir = prefix.substringBefore('/')
+            // walkNoFollow 对列不出内容的目录是静默跳过的；导出不能接受「看似成功、其实缺数据」，
+            // 所以悬空软链 / 读不了的目录在这里显式报错。
+            if (EngineConfig.isSymbolicLink(root) && !root.exists()) {
+                throw ExportException("$dir/ points to a missing location")
+            }
+            if (root.exists() && root.list() == null) throw ExportException("cannot list $dir/")
+            var n = 0
+            val complete = EngineConfig.walkNoFollow(
+                root,
+                skipDir = { it.name == "node_modules" },
+            ) { f, link ->
+                val rel = "$prefix/" + f.relativeTo(root).invariantSeparatorsPath
+                when {
+                    link -> skippedLinks++
+                    f.isDirectory -> {
+                        if (f.list() == null) throw ExportException("cannot list $rel/")
+                        entries += Entry("$rel/", f, 0)
+                    }
+                    f.isFile -> { entries += Entry(rel, f, f.length()); n++ }
+                }
+            }
+            if (!complete) throw ExportException("too many entries under $dir/")
+            counts[dir] = n
+            trace(
+                "scan $dir: $n file(s) (path=${root.absolutePath}, " +
+                    "symlink=${EngineConfig.isSymbolicLink(root)})",
+            )
+        }
+        val registry = layout.registry.takeIf { it.isFile }
+        if (registry != null) {
+            entries += Entry(REGISTRY, registry, registry.length())
+        } else {
+            trace("warning: $REGISTRY not found; exporting without the workspace registry")
+        }
+        val total = entries.count { !it.name.endsWith("/") }
+
+        val manifest = JSONObject()
+            .put("schemaVersion", SCHEMA_VERSION)
+            .put("appVersion", appVersion)
+            .put("engineVersion", engineVersion)
+            .put("exportedAt", java.time.Instant.now().toString())
+            .put(
+                "counts",
+                JSONObject()
+                    .put("sessions", counts["sessions"] ?: 0)
+                    .put("workspaces", counts["workspaces"] ?: 0)
+                    .put("workspaceRegistry", if (registry != null) 1 else 0),
+            )
+            .put("skippedSymlinks", skippedLinks)
+            .put(
+                "excluded",
+                JSONArray(listOf("profiles/", "engine/extensions/", "node_modules/", "symlinks")),
+            )
+
+        // 2) 写包。会话文件本身已是 zstd 压缩，用最快档位即可。
+        var done = 0
+        var bytes = 0L
+        val zip = ZipOutputStream(out.buffered())
+        zip.setLevel(Deflater.BEST_SPEED)
+        zip.putNextEntry(ZipEntry("manifest.json"))
+        zip.write(manifest.toString(2).toByteArray(Charsets.UTF_8))
+        zip.closeEntry()
+        onProgress(0, total)
+        val buffer = ByteArray(64 * 1024)
+        for ((name, f, size) in entries) {
+            zip.putNextEntry(ZipEntry(name).apply { time = f.lastModified() })
+            if (!name.endsWith("/")) {
+                try {
+                    // A SAF target can itself be inside the workspace. Never chase a growing ZIP.
+                    if (f.canonicalFile != f || EngineConfig.isSymbolicLink(f)) {
+                        throw ExportException("source changed: $name")
+                    }
+                    f.inputStream().use { input ->
+                        var left = size
+                        while (left > 0) {
+                            val n = input.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
+                            if (n < 0) throw ExportException("source truncated: $name")
+                            zip.write(buffer, 0, n)
+                            left -= n
+                            bytes += n
+                        }
+                    }
+                } catch (e: IOException) {
+                    throw ExportException("cannot read $name: ${e.message}")
+                }
+                onProgress(++done, total)
+            }
+            zip.closeEntry()
+        }
+        zip.finish()
+        zip.flush()
+
+        val summary = Summary(
+            sessionFiles = counts["sessions"] ?: 0,
+            workspaceFiles = counts["workspaces"] ?: 0,
+            hasRegistry = registry != null,
+            skippedLinks = skippedLinks,
+            bytes = bytes,
+        )
+        trace("done: $summary")
+        return summary
     }
 
     private fun appVersion(ctx: Context): String = runCatching {
@@ -191,6 +223,7 @@ object DataExport {
         val hasRegistry: Boolean,
         val overwritten: Int,
         val skipped: List<String>,
+        val registryChanged: Boolean,
     )
 
     class ImportException(message: String) : IOException(message)
@@ -211,7 +244,7 @@ object DataExport {
      *
      * ## 安全
      *
-     *  · **zip-slip 防护**：条目解析后必须落在 dshHome 之内；绝对路径、`..`、
+     *  · **zip-slip 防护**：条目必须落在选定的数据根目录内，禁止跨越子级软链接；绝对路径、`..`、
      *    Windows 盘符一律拒绝；
      *  · **路径白名单**：只接受 `sessions/`、`workspaces/`、`storages/workspace.json`。
      *    其余（尤其 `profiles/`、`engine/`）即使出现在包里也跳过 —— 备份包里本不该有，
@@ -226,85 +259,10 @@ object DataExport {
         zip: File,
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): ImportSummary {
-        val home = EngineConfig.dshHome(ctx).canonicalFile
-        log(ctx, "import start: zip=${zip.absolutePath} home=${home.absolutePath}")
-        requireZipContainer(zip)
-
-        val allowedRoots = listOf("sessions/", "workspaces/").map { home.resolve(it).canonicalPath }
-        val registryTarget = home.resolve(REGISTRY).canonicalPath
-
-        var sessionFiles = 0
-        var workspaceFiles = 0
-        var overwritten = 0
-        var hasRegistry = false
-        val skipped = mutableListOf<String>()
-
         try {
-            java.util.zip.ZipFile(zip).use { zf ->
-                val entries = zf.entries().toList()
-                if (entries.size > MAX_ENTRIES) {
-                    throw ImportException("archive has ${entries.size} entries (limit $MAX_ENTRIES)")
-                }
-
-                // ① 全量校验（不写任何东西）
-                var totalUnpacked = 0L
-                for (e in entries) {
-                    if (e.isDirectory) continue
-                    val name = e.name.replace('\\', '/')
-                    val dest = resolveInside(home, name)
-                    if (dest == null) { skipped += name; continue }
-                    if (e.size > MAX_ENTRY_BYTES) {
-                        throw ImportException("entry too large: $name (${e.size} bytes)")
-                    }
-                    totalUnpacked += e.size
-                    if (totalUnpacked > MAX_TOTAL_BYTES) {
-                        throw ImportException(
-                            "archive too large when unpacked (limit ${MAX_TOTAL_BYTES / 1048576}MB)",
-                        )
-                    }
-                    val path = dest.canonicalPath
-                    if (path == registryTarget) { hasRegistry = true; continue }
-                    if (allowedRoots.none { path.startsWith(it + File.separator) }) {
-                        skipped += name   // profiles/ engine/ 等：包里不该有
-                    }
-                }
-                log(ctx, "import validated: ${entries.size} entries, ${skipped.size} skipped, registry=$hasRegistry")
-
-                // ② 写入（合并式：不覆盖已有文件）
-                val files = entries.filter { !it.isDirectory }
-                var done = 0
-                for (e in files) {
-                    done++
-                    onProgress(done, files.size)
-                    val name = e.name.replace('\\', '/')
-                    val dest = resolveInside(home, name) ?: continue
-                    val path = dest.canonicalPath
-                    if (path == registryTarget) continue           // 注册表最后单独合并
-                    if (allowedRoots.none { path.startsWith(it + File.separator) }) continue
-                    if (dest.exists()) { overwritten++; continue }
-                    dest.parentFile?.mkdirs()
-                    zf.getInputStream(e).use { ins ->
-                        dest.outputStream().use { outs -> ins.copyTo(outs, 64 * 1024) }
-                    }
-                    when {
-                        name.startsWith("sessions/") -> sessionFiles++
-                        name.startsWith("workspaces/") -> workspaceFiles++
-                    }
-                }
-
-                // ③ 注册表并集合并
-                if (hasRegistry) {
-                    files.firstOrNull { it.name.replace('\\', '/') == REGISTRY }?.let { entry ->
-                        mergeRegistry(ctx, registryTarget, zf.getInputStream(entry).readBytes())
-                    }
-                }
-            }
-            val sum = ImportSummary(sessionFiles, workspaceFiles, hasRegistry, overwritten, skipped)
-            log(
-                ctx,
-                "import done: sessions=$sessionFiles workspaces=$workspaceFiles " +
-                    "overwritten=$overwritten skipped=${skipped.size}",
-            )
+            val sum = importFrom(layout(ctx), zip, onProgress)
+            log(ctx, "import done: sessions=${sum.sessionFiles} workspaces=${sum.workspaceFiles} " +
+                "overwritten=${sum.overwritten} skipped=${sum.skipped.size} registryChanged=${sum.registryChanged}")
             return sum
         } catch (e: Exception) {
             log(ctx, "import FAILED: ${e.javaClass.simpleName}: ${e.message}")
@@ -314,6 +272,100 @@ object DataExport {
                 throw ImportException("encrypted_zip")
             }
             throw e
+        }
+    }
+
+    internal fun importFrom(
+        layout: BackupLayout,
+        zip: File,
+        onProgress: (Int, Int) -> Unit = { _, _ -> },
+    ): ImportSummary {
+        requireZipContainer(zip)
+        var sessionFiles = 0
+        var workspaceFiles = 0
+        var overwritten = 0
+        val skipped = mutableListOf<String>()
+
+        java.util.zip.ZipFile(zip).use { zf ->
+            if (zf.size() > MAX_ENTRIES) {
+                throw ImportException("archive has ${zf.size()} entries (limit $MAX_ENTRIES)")
+            }
+            val files = zf.entries().asSequence().filterNot { it.isDirectory }.toList()
+            val publicDefault = layout.usePublicDefault(files.asSequence().map { it.name.replace('\\', '/') })
+
+            // ① 全量校验路径、大小与登记文件。在第一份用户文件落盘前拒绝无效的登记。
+            val plan = mutableListOf<Pair<ZipEntry, File>>()
+            var totalUnpacked = 0L
+            var registryEntry: ZipEntry? = null
+            for (e in files) {
+                val name = e.name.replace('\\', '/')
+                if (e.size < 0 || e.size > MAX_ENTRY_BYTES) {
+                    throw ImportException("invalid entry size: $name")
+                }
+                totalUnpacked += e.size
+                if (totalUnpacked > MAX_TOTAL_BYTES) {
+                    throw ImportException("archive too large when unpacked (limit ${MAX_TOTAL_BYTES / 1048576}MB)")
+                }
+                if (name == "manifest.json") continue
+                val dest = layout.resolveInside(name, publicDefault)
+                when {
+                    dest == null -> skipped += name
+                    name == REGISTRY -> {
+                        if (registryEntry != null) throw ImportException("duplicate $REGISTRY")
+                        registryEntry = e
+                    }
+                    else -> plan += e to dest
+                }
+            }
+            val incoming = registryEntry?.let { entry ->
+                zf.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            }
+            val original = if (incoming != null) readRegistry(layout) else null
+            val merged = incoming?.let { WorkspaceRegistryMerge.merge(original, it) }
+
+            // ② 写入（合并式，不覆盖已存在的本地文件）。落盘前再次检查路径。
+            var done = 0
+            for ((entry, dest) in plan) {
+                onProgress(++done, plan.size)
+                val name = entry.name.replace('\\', '/')
+                if (layout.resolveInside(name, publicDefault) != dest) {
+                    throw ImportException("restore path changed: $name")
+                }
+                if (dest.exists()) { overwritten++; continue }
+                dest.parentFile?.mkdirs()
+                zf.getInputStream(entry).use { input ->
+                    Files.newOutputStream(dest.toPath(), StandardOpenOption.CREATE_NEW).use { output ->
+                        input.copyTo(output, 64 * 1024)
+                    }
+                }
+                if (name.startsWith("sessions/")) sessionFiles++ else workspaceFiles++
+            }
+
+            // ③ 引擎仍可能在写本机登记。若已有更新，基于最新内容重新合并。
+            val changed = if (incoming != null && merged != null) {
+                val latest = readRegistry(layout)
+                val result = if (latest == original) merged else WorkspaceRegistryMerge.merge(latest, incoming)
+                val text = result.toString()
+                val needsWrite = latest == null || JSONObject(latest).toString() != text
+                if (needsWrite) writeRegistry(layout.registry, text)
+                needsWrite
+            } else false
+            return ImportSummary(sessionFiles, workspaceFiles, incoming != null, overwritten, skipped, changed)
+        }
+    }
+
+    private fun readRegistry(layout: BackupLayout): String? =
+        layout.registry.takeIf { it.exists() }?.readText()
+
+    private fun writeRegistry(target: File, text: String) {
+        val dir = requireNotNull(target.parentFile)
+        dir.mkdirs()
+        val tmp = File.createTempFile(".workspace-", ".tmp", dir)
+        try {
+            tmp.writeText(text)
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            tmp.delete()
         }
     }
 
@@ -329,136 +381,6 @@ object DataExport {
                 (head[2] == 5.toByte() && head[3] == 6.toByte()) ||
                 (head[2] == 7.toByte() && head[3] == 8.toByte()))
         if (!ok) throw ImportException("not_a_zip")
-    }
-
-    /**
-     * 注册表按 **workspaceIds 并集** 合并：保留现有的、追加备份里新的；
-     * workspaces 表里已存在的条目以当前设备为准（不覆盖）。
-     */
-    private fun mergeRegistry(ctx: Context, target: String, incomingBytes: ByteArray) {
-        val targetFile = File(target)
-        val incoming = runCatching { JSONObject(incomingBytes.toString(Charsets.UTF_8)) }.getOrNull()
-            ?: run { log(ctx, "registry: backup copy unparseable, skipped"); return }
-        val current = runCatching {
-            if (targetFile.isFile) JSONObject(targetFile.readText()) else JSONObject()
-        }.getOrElse {
-            log(ctx, "registry: local copy unparseable, using backup copy")
-            JSONObject()
-        }
-
-        fun idsOf(o: JSONObject?): MutableList<String> {
-            val arr = o?.optJSONArray("workspaceIds") ?: return mutableListOf()
-            return (0 until arr.length())
-                .mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
-                .toMutableList()
-        }
-
-        val g = current.optJSONObject("global") ?: JSONObject()
-        val mergedIds = idsOf(g).also { list ->
-            idsOf(incoming.optJSONObject("global")).forEach { if (it !in list) list.add(it) }
-        }
-        g.put("workspaceIds", JSONArray(mergedIds))
-        current.put("global", g)
-
-        val tables = current.optJSONObject("tables") ?: JSONObject()
-        incoming.optJSONObject("tables")?.optJSONObject("workspaces")?.let { inc ->
-            val local = tables.optJSONObject("workspaces") ?: JSONObject()
-            inc.keys().forEach { k -> if (!local.has(k)) local.put(k, inc.get(k)) }
-            tables.put("workspaces", local)
-        }
-        current.put("tables", tables)
-
-        // ★「同一个 path 被两个 workspace 认领」必须在**写入前**就并掉。
-        //
-        // 这不是可选的美化：上游 `dsh-workspace` 的 `validateStoredState` 把
-        // 「一个 path 只能一个 workspace」当硬约束，违反直接 throw 在 cordis.init
-        // 里 —— 于是 workspace / storage-domain / session-persistence 三个服务全
-        // failed，session-controller / workspace-controller / ui-deliverables 连带
-        // pending，用户看到「恢复成功但会话全没了」。
-        // 磁盘上 128 个会话文件一个都没少，坏的只是这张表。
-        //
-        // 污点正是本函数的合并口径造成的：按 workspaceIds 取并集 + tables 里
-        // 「缺失才加」，于是「本机的 workspace A」与「备份里的 workspace B」
-        // 即使 path 完全相同也会两条都留。恢复当时看不出来，下次启动才炸。
-        val deduped = runCatching {
-            dedupeMergedRegistry(current, tables, globalIn = current.optJSONObject("global"))
-        }.onFailure { log(ctx, "registry dedupe failed: ${it.message}") }.getOrDefault(0)
-        if (deduped > 0) log(ctx, "registry dedupe: merged $deduped duplicate path(s)")
-
-        targetFile.parentFile?.mkdirs()
-        targetFile.writeText(current.toString())
-        log(ctx, "registry merged: ${mergedIds.size} workspace id(s)")
-    }
-
-    /**
-     * 合并恢复进来的注册表后，把「同 path 多认领」就地并掉。
-     *
-     * 规则全部在 [WorkspaceDedupe]（纯函数、JVM 可断言）；这里只搬 JSON。
-     * @return 实际合并掉的条目数（0 = 本来就干净）
-     */
-    private fun dedupeMergedRegistry(
-        root: JSONObject,
-        tables: JSONObject,
-        globalIn: JSONObject?,
-    ): Int {
-        val orderArr = globalIn?.optJSONArray("workspaceIds")
-        val order = if (orderArr == null) {
-            emptyList()
-        } else {
-            (0 until orderArr.length()).mapNotNull { orderArr.optString(it).takeIf(String::isNotBlank) }
-        }
-        val records = ArrayList<WorkspaceDedupe.Record>(tables.length())
-        for (id in tables.keys().asSequence().toList()) {
-            val ws = tables.optJSONObject(id) ?: continue
-            val path = ws.optString("path").takeIf { it.isNotBlank() } ?: continue
-            records += WorkspaceDedupe.Record(
-                id = id,
-                path = path,
-                title = ws.optString("title"),
-                sessionIds = buildList {
-                    ws.optJSONArray("sessionIds")?.let { arr ->
-                        for (i in 0 until arr.length()) {
-                            arr.optString(i).takeIf(String::isNotBlank)?.let(::add)
-                        }
-                    }
-                },
-                createdAt = ws.optString("createdAt"),
-                updatedAt = ws.optString("updatedAt"),
-            )
-        }
-        if (records.size < 2) return 0
-        val plan = WorkspaceDedupe.plan(order, records)
-        if (!plan.changed) return 0
-
-        for (m in plan.merges) tables.remove(m.loser)
-        for (r in plan.keep) {
-            val ws = tables.optJSONObject(r.id) ?: JSONObject().also { tables.put(r.id, it) }
-            ws.put("path", r.path)
-            ws.put("title", r.title)
-            ws.put("sessionIds", JSONArray().apply { r.sessionIds.forEach { put(it) } })
-            if (r.createdAt.isNotBlank()) ws.put("createdAt", r.createdAt)
-            if (r.updatedAt.isNotBlank()) ws.put("updatedAt", r.updatedAt)
-        }
-        globalIn?.put("workspaceIds", JSONArray().apply { plan.order.forEach { put(it) } })
-        return plan.merges.size
-    }
-
-    /**
-     * zip 条目名 → dshHome 内的安全路径。
-     * @return null = 不安全（绝对路径 / `..` / 逃出 home / 盘符 / NUL）
-     */
-    private fun resolveInside(home: File, name: String): File? {
-        // 绝对路径直接拒绝（v1.4.29 测试发现）：旧实现用 trimStart('/') 会把
-        // "/etc/passwd" 归一成 "etc/passwd" 而接受 —— 结果虽仍落在 home 内（无害），
-        // 但语义上这是「构造的包」，不该被当成正常条目。
-        if (name.startsWith("/") || name.startsWith("\\")) return null
-        val n = name.trimStart('/')
-        if (n.isEmpty() || n.contains('\u0000')) return null
-        if (Regex("^[A-Za-z]:").containsMatchIn(n)) return null
-        if (n.split('/').any { it == ".." }) return null
-        val dest = File(home, n)
-        val canonical = runCatching { dest.canonicalPath }.getOrNull() ?: return null
-        return if (canonical.startsWith(home.canonicalPath + File.separator)) dest else null
     }
 
     private const val MAX_ENTRIES = 200_000

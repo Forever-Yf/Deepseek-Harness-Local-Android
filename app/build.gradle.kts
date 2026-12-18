@@ -963,8 +963,9 @@ dependencies {
 
     // 纯 JVM 单元测试（v1.6）：`EndpointCatalog.search()` 这类不碰 Android API
     // 的逻辑必须能在本机跑，不能只靠 py 探针读源码 —— 探针只能证明「代码长这样」，
-    // 证明不了「跑起来是这个结果」。junit4 + 纯 kotlin stdlib 足够，不引 Robolectric。
+    // 证明不了「跑起来是这个结果」。注册表测试使用 JVM 版 org.json，无需 Robolectric。
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
 
 // ---------------------------------------------------------------------------
