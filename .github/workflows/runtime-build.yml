@@ -34,7 +34,7 @@ on:
       dsh_version:
         description: "Upstream dsh version to embed"
         required: true
-        default: "0.3.0-rc.3"
+        default: "0.3.0-rc.4"
       force:
         description: "跳过资产/指纹检查，强制重建"
         type: boolean
@@ -50,7 +50,7 @@ on:
       - "scripts/make-lite-runtime.py"
       - "scripts/runtime-inputs-sha.py"
       - ".github/workflows/runtime-build.yml"
-      - "docs/releases/v1.7.0-rc.4.json"
+      - "docs/releases/v1.7.0-rc.5.json"
   schedule:
     # GitHub 的 cron 固定按 UTC：20:00 UTC = 次日 04:00 Asia/Shanghai
     - cron: "0 20 1 * *"
@@ -68,7 +68,7 @@ concurrency:
 
 env:
   TZ: Asia/Shanghai
-  DEFAULT_DSH_VERSION: "0.3.0-rc.3"
+  DEFAULT_DSH_VERSION: "0.3.0-rc.4"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -181,7 +181,7 @@ jobs:
               ;;
             *)
               # 此版本的签名构建只接受预先测试并锁定哈希的运行时。
-              if [ "$PUSH_REF" = "refs/heads/release/v1.7.0-rc.4" ]; then
+              if [ "$PUSH_REF" = "refs/heads/release/v1.7.0-rc.5" ]; then
                 BUILD=false; PUBLISH=false; REASON="复用通过验证的运行时，不覆盖滚动资产"
               elif has_full_runtime && ! scripts_changed; then
                 REASON="runtime prerelease 齐全且脚本指纹一致 → 跳过（android-build 复用；改动验证请手动 dispatch + force）"
@@ -490,9 +490,9 @@ jobs:
     if: >-
       github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' &&
       vars.ENABLE_CI_IN_FORK == 'true' &&
-      github.event_name == 'push' && github.ref == 'refs/heads/release/v1.7.0-rc.4' &&
-      github.event.head_commit.message == 'release: v1.7.0-rc.4' &&
-      needs.decide.outputs.dsh_version == '0.3.0-rc.3' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/release/v1.7.0-rc.5' &&
+      github.event.head_commit.message == 'release: v1.7.0-rc.5' &&
+      needs.decide.outputs.dsh_version == '0.3.0-rc.4' &&
       needs.decide.outputs.publish == 'false'
     runs-on: ubuntu-24.04
     permissions:
@@ -505,7 +505,7 @@ jobs:
       - name: Verify the tested revision and dispatch the signed tag build
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v1.7.0-rc.4
+          TAG: v1.7.0-rc.5
           EXPECTED_SHA: ${{ needs.decide.outputs.scripts_sha }}
         run: |
           set -euo pipefail
