@@ -27,7 +27,7 @@ name: android-build
 
 on:
   push:
-    branches: ["**"]
+    branches: ["**", "!test/rc6-593-backup-roundtrip"]
     tags: ["v*"]
   pull_request:
   schedule:
