@@ -27,7 +27,7 @@ name: android-build
 
 on:
   push:
-    branches: ["**"]
+    branches: ["**", "!release/rc6-build593"]
     tags: ["v*"]
   pull_request:
   schedule:
