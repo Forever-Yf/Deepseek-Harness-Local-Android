@@ -56,6 +56,7 @@ on:
       - "scripts/verify-engine-android.mjs"
       - ".github/workflows/runtime-build.yml"
       - "docs/releases/v1.7.0-rc.6.json"
+      - "docs/releases/v1.7.0-rc.6.md"
   schedule:
     # GitHub 的 cron 固定按 UTC：20:00 UTC = 次日 04:00 Asia/Shanghai
     - cron: "0 20 1 * *"

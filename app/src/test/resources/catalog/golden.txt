@@ -1175,12 +1175,12 @@ id=overlay-available
 method=GET
 path=/overlay/available
 cap=
-perm=
-summary=Check whether the overlay is available, visible and showing the question panel
+perm=无障碍服务（DSH Screen Control）已启用；悬浮窗权限（SYSTEM_ALERT_WINDOW）
+summary=查询状态悬浮窗 / 提问抽屉此刻能否被看到（只读，不改状态）
 params=
 body=
 example0=dev api GET /overlay/available
-limits=Read-only. Check mounted before handing a question to the overlay.
+limits=① available=无障碍服务在跑且窗口权限可用；mounted=窗口已挂载；shown=当前可见；panel=提问抽屉处于挂载态。\n② 只读：不展开、不隐藏、不改文案，给 ask-bridge 接管提问前判断。\n③ 用户收起球或关掉悬浮窗时 available/mounted 可能为 false，先 /ask 或 /overlay op=show 再确认。
 --
 id=notify
 method=POST
