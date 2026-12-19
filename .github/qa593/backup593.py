@@ -165,7 +165,7 @@ def stage(root):
     print('Session root',session_dir)
     if SCENARIO=='external':
         assert session_dir==EXTERNAL+'/sessions', 'Expected the app to make the managed link itself'
-    expected=seed593.build(root,HOME,WS)
+    expected=seed593.build(root,HOME,WS,template=None if SCENARIO=='before' else real_template())
     stage_private(root,uid)
     pref = ET.fromstring(read(PREF)) if exists(PREF) else ET.Element('map')
     for node in list(pref):
@@ -322,7 +322,7 @@ def diagnostic():
     # to explicit health messages and schema errors, never raw application logs.
     text=read(DATA+'/files/engine/engine.log').decode('utf-8','replace')
     lines=[l for l in text.splitlines() if re.search(
-        r'plugin health:|invalid |corrupt|unexpected|error:|failed to|could not|invalid_|rejected|unsupported|EACCES|ENOENT|expected |ZodError|stacktrace|unable to|error code',l,re.I)]
+        r'plugin health:|warn.*session|corrupt|orphan|damaged|unreadable|invalid |corrupt|unexpected|error:|failed to|could not|invalid_|rejected|unsupported|EACCES|ENOENT|expected |ZodError|stacktrace|unable to|error code',l,re.I)]
     for l in lines[-27:]:
         if re.search(r'authorization|token|cookie|api.key|https?://|bearer|credential|secret|password|provider key',l,re.I):continue
         print('Diagnostic',l[:370])
@@ -372,6 +372,33 @@ def control():
     print('PASS unmodified app-created data after restart')
 
 
+
+def schema_probe():
+    import io
+    with zipfile.ZipFile('candidate.apk') as apk, zipfile.ZipFile(io.BytesIO(apk.read('assets/runtime.zip'))) as rt:
+        libs=[k for k in rt.namelist() if k.endswith('/lib/index.js') and '/@deepseek-ai/dsh-' in k and ('session' in k or 'dsh-workspace/' in k)]
+        print('Runtime session modules', [k.split('/')[-3] for k in libs])
+        for k in libs:
+            name=k.split('/')[-3]
+            if name not in ['dsh-session-persistence-jsonl','dsh-session-format','dsh-workspace','dsh-session-format-v4','dsh-session-core','dsh-session-storage','dsh-session','dsh-session-registry']: continue
+            t=rt.read(k).decode('utf8')
+            print('Schema',name)
+            for term in ['agentPreset','pinnedSessionIds','session/title','user/message','inheritedEventCount','filterMissing','sessionIds.filter','invalid session','corrupt session']:
+                matches=list(re.finditer(re.escape(term),t,re.I))
+                print(term,len(matches),[t[max(0,m.start()-80):m.end()+105] for m in matches[:2]] if matches else [])
+
+def state(note):
+    doc=json.loads(read(HOME+'/'+seed593.REGISTRY))
+    print('Snapshot',note,'pins',doc['global'].get('pinnedSessionIds'),'archive',doc['global'].get('archivedSessionIds'),'workspaces',[r['sessionIds'] for r in doc['tables']['workspaces'].values()])
+    print('Current cache file names',shell('ls '+HOME+'/storages/session_projcache/sessions | head',False))
+    return doc
+
+def real_template():
+    name=shell("find "+HOME+"/sessions/ -type f -name 'session.v4.jsonl.zstd' | head -1")
+    assert name.startswith(HOME)
+    return [json.loads(line) for line in sp.check_output(['zstd','-dcq'],input=read(name)).splitlines()]
+
+
 def main():
     assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('GITHUB_REPOSITORY')=='Forever-Yf/Deepseek-Harness-Local-Android'
     assert adb('get-serialno').startswith('emulator-') and shell('getprop ro.kernel.qemu')=='1'
@@ -396,6 +423,14 @@ def main():
     if SCENARIO=='control':
         return control()
     expected=stage(Path('fixture593'))
+    state('seeded')
+    if SCENARIO in ('before','initial'):
+        startup.launch((), first=True)
+        time.sleep(3)
+        state('before any import')
+        verify_titles_ui(expected)
+        idle()
+        adb('logcat','-c')
     backup=export_zip()
     raw=read(backup)
     file=Path('export593.zip')
@@ -453,9 +488,10 @@ def main():
     idle()
     startup.launch((), first=True)
     time.sleep(4)
+    state('after restart')
+    verify_titles_ui(expected)
     verify_disk(expected,local)
     print('PASS cold engine startup, workspace registry and all samples still present')
-    verify_titles_ui(expected)
     print('ALL BACKUP 593 CHECKS PASSED')
 
 if __name__=='__main__':

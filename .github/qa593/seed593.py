@@ -36,7 +36,7 @@ def frame(body):
     return b"\x28\xb5\x2f\xfd"+desc+(len(body)*8+1).to_bytes(3,"little")+body
 
 
-def build(root: Path, home: str, workspace: str, *, omit_second_title=False):
+def build(root: Path, home: str, workspace: str, *, omit_second_title=False, template=None):
     """Write relative to root. Do not create the legacy dsh-home/workspaces tree."""
     root = Path(root)
     cwd = workspace.rstrip("/")
@@ -73,18 +73,27 @@ def build(root: Path, home: str, workspace: str, *, omit_second_title=False):
                 content=[dict(type="text",text=msg)] + (refs if i == 0 else []))),
             dict(type="turn/end",seq=2,time=created+3,data=dict(turn=1,reason=None)),
             dict(type="session/title",seq=3,time=created+4,data=dict(title=title,messageSeqs=[],source=dict(kind="user")))]
+        if template:
+            real=dict(template[0])
+            real.update(head)
+            metadata=[dict(x) for x in template[1:] if x['type'] in ('permission/preset','sandbox/mode','approval/policy')]
+            lines=[real]+metadata+lines[1:]
+            for pos,event in enumerate(lines[1:]):
+                event.update(seq=pos,time=created+pos+1)
+        endseq=lines[-1]['seq']
+        prompt=next(line['time'] for line in lines if line['type']=='user/message')
         raw = b"".join(frame(encode(x)) for x in lines) if i else frame(b"".join(map(encode,lines)))
         log = f"sessions/{key(cwd)}/{sid}/session.v4.jsonl.zstd"
         put(log, raw)
         cache = f"storages/session_projcache/sessions/{sid}.json"
         ident = dict(formatVersion=4, createdAt=created, cwd=cwd, isSeeded=False, inheritedEventCount=0)
-        rows = dict(title=dict(ver=1,seq=3,val=title),
-                    sessionListMetadata=dict(ver=1,seq=3,val=dict(blank=False,lastPromptAt=created+2)))
+        rows = dict(title=dict(ver=1,seq=endseq,val=title),
+                    sessionListMetadata=dict(ver=1,seq=endseq,val=dict(blank=False,lastPromptAt=prompt)))
         cached = not (i and omit_second_title)
         if cached:
             put(cache, encode(dict(version=7, record=dict(identity=ident,rows=rows))))
         info["sessions"].append(dict(id=sid,log=log,sha256=sha(raw),cache=cache,cached=cached,
-                                     title=title,message=msg,created=created))
+                                     title=title,message=msg,created=created,seq=endseq,prompt=prompt))
     row = dict(path=cwd,title=group,sessionIds=IDS,
                createdAt="2026-12-18T16:00:00.000Z",updatedAt="2026-12-18T16:02:00.000Z")
     flags = dict(initialized=True, workspaceIds=[WID],defaultWorkspaceId=WID,
@@ -110,9 +119,9 @@ def verify(expected, read, *, archive=False, allow_existing=False):
         rows = cache["record"]["rows"]
         require(cache["version"]==7 and ident["formatVersion"]==4 and
                 ident["cwd"]==expected["workspace"] and ident["createdAt"]==s["created"], "title identity")
-        require(rows["title"]["val"]==s["title"] and rows["title"]["seq"]==3, "title")
+        require(rows["title"]["val"]==s["title"] and rows["title"]["seq"]==s["seq"], "title")
         meta = rows["sessionListMetadata"]["val"]
-        require(meta["blank"] is False and meta["lastPromptAt"]==s["created"]+2, "list metadata")
+        require(meta["blank"] is False and meta["lastPromptAt"]==s["prompt"], "list metadata")
     r = json.loads(read(expected["registry"]))
     require(r["unit"]==dict(name="workspace",version=2), "registry version")
     global_ = r["global"]
