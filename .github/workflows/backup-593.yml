@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [clean, merge]
+        scenario: [control, clean, merge, external, live]
     env:
       BACKUP_SCENARIO: ${{ matrix.scenario }}
     timeout-minutes: 21

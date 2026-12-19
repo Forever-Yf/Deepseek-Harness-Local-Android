@@ -7,7 +7,8 @@ from pathlib import Path
 from shlex import quote as q
 import re
 import subprocess as sp
-MERGE = os.environ.get('BACKUP_SCENARIO') == 'merge'
+SCENARIO = os.environ['BACKUP_SCENARIO']
+MERGE = SCENARIO in ('merge','live')
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -77,8 +78,8 @@ def hit(n):
 def find(ns, fn):
     return next((n for n in ns if n.get('enabled')=='true' and fn(n)), None)
 
-def page():
-    idle()
+def page(live=False):
+    if not live: idle()
     s = shell('am start -W -n ' + PKG + '/.BackupActivity', False)
     ns = nodes()
     if find(ns, lambda n: rid(n)=='rowExportData') is None:
@@ -104,6 +105,7 @@ def export_zip():
             print(logs[-1300:])
             break
         if 'FAILED:' in logs:
+            print(shell("logcat -d | grep -E 'avc: denied.*(dsh|sessions)' | tail -6",False))
             raise AssertionError(logs[-1000:])
     else:
         raise AssertionError(('ZIP creation timed out', screen(nodes()), logs[-600:]))
@@ -111,8 +113,8 @@ def export_zip():
     assert len(paths)==1, paths
     return paths[0]
 
-def import_zip(path):
-    ns = page()
+def import_zip(path,live=False):
+    ns = page(live)
     adb('logcat','-c')
     hit(find(ns, lambda n: rid(n)=='rowImportData'))
     filename = path.split('/')[-1]
@@ -158,17 +160,20 @@ def stage(root):
     uid = shell('stat -c %u ' + DATA)
     assert uid.isdigit() and int(uid)>=10000
     # The app has already configured managed storage in the disposable emulator.
-    if MERGE and not shell('test -L '+HOME+'/sessions && echo yes',False):
+    if SCENARIO=='external' and not shell('test -L '+HOME+'/sessions && echo yes',False):
         # Exercise the other supported session layout on this disposable device.
         shell('mkdir -p '+EXTERNAL+'/sessions')
         if exists(HOME+'/sessions'):
             shell('mv '+HOME+'/sessions '+HOME+'/before-qa-sessions')
         shell('ln -s '+EXTERNAL+'/sessions '+HOME+'/sessions')
         shell('chown -h '+uid+':'+uid+' '+HOME+'/sessions')
+        shell('restorecon -RF '+HOME)
+        print('Fixture paths',shell('ls -ldZ '+HOME+'/sessions '+HOME+' '+EXTERNAL+'/sessions'))
     session_dir = shell('readlink -f ' + HOME + '/sessions')
     assert session_dir in (HOME+'/sessions', EXTERNAL+'/sessions', EXT+'/Android/data/'+PKG+'/files/dshdata/sessions'),session_dir
     print('Session root',session_dir)
     expected=seed593.build(root,HOME,WS)
+    stage_private(root,uid)
     pref = ET.fromstring(read(PREF)) if exists(PREF) else ET.Element('map')
     for node in list(pref):
         if node.get('name') in ('mode','fixture_unlisted'): pref.remove(node)
@@ -193,6 +198,7 @@ def stage(root):
 def verify_disk(expected, work):
     registry = json.loads(read(HOME+'/storages/workspace.json'))
     print('Workspace shape',[(wid,len(row['sessionIds']),row['title'][:42]) for wid,row in registry['tables']['workspaces'].items()])
+    check_private(registry)
     seed593.verify(expected,lambda rel:read(HOME+'/'+rel),allow_existing=MERGE)
     if MERGE:
         current=expected['local_default']
@@ -259,7 +265,7 @@ def check_damaged(backup, raw, expected):
             raise
     else:
         raise AssertionError('App accepted a damaged image')
-    assert not exists(WORKFILE) and read(HOME+'/'+expected['registry'])==old
+    assert not exists(WORKFILE) and not exists(PRIVATE_NOTE) and read(HOME+'/'+expected['registry'])==old
     for session in expected['sessions']:
         assert not exists(HOME+'/'+session['log'])
     for path in expected['attachments']:
@@ -267,6 +273,110 @@ def check_damaged(backup, raw, expected):
     write(backup,raw)
     assert read(backup)==raw
     print('PASS invalid attachment rejected before writing any session, project file or registry')
+
+
+
+PRIVATE_ID='private-593-added'
+PRIVATE_ROOT=DATA+'/files/native-workspaces/fixture593'
+PRIVATE_NOTE=PRIVATE_ROOT+'/qa-private.txt'
+PRIVATE_CONTENT='Another project in private storage.\n'.encode()
+def stage_private(root,uid):
+    registry=root/seed593.REGISTRY
+    doc=json.loads(registry.read_bytes())
+    doc['global']['workspaceIds'].append(PRIVATE_ID)
+    template=dict(doc['tables']['workspaces'][seed593.WID])
+    template.update(path=PRIVATE_ROOT,title='593 本地私有项目',sessionIds=[])
+    doc['tables']['workspaces'][PRIVATE_ID]=template
+    registry.write_bytes(seed593.encode(doc))
+    write(PRIVATE_NOTE,PRIVATE_CONTENT)
+    shell(f'chown -R {uid}:{uid} {DATA}/files/native-workspaces && restorecon -RF {DATA}/files/native-workspaces')
+
+def check_private(registry):
+    assert registry['tables']['workspaces'][PRIVATE_ID]['path']==PRIVATE_ROOT
+    assert registry['global']['workspaceIds'].count(PRIVATE_ID)==1
+    assert read(PRIVATE_NOTE)==PRIVATE_CONTENT
+    print('PASS registered private project contents and location')
+
+
+def active_import(backup,expected):
+    startup.launch((), first=True)
+    time.sleep(2)
+    assert shell('pidof '+PKG)
+    assert startup.get(3080)[0]==401
+    print('PASS live Web engine connected before native restore')
+    import_zip(backup,live=True)
+    verify_disk(expected, WORKDATA)
+    print('PASS initial merged registry before engine shutdown')
+    ns=nodes()
+    restart=find(ns,lambda n: label(n).lower() in ('restart now','立即重启','重启引擎','马上重启'))
+    assert restart is not None,('restart button missing',screen(ns))
+    hit(restart)
+    for i in range(66):
+        time.sleep(1.5)
+        logs=adb('logcat','-d','-s','EngineSupervisor:I','*:S')
+        if 'restart: previous engine stopped' in logs and 'engine healthy on :' in logs:
+            break
+    else:
+        raise AssertionError('no healthy restart')
+    time.sleep(4)
+    verify_disk(expected,WORKDATA)
+    print('PASS workspace membership, titles and files survived live restore + Restart now')
+
+
+
+def diagnostic():
+    # This AVD contains only local, offline fixtures. Keep diagnostics restricted
+    # to explicit health messages and schema errors, never raw application logs.
+    text=read(DATA+'/files/engine/engine.log').decode('utf-8','replace')
+    lines=[l for l in text.splitlines() if re.search(
+        r'plugin health:|invalid |corrupt|unexpected|error:|failed to|could not|invalid_|rejected|unsupported|EACCES|ENOENT|expected |ZodError|stacktrace|unable to|error code',l,re.I)]
+    for l in lines[-27:]:
+        if re.search(r'authorization|token|cookie|api.key|https?://|bearer|credential|secret|password|provider key',l,re.I):continue
+        print('Diagnostic',l[:370])
+    print('Health',shell("logcat -d -s EngineSupervisor:I | grep 'plugin health:' | tail -2",False)[:600])
+
+def describe_original():
+    print('Original registry',read(HOME+'/storages/workspace.json').decode('utf8','replace')[:860])
+    names=shell("find "+HOME+"/sessions/ -type f -name 'session.v4.jsonl.zstd' | head -1", False)
+    if not names.startswith(HOME):return
+    body=read(names)
+    proc=sp.run(['zstd','-dcq'],input=body,capture_output=True)
+    for line in proc.stdout.splitlines()[:5]:
+        obj=json.loads(line)
+        if obj.get('type')=='session':
+            print('Engine header', {k: v if k in ('type','version','id','cwd','createdAt','isSeeded','delegationDepth','inheritedEventCount') else type(v).__name__ for k,v in obj.items()})
+        else:print('Engine row',list(obj.keys()),obj.get('type'),list(obj.get('data',{}).keys())[:12])
+
+def control():
+    print('Testing original app-created session with no log edits')
+    original=json.loads(read(HOME+'/storages/workspace.json'))
+    write(WORKFILE,WORKDATA)
+    backup=export_zip()
+    raw=read(backup)
+    import io
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        assert z.testzip() is None
+        logs={k:z.read(k) for k in z.namelist() if k.endswith(('session.v4.jsonl.zstd','session.v4.jsonl'))}
+        print('Original app logs',len(logs))
+        assert logs and json.loads(z.read(seed593.REGISTRY))==original
+    idle()
+    assert 'Success' in shell('pm clear '+PKG)
+    for directory in (EXT+'/Download/DSH MOBILE',EXTERNAL):
+        if exists(directory):
+            assert not exists(directory+'-qa593-before')
+            shell('mv '+q(directory)+' '+q(directory+'-qa593-before'))
+    assert not exists(HOME) and not exists(WS)
+    grant()
+    import_zip(backup)
+    for path,data in logs.items():assert read(HOME+'/'+path)==data
+    assert read(WORKFILE)==WORKDATA
+    assert json.loads(read(HOME+'/'+seed593.REGISTRY))['global']['defaultWorkspaceId']==original['global']['defaultWorkspaceId']
+    print('PASS original app-created logs, registry and workspace bytes')
+    idle()
+    startup.launch((),first=True)
+    startup.verify_native_chat()
+    assert read(WORKFILE)==WORKDATA
+    print('PASS unmodified app-created data after restart')
 
 
 def main():
@@ -285,7 +395,11 @@ def main():
     print(adb('root'))
     adb('wait-for-device')
     assert shell('id -u')=='0', 'requires SDK userdebug emulator for synthetic fixture setup'
+    print('Storage setup',shell("logcat -d | grep -E 'externalise sessions|workspaces=false|dsh-home/sessions|publicDataRoot:|externalise failed:|public storage NOT writable' | tail -10",False))
     adb('logcat','-c')
+    describe_original()
+    if SCENARIO=='control':
+        return control()
     expected=stage(Path('fixture593'))
     backup=export_zip()
     raw=read(backup)
@@ -312,7 +426,7 @@ def main():
         if exists(directory):
             assert not exists(directory+'-qa593-before')
             shell('mv '+q(directory)+' '+q(directory+'-qa593-before'))
-    for path in (HOME,WS,EXTERNAL,PREF):
+    for path in (HOME,WS,EXTERNAL,PREF,PRIVATE_NOTE):
         assert not exists(path),path
     assert read(backup)==raw
     print('PASS empty destination verified, ZIP unchanged')
@@ -326,10 +440,14 @@ def main():
         row=before['tables']['workspaces'][existing]
         expected.update(local_default=existing,local_title=row['title'],local_ids=row['sessionIds'])
         print('New default group',existing,row['title'],len(row['sessionIds']))
-        check_damaged(backup,raw,expected)
-    import_zip(backup)
+        if SCENARIO=='merge':
+            check_damaged(backup,raw,expected)
+    if SCENARIO=='live':
+        active_import(backup,expected)
+    else:
+        import_zip(backup)
     verify_disk(expected, WORKDATA)
-    print('PASS clean restore')
+    print('PASS restore',SCENARIO)
     local='本地新增内容，不允许被覆盖'.encode()
     write(WORKFILE,local)
     write(WS+'/QA593/local-only.txt', b'created after import')
@@ -346,4 +464,10 @@ def main():
     print('ALL BACKUP 593 CHECKS PASSED')
 
 if __name__=='__main__':
-    main()
+    try:
+        main()
+    except Exception:
+        if os.environ.get('GITHUB_ACTIONS')=='true' and shell('getprop ro.kernel.qemu')=='1':
+            try: diagnostic()
+            except Exception as e: print('health unavailable',type(e).__name__)
+        raise

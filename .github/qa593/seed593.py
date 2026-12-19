@@ -7,7 +7,7 @@ import re
 
 REGISTRY = "storages/workspace.json"
 WID = "ec040d69-9f18-44bb-8169-0d7f808fed9d"
-IDS = ["593fd4c5-af16-47b4-b7dc-6c24dd4e5671", "593fd4c5-af16-47b4-b7dc-6c24dd4e5672"]
+IDS = ["session-593fd4c5-af16-47b4-b7dc-6c24dd4e5671", "session-593fd4c5-af16-47b4-b7dc-6c24dd4e5672"]
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAIAAADZSiLoAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWNIWlsBQQxYWADNiQ3AWj4j2QAAAABJRU5ErkJggg==")
 FILE = "DSH 593 合成测试文件\n第二行，保留空格 与 Unicode。\n".encode()
 NAME = "记录 593.txt"
