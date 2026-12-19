@@ -467,7 +467,8 @@ android {
         // v1.6.0-beta.203 (2026-12-15): The header deck remembers the card in front,
         // turns its symbols on a wheel and morphs between them through water drops.
         // Fork rc.6 includes the Flutter UI and the DSH 0.3.0-rc.4 runtime.
-        versionCode = 579
+        // Same rc.6 release page, new installer with upstream changes through ca466bdc.
+        versionCode = 580
         // v1.5.0 起进入 1.5 系列：设备能力（蓝牙报文/WiFi 底层/定时提醒）+ AI 开关 UI。
         // versionName 允许带后缀（Android 不校验格式）。v1.5.0 起 CI 支持两种 tag 形态
         // （见 android-build.yml:68-86）：v1.5.0（正式版，prerelease: false）与

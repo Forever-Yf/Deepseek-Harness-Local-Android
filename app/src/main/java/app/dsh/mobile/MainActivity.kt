@@ -1793,18 +1793,13 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         val hit = findViewById<View>(R.id.handleHit)
         val side = islandDock == IslandDock.LEFT || islandDock == IslandDock.RIGHT
         val bottom = islandDock == IslandDock.BOTTOM
-        // 侧面板正在展开时把手要让位（否则会和面板叠在屏幕边缘）。
-        // ★ v1.7.22：读**逻辑状态**而不是 sideHost.visibility —— 后者会在淡入
-        // 动画被打断时永久停在 VISIBLE（alpha 冻在 0），把手就被一直藏起来，
-        // 屏幕上看不见任何东西，而透明的 scrim 仍在吃点击。详见 [sidePanelOpen]。
         val panelOpen = sidePanelOpen
         val showOverlay = !side && !bottom && !islandCollapsed
         val showHandle = !bottom && !panelOpen && (side || islandCollapsed)
         overlay.visibility = if (showOverlay) View.VISIBLE else View.GONE
         row.visibility = if (showOverlay) View.VISIBLE else View.GONE
         handle.visibility = if (showHandle) View.VISIBLE else View.GONE
-        // ★ v1.7.21：触控层与把手**同进同退**。它是独立 View，不跟随把手可见性
-        // 的话会变成一块「看不见但吃触摸」的幽灵区域，把网页上的点击吞掉。
+        // 触控层与把手同进同退：它是独立 View，不跟随可见性会变成吃触摸的幽灵区。
         hit?.visibility = if (showHandle) View.VISIBLE else View.GONE
         // 收起态把手的透明度复位：动画收尾失败时它可能停在 0f（同样会「看不见」）
         if (showHandle && handle.alpha < 1f) handle.alpha = 1f
@@ -1994,15 +1989,11 @@ runCatching { (application as DshApp).supervisor.webUrl() }
 
     private fun toggleSidePanel() {
         val existing = sideHost
-        // ★ v1.7.22：判据改成逻辑状态。用 visibility 判会漏掉「VISIBLE 但
-        // alpha 停在 0」的僵死态 —— 那时点把手会走「打开」分支重复铺一遍，
-        // 而屏幕上看不出任何变化，用户只能靠点空白处侥幸关掉。
         if (sidePanelOpen) {
             resetSidePanel(animate = true)
             return
         }
-        val menuDock = if (islandDock == IslandDock.BOTTOM) IslandDock.RIGHT else islandDock
-        val panel = sidePanel?.takeIf { sidePanelDock == menuDock } ?: IslandSidePanel(this, menuDock).also { sp ->
+        val panel = sidePanel ?: IslandSidePanel(this, islandDock).also { sp ->
             sp.onCollapse = { runOnUiThread { toggleSidePanel() } }
             sp.onNativeChat = {
                 closeSidePanelImmediately()
@@ -2012,17 +2003,13 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             // 先收起侧面板再开运行模式浮层：否则面板会从卡片左边露出一条，
             // 看起来像"两个浮层叠在一起"（真机截图一眼可见）。
             sp.onRunMode = { runOnUiThread { closeSidePanelNow(); showRunModeOverlay() } }
-            sp.onStatus = {
-                val failed = (application as DshApp).supervisor.state.value as? EngineSupervisor.State.Failed
-                if (failed != null) FailureDialog.show(this, failed)
-            }
             sp.onRestart = {
                 urlLoaded = false
                 (application as DshApp).supervisor.restart()
                 Toast.makeText(this, getString(R.string.engine_restarting), Toast.LENGTH_SHORT).show()
             }
             sidePanel = sp
-            sidePanelDock = menuDock
+            sidePanelDock = islandDock
         }
         val container = findViewById<View>(R.id.statusBarOverlay)?.parent as? android.view.ViewGroup ?: return
         val host = existing ?: android.widget.FrameLayout(this).also { h ->
@@ -2047,28 +2034,26 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         host.addView(content, android.widget.FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply {
-            gravity = if (menuDock == IslandDock.LEFT)
+            gravity = if (islandDock == IslandDock.LEFT)
                 android.view.Gravity.START or android.view.Gravity.TOP
             else android.view.Gravity.END or android.view.Gravity.TOP
         })
         val dm = resources.displayMetrics
-        val hostWidth = container.width.takeIf { it > 0 } ?: dm.widthPixels
-        val hostHeight = container.height.takeIf { it > 0 } ?: dm.heightPixels
         // ⚠️ 面板高度必须按**内容**量出来再夹到 70% 屏高。
         // 之前传的是屏幕高度，被 clamp 成 70% 后 ScrollView 填满，
         // 结果面板下半截一大片空白（真机截图一眼可见）。
-        val wPx = (IslandChrome.PANEL_W_DP * dm.density).toInt().coerceAtMost(hostWidth)
+        val wPx = (IslandChrome.PANEL_W_DP * dm.density).toInt()
         content.measure(
             android.view.View.MeasureSpec.makeMeasureSpec(wPx, android.view.View.MeasureSpec.EXACTLY),
             android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED),
         )
         val m = IslandChrome.expanded(
-            dock = menuDock,
-            screenW = hostWidth,
-            screenH = hostHeight,
+            dock = islandDock,
+            screenW = dm.widthPixels,
+            screenH = dm.heightPixels,
             density = dm.density,
             contentH = content.measuredHeight,
-            yCenter = hostHeight / 2,
+            yCenter = dm.heightPixels / 2,
         )
         val lp = host.layoutParams as android.widget.FrameLayout.LayoutParams
         lp.width = ViewGroup.LayoutParams.MATCH_PARENT
@@ -2085,7 +2070,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         }
         // v1.7.14：边缘投影（用户要求「加一层边缘阴影，不描边」）。
         // 单独一块比面板更大的视图垫在最底层：Drawable 只能画在自身边界内，
-        // 阴影要落到面板外面就必须另起一层，且预留边要 ≥ 模糊半径，否则外沿被切平。
+        // 阴影要落到面板外面就必须另起一层，且预留边要 >= 模糊半径，否则外沿被切平。
         // 贴屏幕那一侧不投（inset 取 0），只往屏幕内侧铺 —— 那里本来就出屏，
         // 画了看不见，还会在部分机型沿边缘露出半像素暗线。
         val pal = islandPal()
@@ -2093,7 +2078,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             val blur = dpV(18).toFloat()
             val dy = dpV(4).toFloat()
             val extra = (blur + dy).toInt() + dpV(2)
-            val dockLeft = menuDock == IslandDock.LEFT
+            val dockLeft = islandDock == IslandDock.LEFT
             val shadow = IslandPanelShadowView(
                 this,
                 dockLeft = dockLeft,
@@ -2108,10 +2093,9 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 shadowColor = pal.panelShadow,
             )
             // 加在索引 0：垫在 scrim 与面板之下，不参与点击。
-            //
-            // ⚠️ 用 margin 精确对齐 m.y - extra，不要用 CENTER_VERTICAL 蒙：
-            //    面板高度被 70% 上限截断或内容较短时，y 是 clamp 出来的，
-            //    不一定垂直居中 —— 那时阴影会和面板错开一条缝。
+            // 用 margin 精确对齐 m.y - extra，不要用 CENTER_VERTICAL 蒙：
+            // 面板高度被 70% 上限截断或内容较短时，y 是 clamp 出来的，
+            // 不一定垂直居中 —— 那时阴影会和面板错开一条缝。
             host.addView(shadow, 0, android.widget.FrameLayout.LayoutParams(
                 m.w + extra, m.h + extra * 2,
             ).apply {
@@ -2123,9 +2107,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         }
         host.visibility = View.VISIBLE
         host.alpha = 0f
-        // ★ v1.7.22：状态先落定，再做淡入。淡入只是观感 —— 即便它被打断
-        // （切后台冻结帧回调）导致 alpha 停在中间值，逻辑状态已是「打开」，
-        // 关掉时 resetSidePanel 会把 alpha 复位成 1，不会累积成永久透明。
         sidePanelOpen = true
         host.animate().cancel()
         host.animate().alpha(1f).setDuration(120L).start()
@@ -2135,7 +2116,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             // 副标题留空：停靠方位是实现细节，不是用户关心的状态。
             detail = "",
             dotColor = islandPal().dot,
-            statusClickable = (application as DshApp).supervisor.state.value is EngineSupervisor.State.Failed,
         )
         // v1.7.13：面板展开时把手隐藏 —— 交给唯一渲染入口（它按状态推导）
         renderIslandVisibility()
@@ -2260,9 +2240,9 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                         val ty = (initTy + dy).coerceIn(minTy, maxTy.coerceAtLeast(minTy))
                         target.translationX = tx
                         target.translationY = ty
-                        hit?.let { h ->
-                            h.translationX = tx
-                            h.translationY = ty
+                        hit?.let {
+                            it.translationX = tx
+                            it.translationY = ty
                         }
                     }
                     true
@@ -2287,42 +2267,26 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         val handle = findViewById<View>(R.id.handleBar) ?: return
         val hit = findViewById<View>(R.id.handleHit) ?: return
         val parent = hit.parent as? View ?: return
-        // 尚未布局（GONE 期间 or 首帧）时不计算 —— 用 0 尺寸算出来的矩形会落在
-        // 左上角，变成一块「看不见但吃触摸」的幽灵区域。此时干脆先藏起来，
-        // 等 handle 真正布局完（OnLayoutChangeListener / 下一次 post）再摆。
-        // 可见性不在这里决定 —— 由 renderIslandVisibility 统一推导，两处都写会打架。
         if (handle.width <= 0 || handle.height <= 0) return
-
         val dm = resources.displayMetrics
         val pw = parent.width.takeIf { it > 0 } ?: dm.widthPixels
         val ph = parent.height.takeIf { it > 0 } ?: dm.heightPixels
         val minTouch = (IslandChrome.HANDLE_MIN_TOUCH_DP * dm.density).toInt()
-
         val visual = IslandChrome.Metrics(handle.left, handle.top, handle.width, handle.height)
-        val m = IslandChrome.hitRect(visual, pw, ph, minTouch)
+        val metrics = IslandChrome.hitRect(visual, pw, ph, minTouch)
         (hit.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
-            if (lp.leftMargin != m.x || lp.topMargin != m.y ||
-                lp.width != m.w || lp.height != m.h
-            ) {
-                lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
-                lp.leftMargin = m.x
-                lp.topMargin = m.y
-                lp.width = m.w
-                lp.height = m.h
-                hit.layoutParams = lp
-            }
+            lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
+            lp.leftMargin = metrics.x
+            lp.topMargin = metrics.y
+            lp.width = metrics.w
+            lp.height = metrics.h
+            hit.layoutParams = lp
         }
-        // 拖拽会临时改 translation，复位交给这里（每次重新摆位都是干净状态）
         hit.translationX = 0f
         hit.translationY = 0f
-        // 贴边把手压在系统手势区上（两台测试设备都是手势导航）。
-        // 没有排除区时，从边缘起手会被系统当成「返回」吞掉 —— 这也是
-        // 「点不开」的一条独立通路。API 29+ 才支持，低版本忽略。
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q && m.w > 0 && m.h > 0) {
-            runCatching {
-                hit.systemGestureExclusionRects =
-                    listOf(android.graphics.Rect(0, 0, m.w, m.h))
-            }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            hit.systemGestureExclusionRects =
+                listOf(android.graphics.Rect(0, 0, metrics.w, metrics.h))
         }
     }
 
@@ -2969,6 +2933,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
      * 横屏时挖孔通常在左侧或右侧，此时 `displayCutout` 的 left/right 会大于 0、
      * top 可能为 0；岛是水平居中的，因此只需保证 top 安全，横向由居中布局自行避开。
      */
+
     /**
      * 上一次应用的底部让位高度（物理 px）。
      *

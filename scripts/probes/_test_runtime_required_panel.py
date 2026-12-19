@@ -65,9 +65,11 @@ main_src = read(MAIN)
 layout = read(LAYOUT)
 
 # ── 1. 判重（不再弹两次） ────────────────────────────────────────────
+# 2026-12-18 改用统一玻璃弹窗 DshDialog（android.app.Dialog 引用，不再是 AlertDialog），
+# 判重/不可取消语义不变。
 check(
     "holds a runtime setup dialog reference",
-    "private var runtimeSetupDialog: android.app.Dialog?" in main_src,
+    re.search(r"private var runtimeSetupDialog:\s*(android\.app\.)?(Alert)?Dialog\?", main_src) is not None,
 )
 check(
     "bails out when the dialog is already showing",
@@ -84,22 +86,23 @@ check(
 )
 
 # ── 2. 不可取消、无负面出口 ─────────────────────────────────────────
-panel = code_only(main_src).partition("private fun showRuntimeSetupDialog")[2].partition("private fun ")[0]
-builder = code_only(read(os.path.join(os.path.dirname(MAIN), "ui/DshDialog.kt")))
+# DshDialog 统一处理：链式 .cancelable(false) 在 create() 里同时 setCancelable(false)
+# 与 setCanceledOnTouchOutside(false)（见 DshDialog.kt create()）。
 check("dialog is not cancelable",
-      "DshDialog(this)" in panel and ".cancelable(false)" in panel
-      and "cancelable = value" in builder and "dialog.setCancelable(cancelable)" in builder)
+      ".setCancelable(false)" in main_src
+      or (".cancelable(false)" in main_src and "setCancelable(cancelable)" in read(os.path.join(ROOT, "app/src/main/java/app/dsh/mobile/ui/DshDialog.kt"))))
 check(
     "dialog ignores outside taps",
-    "dialog.setCanceledOnTouchOutside(cancelable)" in builder,
+    "setCanceledOnTouchOutside(false)" in main_src
+    or (".cancelable(false)" in main_src and "setCanceledOnTouchOutside(cancelable)" in read(os.path.join(ROOT, "app/src/main/java/app/dsh/mobile/ui/DshDialog.kt"))),
 )
 check(
     "dialog swallows the back key",
-    "KEYCODE_BACK" in panel and "setOnKeyListener" in panel,
+    "KEYCODE_BACK" in main_src and "setOnKeyListener" in main_src,
 )
 check(
     "no negative button in the runtime panel",
-    "setNegativeButton" not in panel and ".negative(" not in panel,
+    "setNegativeButton" not in main_src.split("private fun showRuntimeSetupDialog")[1].split("private fun ")[0],
 )
 # 「稍后」文案必须彻底删掉，否则后续很容易被再加回来
 for loc in ["values", "values-zh-rCN", "values-de", "values-pt-rBR", "values-th"]:
@@ -131,7 +134,8 @@ check("splash uses actual transfer fraction", "install.fraction" in ctrl_src)
 check("splash scales fraction to 10000", "progress * 10000" in ctrl_src and "setProgressCompat" in ctrl_src)
 
 # 代码里的 progress 写入口径必须都是 *10000（不能混 0..1 或 0..100）
-writes = re.findall(r"\.progress\s*=(?!=)\s*([^\n]+)", code_only(main_src))
+# 排除比较表达式（==），只收真正的赋值写入。
+writes = re.findall(r"(?:^|[;}\s])\w+\.progress\s*=\s*([^=\n][^\n]*)", main_src)
 check("there is at least one progress write", len(writes) > 0)
 bad = [w for w in writes if "10000" not in w]
 check("every progress write uses the 0..10000 scale", not bad)

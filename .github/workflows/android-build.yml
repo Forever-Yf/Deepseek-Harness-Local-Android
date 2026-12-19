@@ -229,14 +229,14 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_REF" = "refs/tags/v1.7.0-rc.6" ]; then
+          if [[ "$GITHUB_REF" == refs/tags/v1.7.0-rc.6 || "$GITHUB_REF" == refs/heads/integrate/rc6-build580 ]]; then
             # 使用与模拟器测试完全相同的 ZIP。构建产物过期后只允许同一版本同一哈希的归档。
             abi="${{ matrix.abi }}"
-            lock="docs/releases/$GITHUB_REF_NAME.json"
+            lock="docs/releases/v1.7.0-rc.6.json"
             test "$(jq -r .scriptsSha256 "$lock")" = "$FP"
             digest=$(jq -er --arg abi "$abi" '.sha256[$abi]' "$lock")
-            if ! gh run download "$(jq -r .run "$lock")" -n "runtime-$abi" -D staged; then
-              gh release download "$GITHUB_REF_NAME" -p "runtime-$abi.zip" -O runtime.zip
+            if [[ "$GITHUB_REF" == refs/heads/integrate/rc6-build580 ]] || ! gh run download "$(jq -r .run "$lock")" -n "runtime-$abi" -D staged; then
+              gh release download v1.7.0-rc.6 -p "runtime-$abi.zip" -O runtime.zip
             else
               mv staged/runtime.zip runtime.zip
             fi
@@ -385,7 +385,7 @@ jobs:
       # 走 configuration.files，会强制下载 artifact —— 这是唯一不依赖缓存布局的做法。
       - name: 生成 Kotlin 编译器 classpath
         run: |
-          gradle -p . -q :app:printKotlinCompilerClasspath | tr -d '\r' > "$RUNNER_TEMP/kcp.txt"
+          bash scripts/gradle-with-retry.sh -p . -q :app:printKotlinCompilerClasspath | tr -d '\r' > "$RUNNER_TEMP/kcp.txt"
           echo "--- kotlinCompilerClasspath ---"
           cat "$RUNNER_TEMP/kcp.txt"
           test "$(wc -l < "$RUNNER_TEMP/kcp.txt")" -ge 4 || {
@@ -678,16 +678,19 @@ jobs:
           if [ "${{ matrix.package }}" = "full" ]; then
             ARGS+=(-PruntimeZip="${{ github.workspace }}/runtime-dist/runtime.zip")
           fi
+          if [[ "$GITHUB_REF" == refs/heads/integrate/rc6-build580 ]]; then
+            ARGS+=("-PruntimeUrlBase=https://github.com/$GITHUB_REPOSITORY/releases/download/v1.7.0-rc.6")
+          fi
           # JVM 单测不区分 ABI 或包形态。只在 arm64 noruntime 跑一次，复用 APK 构建环境和编译结果。
           TASKS=(assembleDebug)
           if [ "${{ matrix.abi }}" = "arm64-v8a" ] && [ "${{ matrix.package }}" = "noruntime" ]; then
             TASKS+=(:app:testDebugUnitTest)
           fi
-          gradle -p . "${TASKS[@]}" "${ARGS[@]}" --stacktrace 2>&1 | tee build-${{ matrix.abi }}-${{ matrix.package }}.log
+          bash scripts/gradle-with-retry.sh -p . "${TASKS[@]}" "${ARGS[@]}" --stacktrace 2>&1 | tee build-${{ matrix.abi }}-${{ matrix.package }}.log
           if [ -n "${DSH_RELEASE_STORE_PASSWORD:-}" ] && [ -f keystore/dsh-release.keystore ]; then
             # -PrequireReleaseSigning=true：正式包缺私钥时必须失败，不能产出
             # app-release-unsigned.apk 让发布链路误当正式包上传。
-            gradle -p . assembleRelease "${ARGS[@]}" -PrequireReleaseSigning=true \
+            bash scripts/gradle-with-retry.sh -p . assembleRelease "${ARGS[@]}" -PrequireReleaseSigning=true \
               --stacktrace 2>&1 | tee build-release-${{ matrix.abi }}-${{ matrix.package }}.log
           else
             echo "::notice::no release signing material (RELEASE_* secrets); skipping assembleRelease"
@@ -1038,10 +1041,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        install: ${{ fromJSON(github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/integrate/')) && '["fresh","upgrade"]' || '["fresh"]') }}
+        install: ${{ fromJSON(github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/rc6-build580' && '["fresh","upgrade","rc6"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/integrate/')) && '["fresh","upgrade"]' || '["fresh"]') }}
     timeout-minutes: 21
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1054,7 +1058,7 @@ jobs:
         run: |
           set -euo pipefail
           variant=debug
-          if [[ "${{ matrix.install }}" == upgrade || "$GITHUB_REF" == refs/tags/v* ]]; then variant=release; fi
+          if [[ "${{ matrix.install }}" != fresh || "$GITHUB_REF" == refs/tags/v* || "$GITHUB_REF" == refs/heads/integrate/rc6-build580 ]]; then variant=release; fi
           apk=$(find candidate -name "*-$variant.apk" -print -quit)
           test -f "$apk"
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
@@ -1068,6 +1072,19 @@ jobs:
           set -euo pipefail
           gh release download v1.7.0-rc.5 -p dsh-android-v1.7.0-rc.5-x86_64-release.apk -O previous.apk
           echo '267d32a5d1747fe6f0571a6daa936b29cdf4f3184b7422c76197d44c784fa80a  previous.apk' | sha256sum -c -
+      - name: Verify the signed rc.6 build 579 emulator artifact
+        if: matrix.install == 'rc6'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17298557602/zip" >previous.zip
+          echo 'e945260508589988a959ea31fbfcf3061c4282e87461d23369724127cea8349e  previous.zip' | sha256sum -c -
+          unzip -p previous.zip 'dsh-android-v1.7.0-rc.6-x86_64-release.apk' > previous.apk
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$signer" verify --print-certs previous.apk | grep -F 'certificate SHA-256 digest: 0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443'
+          "$(dirname "$signer")/aapt" dump badging previous.apk > previous-info.txt
+          grep -F "package: name='app.dsh.mobile' versionCode='579'" previous-info.txt
       - name: 启动全新 Android 15 模拟器
         run: |
           set -euo pipefail
@@ -1123,7 +1140,7 @@ jobs:
       - name: 验证默认工作区、引擎健康、端口冲突与重启
         run: |
           args=("$APK_UNDER_TEST")
-          if [[ "${{ matrix.install }}" == upgrade ]]; then args+=(previous.apk); fi
+          if [[ "${{ matrix.install }}" != fresh ]]; then args+=(previous.apk); fi
           python3 -u scripts/test-android-startup.py "${args[@]}"
 
   # ---------------------------------------------------------------------------

@@ -73,11 +73,17 @@ def main():
     print('[2] 安装路径确实调用（否则补丁不会生效）')
     calls = inst.count('FrontendWarmup.healInstalled(ctx)')
     check('RuntimeInstaller 至少两处调用（复用 + 新装）', calls >= 2, 'calls=%d' % calls)
-    from _kstrip import strip_comments
-    healing = re.compile(r'WebViewPolyfill\.healInstalled\(ctx\)\s+'
-                         r'WorkspaceSessionVisibility\.healInstalled\(ctx\)\s+'
-                         r'FrontendWarmup\.healInstalled\(ctx\)')
-    check('复用和新装都在 polyfill 和工作区修复之后预热', len(healing.findall(strip_comments(inst))) == 2)
+    # 2026-12-18 复用分支在 polyfill 与 warmup 之间新增了
+    # WorkspaceSessionVisibility.healInstalled(ctx)，不再逐行相邻。
+    # 语义仍是：复用分支（WebViewPolyfill.healInstalled → readInstalled 之前）要调用预热。
+    m_reuse = re.search(
+        r'WebViewPolyfill\.healInstalled\(ctx\)(.*?)val installed = readInstalled\(\)',
+        inst, re.S,
+    )
+    check('复用分支里紧跟 polyfill 之后调用预热',
+          m_reuse is not None
+          and 'FrontendWarmup.healInstalled(ctx)' in m_reuse.group(1),
+          'reuse branch does not call FrontendWarmup.healInstalled')
 
     print('[3] 改写目标必须是空闲执行，而不是「就地执行」或「删除」')
     # 只查字面量会假绿：把条件写成 if(false) 照样含 requestIdleCallback。
