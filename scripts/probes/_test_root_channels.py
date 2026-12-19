@@ -296,9 +296,23 @@ check(
     "capability SHIZUKU declared",
     'const val SHIZUKU = "shizuku"' in gk,
 )
+# 快照复用一次有超时保护的探测，开关、服务和授权缺一不可。
+channel = read(os.path.join(os.path.dirname(GATEKEEPER), "BatchContract.kt"))
+state = re.sub(r"/\*.*?\*/|//[^\n]*", "", channel, flags=re.S).partition("internal object ChannelState {")[2]
+snapshot = gk.partition("fun snapshot(")[2].split("\n    fun ", 1)[0]
 check(
     "SHIZUKU in snapshot",
-    ".put(SHIZUKU, can(ctx, SHIZUKU))" in gk,
+    snapshot.startswith("ctx: Context, shizukuState: String = ChannelState.current(ctx)): JSONObject = JSONObject()")
+    and re.search(r'^\s*\.put\(SHIZUKU, shizukuState == "ready"\)$', snapshot, re.M)
+    and re.search(r'fun current\(ctx: android\.content\.Context\): String \{\s*'
+                  r'if \(!CapabilityGate\.enabled\(ctx, CapabilityGate\.SHIZUKU\)\) return "disabled"\s*'
+                  r'return probe\(\d+L\) \{\s*val running = rikka\.shizuku\.Shizuku\.pingBinder\(\)\s*'
+                  r'val granted = running && rikka\.shizuku\.Shizuku\.checkSelfPermission\(\) ==\s*'
+                  r'android\.content\.pm\.PackageManager\.PERMISSION_GRANTED\s*'
+                  r'shizuku\(true, running, granted\)\s*\}', state)
+    and re.search(r'fun shizuku\(enabled: Boolean, running: Boolean, granted: Boolean\) = when \{\s*'
+                  r'!enabled -> "disabled"\s*!running -> "offline"\s*!granted -> "not_authorized"\s*'
+                  r'else -> "ready"\s*\}', state),
 )
 check(
     "SHIZUKU gated on shizukuUsable",

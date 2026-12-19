@@ -131,13 +131,13 @@ if i_drop >= 0:
     chk('"PYTHONHOME"' in body, "B1b env_drop_host 里出现 PYTHONHOME")
     chk('"PYTHONPATH"' in body, "B1c env_drop_host 里出现 PYTHONPATH")
     # 在 ld[] 数组里（按值分支），不是在 bad[] 里
-    i_ld = body.find('static const char *ld[]')
-    if i_ld >= 0:
-        ld_seg = body[i_ld:i_ld + 400]
-        chk('"PYTHONHOME"' in ld_seg and '"PYTHONPATH"' in ld_seg,
-            "B1d 两个名字都在 ld[] 数组里（走按值判定分支）")
-        chk("looks_like_host_path" in ld_seg,
-            "B1e 该分支按 looks_like_host_path 判定")
+    ld_branch = body.partition('static const char *ld[]')[2].partition('static const char *bad[]')[0]
+    ld_names, _, ld_loop = ld_branch.partition('};')
+    chk('"PYTHONHOME"' in ld_names and '"PYTHONPATH"' in ld_names,
+        "B1d 两个名字都在 ld[] 数组里（走按值判定分支）")
+    chk("const char *b = ld[i];" in ld_loop and
+        "return looks_like_host_path(e + k + 1) ? 1 : 0;" in ld_loop,
+        "B1e 该分支按 looks_like_host_path 判定")
     i_bad = body.find('static const char *bad[]')
     if i_bad >= 0:
         bad_seg = body[i_bad:i_bad + 900]

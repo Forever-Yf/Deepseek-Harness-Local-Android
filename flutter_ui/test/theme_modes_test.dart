@@ -65,6 +65,10 @@ void main() {
   ) async {
     tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
     addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+    // Use the phone drawer, as in the settings integration tests.
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
     await tester.pumpWidget(const DshApp(preview: true));
     await settleUi(tester);
     await openAppearance(tester);
@@ -104,6 +108,10 @@ void main() {
   testWidgets(
     'appearance switch repaints the chat without losing an edited draft',
     (tester) async {
+      // Use the phone drawer, as in the settings integration tests.
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
       await tester.pumpWidget(const DshApp(preview: true));
       await settleUi(tester);
       final shell = tester.state(find.byType(ChatShell));

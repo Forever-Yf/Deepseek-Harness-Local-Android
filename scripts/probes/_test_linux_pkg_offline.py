@@ -194,19 +194,26 @@ ok("D4 装包与刷新索引失败都附诊断（端口 + resolv.conf + 代理�
    + ("" if _d4_has_install else "，没有装包失败点"))
 
 print()
-print("=== E. 内置插件仍只有两个且都有 bundle 契约 ===")
+print("=== E. 内置插件与打包清单一致 ===")
 
-# ★别数 BundledProfilePlugin( 的出现次数：data class 定义那一行也算一次，
-# 实测会得 3 而不是 2（第一条断言就这样假红过）。改成数 REGISTRY 列表里的
-# `pkg = ` 赋值，那才是真正的条目。
 _reg = re.search(r"private val REGISTRY = listOf\((.*?)\n    \)", PROV, re.S)
-_entries = _reg.group(1).count("pkg = ") if _reg else 0
-ok("E1 REGISTRY 仍是两条内置插件",
-   _entries == 2,
-   "实际条目数=" + str(_entries) + "（data class 定义不算条目）")
+_registry = re.sub(r"//.*", "", _reg.group(1)) if _reg else ""
+_entries = re.findall(r'BundledProfilePlugin\(\s*pkg = (\w+),\s*assetRoot = "([^"]+)",(.*?)\n        \),',
+                      _registry, re.S)
+_expected = {"MOBILE_LAYOUT_PKG": "mobile-layout", "SOLUTION_EXPLORER_PKG": "solution-explorer",
+             "REMOTE_HUB_PKG": "remote-hub"}
+_workflow = read(".github/workflows/android-build.yml")
+ok("E1 REGISTRY 的三个包、资源目录和 CI 打包清单匹配",
+   _registry.count("BundledProfilePlugin(") == len(_entries) == len(_expected)
+   and {pkg: asset for pkg, asset, _ in _entries} == _expected
+   and all(f'const val {pkg} = "@xiaopb/dsh-{asset}"' in PROV
+           and re.search(rf'- pkg: "@xiaopb/dsh-{asset}"\n +asset: {asset}\n', _workflow)
+           for pkg, asset in _expected.items()),
+   "实际条目=" + str([(pkg, asset) for pkg, asset, _ in _entries]))
 
 ok("E2 solution-explorer 标记了 hasNpmDependencies",
-   "hasNpmDependencies = true" in PROV,
+   any(pkg == "SOLUTION_EXPLORER_PKG" and "hasNpmDependencies = true" in options
+       for pkg, _, options in _entries),
    "离线判定要按声明判断；剥掉声明后这条会自然走离线路径")
 
 print()

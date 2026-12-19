@@ -12,6 +12,7 @@ import glob
 import os
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RES = os.path.join(ROOT, "app", "src", "main", "res")
@@ -43,7 +44,12 @@ colors |= {
     if os.path.isfile(path)
 }
 dimens = collect(r'<dimen name="(\w+)"', "values*/*.xml")
-strings = collect(r'<string name="(\w+)"', "values*/strings.xml")
+# 文件名不限，且必须有默认资源，只有翻译也会报错。
+strings = {
+    node.get("name")
+    for path in glob.glob(os.path.join(RES, "values", "*.xml"))
+    for node in ET.parse(path).getroot().findall("string")
+}
 styles = collect(r'<style name="([\w.]+)"', "values*/*.xml")
 drawables = {os.path.basename(p).rsplit(".", 1)[0]
              for p in glob.glob(os.path.join(RES, "drawable*", "*"))}

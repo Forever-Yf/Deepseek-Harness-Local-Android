@@ -103,11 +103,30 @@ check("插件恢复分支不再重置 backoffIndex",
       "找到残留: " + (seg[seg.index("backoffIndex = 0") :][:60] if "backoffIndex = 0" in seg else ""))
 
 print("\n=== 4. 源码约束：无界等待已加超时 ===")
+RECEIPT = os.path.join(ROOT, "app", "src", "main", "java", "app", "dsh", "mobile", "engine", "CommandReceipt.kt")
 priv = open(PRIV, encoding="utf-8").read()
 
 check("shizukuExec 有 timeoutMs 参数", "timeoutMs: Long = 10_000L" in priv)
-check("shizukuExec 读流在后台线程", 'name = "dsh-shizuku-read"' in priv)
-check("shizukuExec 等待有 join 超时", 'name = "dsh-shizuku-wait"' in priv and "waiter.join(" in priv)
+# 2026-12-14：执行体从 Privilege.kt 抽到了 CommandReceipt.kt（线程池 + CountDownLatch），
+# 旧的「线程名 dsh-shizuku-read / waiter.join(」判据已不再对应任何实现。
+# 迁移到等价判据：**读流必须发生在后台线程** + **等待必须有超时**。
+# 单验 Privilege.kt 会假绿（那里只剩转发），所以两份源文件一起看。
+receipt = open(RECEIPT, encoding="utf-8").read()
+# 同时跟踪两条管道，避免只提交空任务、随后在等待线程同步读流。
+collect = re.sub(r"/\*.*?\*/|//[^\n]*", "", receipt, flags=re.S).partition("fun collect(")[2]
+drain = collect.partition("fun drain(")[2].partition("}.also { pipe.task = it }")[0]
+worker = collect.partition("workers.execute {")[2].partition("exit.set(proc.waitForExit())")[0]
+check("shizukuExec 读流在后台线程（两路 drain 都走线程池）",
+      re.search(r"fun shizukuExecResult\([^)]*\): CommandReceipt\s*\{\s*"
+                r"return CommandReceipt\.collect\(timeoutMs\)\s*\{", priv)
+      and re.match(r"pipe: Drain, open: \(\) -> InputStream\) = workers\.submit \{\s*"
+                   r"try \{\s*val source = open\(\)\s*pipe\.stream\.set\(source\)\s*"
+                   r"source\.bufferedReader\(\)\.use \{ input ->\s*val chars = CharArray\(\d+\)\s*"
+                   r"while \(!pipe\.stopped\.get\(\)\) \{\s*val count = input\.read\(chars\)", drain)
+      and re.search(r"val out = drain\(stdout, proc\.stdout\)\s*val err = drain\(stderr, proc\.stderr\)", worker))
+check("shizukuExec 等待有超时（CountDownLatch.await 带时限，或无界 join 已移除）",
+      ("done.await(" in receipt and "TimeUnit.NANOSECONDS" in receipt)
+      or ('name = "dsh-shizuku-wait"' in priv and "waiter.join(" in priv))
 check("shizukuExec 超时会 destroy", "rp.destroy()" in priv)
 
 b = priv.index("fun backupHome")

@@ -122,11 +122,15 @@ def main():
           fn_body(ov_code, "collapse") is not None)
 
     # ── D4. show() 的初次复位不能把刚抬起的档位压回去（2026-11-27 真机实测）──
-    show_fn = (fn_body(ov_code, "show") or "") + "\n" + (fn_body(ov_code, "showBody") or "")
+    show_fn = fn_body(ov_code, "show") or ""
+    show_body = fn_body(ov_code, "showBody") or ""
     check("D4 show 的初次复位受 raisePending 约束（否则 expand 后 level 仍是 0）",
           "main { showBody(svc) }" in show_fn
-          and "if (!raisePending) expandLevel = if (askPending) 1 else 0"
-          in (fn_body(ov_code, "showBody") or ""), show_fn[:200])
+          and re.search(r"if\s*\(!raisePending\)\s*\{\s*"
+                        r"if\s*\(askPending\)\s*expandLevel\s*=\s*1\s*"
+                        r"else\s+if\s*\(!working\)\s*expandLevel\s*=\s*0\s*"
+                        r"\}\s*raisePending\s*=\s*false", show_body) is not None,
+          show_body[:200])
     check("D5 raiseForAsk 会置 raisePending（窗口未挂上时也要记住意图）",
           "raisePending = true" in raise_fn)
 

@@ -11,6 +11,7 @@
 """
 import io
 import os
+import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -64,11 +65,20 @@ check(
 ov = read(overlay_path)
 ov_code = code_only(ov)
 check("浮层构造入口是 build(onPicked) 而不是 show()", "fun build(" in ov_code and "fun show(" not in ov_code)
-# 选择窗口必须是浮层；只有"选完问是否立刻重启"那一步用系统弹窗（用户原话如此）。
+# 选择窗口必须是浮层；只有应用选择后才能用 DshDialog 确认重启。
+dialogs = re.findall(r"\b\w*Dialog(?:Builder)?(?:\.Builder)?\s*\(", ov_code)
+apply_body = ov_code.partition("fun apply(act: Activity, pick: Pick) {")[2].split("\n        }", 1)[0]
 check(
-    "选择窗口不是弹窗：AlertDialog 只用于重启确认，且只出现一次",
-    ov_code.count("MaterialAlertDialogBuilder") == 1 and "fun build(" in ov_code,
-    f"MaterialAlertDialogBuilder 出现 {ov_code.count('MaterialAlertDialogBuilder')} 次",
+    "只有应用选择后的重启确认使用一次弹窗",
+    dialogs == ["DshDialog("] and "fun build(" in ov_code
+    and "MaterialAlertDialogBuilder" not in ov_code
+    and re.search(r"when \(pick\).*?DshDialog\(act\)\s*"
+                  r"\.title\(R.string.run_mode_restart_q\)\s*"
+                  r"\.message\(R.string.run_mode_restart_msg\)\s*"
+                  r"\.positive\(R.string.run_mode_restart_now\) \{\s*"
+                  r"\(act.application as DshApp\).supervisor.restart\(\)\s*\}\s*"
+                  r"\.negative\(R.string.run_mode_restart_later\)\s*\.show\(\)", apply_body, re.S),
+    f"检测到的弹窗构造器 {dialogs}",
 )
 # v1.7.7（2026-11-12 真机反馈）：必须按 flavor 判，不能只看 isDeployed。
 # isDeployed 按 family 算（三个 flavor 共享同一 rootfs 目录），只下基础包时

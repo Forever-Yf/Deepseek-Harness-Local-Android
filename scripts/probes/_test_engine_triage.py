@@ -170,9 +170,19 @@ def main():
     produced = set()
     m = re.search(r"fun diagnoseInternal\(.*?\n    \}", triage, re.S)
     seg = m.group(0) if m else ""
+    state_fn = re.search(r"internal fun forState\(.*?\n    \}", triage, re.S)
+    state_body = state_fn.group(0) if state_fn else ""
+    ok("HEALTHY" in causes and
+       "val ready = state is EngineSupervisor.State.Healthy || state is EngineSupervisor.State.SafeMode" in state_body and
+       "val problems = state.pluginWarnings()?.findings.orEmpty()" in state_body and
+       re.search(r"val cause = when \{\s*!ready -> Cause.UNKNOWN\s*"
+                 r"problems.isNotEmpty\(\) -> Cause.PLUGIN_INACTIVE\s*"
+                 r"state.coldEntrySnapshot\(\).hasLoadableUrl -> Cause.HEALTHY\s*"
+                 r"else -> Cause.UNKNOWN\s*\}\s*return Diagnosis\(\s*cause = cause,", state_body),
+       "[C0] only a ready, loadable state without plugin warnings is healthy")
     for c in causes:
         # 出现形式：cause = Cause.X, Cause.X, 或 overrideCause ?: Cause.X
-        if re.search(r"Cause\." + re.escape(c) + r"\b", seg):
+        if re.search(r"Cause\." + re.escape(c) + r"\b", state_body if c == "HEALTHY" else seg):
             produced.add(c)
     # PORT_* 三个是在 when 里按条件产出的，确认都在
     missing = [c for c in causes if c not in produced]

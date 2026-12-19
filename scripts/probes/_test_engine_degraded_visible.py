@@ -36,9 +36,9 @@ failed=workspace-controller:@deepseek-ai/dsh-api-workspace-controller,
 
 ## 反向验证
 
-- 把 `degradedNow` 的 `takeIf { !it.ok }` 去掉 → `[A3]` 变红
-- 把 UI 的 `?: state.degraded` 分支删掉 → `[C1]` 变红
-- 把去重守卫 `if (key == lastDegradedKey) return` 删掉 → `[C2]` 变红
+- 把 degradation() 的 ok/超时守卫去掉 → `[B2]` 变红
+- 把 UI 的 readyStatus() 调用删掉 → `[C1]` 变红
+- 把去重守卫 `if (key == lastDegradedKey) return` 删掉 → `[C5]` 变红
 
 跑法：python scripts/probes/_test_engine_degraded_visible.py
 """
@@ -113,14 +113,14 @@ def main():
     print("\n[B] 只在探针明确报 ok=false 时才认定降级")
     m_now = re.search(r"val degradedNow = (.*?)\n", sup)
     ok(m_now is not None, "[B1] degradedNow assignment found")
-    if m_now:
-        expr = m_now.group(1)
-        ok("takeIf { !it.ok }" in expr or "takeIf {!it.ok}" in expr,
-           "[B2] gated on !ok — a healthy probe must NOT mark the engine degraded",
-           "got: %s" % expr.strip())
-    ok("health?.takeIf" in sup,
-       "[B3] null-safe: a missing probe report is NOT treated as degraded",
-       "'we don't know' must not become 'it is broken'")
+    recovery = strip_comments(read(os.path.join(os.path.dirname(SUP), "PluginRecovery.kt")))
+    helper = re.search(r"fun degradation\(\): EngineSupervisor\.State\.Degraded\? \{(.*?)\n        \}", recovery, re.S)
+    gate = re.compile(r"^\s*if \(ok \|\| timedOut\) return null\s+")
+    body = helper.group(1) if helper else ""
+    ok(gate.match(body) and "return EngineSupervisor.State.Degraded(services, failures)" in body,
+       "[B2] healthy and timed-out reports return before constructing a warning")
+    ok(m_now and m_now.group(1).strip() == "health?.degradation()",
+       "[B3] null-safe: a missing probe report is NOT treated as degraded")
     # 必须真的塞进状态对象
     ok(re.search(r"State\.Healthy\([^)]*degradedNow", sup) is not None
        or re.search(r"State\.Healthy\(EngineConfig\.DEFAULT_PORT, tokenUrl, notice, degradedNow\)", sup) is not None,
@@ -130,18 +130,17 @@ def main():
        "[B5] SafeMode is constructed with degradedNow")
 
     print("\n[C] UI 必须把它显示出来（不能只写日志）")
-    # ⚠️ 不能只断言 `"status_degraded" in main` —— 只要文件里任何一处提到它就过，
-    #    哪怕 Healthy 分支根本没用。实测反向验证时删掉整行仍然全绿（假阴性）。
-    #    必须断言「`state.degraded?.let` 紧接在 recoveredPlugin 之后、且取
-    #    status_degraded」这个真实形态，并且 Healthy / SafeMode 两处都要有。
-    _DEG_LET = re.compile(
-        r"\?:\s*state\.degraded\?\.let\s*\{\s*getString\(R\.string\.status_degraded",
-        re.S)
-    _deg_hits = _DEG_LET.findall(main)
-    ok(len(_deg_hits) >= 2,
-       "[C1] both Healthy and SafeMode status lines fall back to status_degraded",
-       "found %d; expected 2 (engine usable with 3 dead capabilities must not "
-       "read as 'engine ready')" % len(_deg_hits))
+    status = main.partition("statusBar.text = when (state) {")[2].split("\n        }", 1)[0]
+    for state in ("Healthy", "SafeMode"):
+        branches = re.findall(r"is EngineSupervisor\.State\." + state + r" -> \{(.*?)\n            \}", status, re.S)
+        ok(len(branches) == 1 and branches[0].rstrip().endswith("state.readyStatus(this)"),
+           "[C1] %s uses the common warning-aware status" % state)
+    ok(re.search(r"fun pluginWarnings\(\): Degraded\? = when \(this\) \{\s*"
+                 r"is Healthy -> degraded\s*is SafeMode -> degraded\s*else -> null\s*"
+                 r"\}\?\.takeIf \{ it.findings.isNotEmpty\(\) \}", sup) and
+       re.search(r"fun readyStatus\(ctx: Context\): String \{\s*val warning = pluginWarnings\(\)\s*"
+                 r"if \(warning != null\) return ctx.getString\(R.string.status_degraded, warning.findings.size\)", sup),
+       "[C1b] both ready states show the finding count before any healthy status")
     # WARN: must also guard "exactly one Healthy/SafeMode branch".
     # 2026-11-07 on-device: a second identical `when` condition makes the later
     # branch unreachable in Kotlin - no compiler error, no warning. The status bar
@@ -166,9 +165,14 @@ def main():
         ok(re.search(r"if\s*\(\s*key\s*==\s*lastDegradedKey\s*\)\s*return", b) is not None,
            "[C5] deduplicated — the same degradation must not pop up repeatedly",
            "state can re-emit Healthy on every tick; guard must be a real comparison")
-        ok("degraded.affected.size" in b and "degraded_plugins_body" in b
-           and "missingServices.ifEmpty { failedEntries }" in sup,
-           "[C5b] plugin-only failures do not report zero missing capabilities")
+        ok("val findings = (missingServices + failedEntries).filter { it.isNotBlank() }.distinct()" in sup
+           and "val failures = failedEntries.mapNotNull" in body
+           and "it.name.trim().ifBlank { it.id.trim() }" in body
+           and "if (services.isEmpty() && failures.isEmpty()) return null" in body
+           and "val findings = degraded.findings" in b and "if (findings.isEmpty()) return" in b
+           and "getString(R.string.degraded_body, findings.size, detail)" in b
+           and "else if (degraded.missingServices.isNotEmpty()) showDegradedNotice(degraded)" in render_body,
+           "[C5b] plugin-only warnings count in status, only missing services prompt a notice")
         ok(".positive(R.string.degraded_open_maintenance)" in b and
            'startActivity(NativeChatActivity.settingsIntent(this, "diagnostics"))' in b,
            "[C6] offers a way to act on it (maintenance center)")
@@ -196,7 +200,8 @@ def main():
 
     print("\n[E] 反向自检：正则能识别坏形态")
     fake = "val degradedNow = health?.let { State.Degraded(...) }"
-    ok("takeIf { !it.ok }" not in fake,
+    ok(not gate.match("return EngineSupervisor.State.Degraded(services, failures)") and
+       "health?.degradation()" not in fake,
        "[E1] an ungated assignment is correctly seen as missing the gate")
     fake2 = "private fun showDegradedNotice(d: Degraded) {\n        android.app.AlertDialog.Builder(this)\n    }"
     ok("lastDegradedKey" not in fake2,

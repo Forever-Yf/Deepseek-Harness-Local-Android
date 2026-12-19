@@ -53,11 +53,12 @@ def read(p):
 
 def host_path_of(guest, binds):
     """LinuxEngineLauncher.hostPathOf 的语义复刻。"""
-    if not guest.startswith('/'):
+    if not guest.startswith('/') or '\x00' in guest:
         return None
-    g = re.sub(r'/{2,}', '/', guest)
-    if len(g) > 1:
-        g = g.rstrip('/')
+    parts = [part for part in guest.split('/') if part not in ('', '.')]
+    if '..' in parts:
+        return None
+    g = '/' + '/'.join(parts)
     best = None
     for bg, bh in binds:
         bg2 = bg.rstrip('/')
@@ -84,11 +85,17 @@ def main():
     # ---- [B] 翻译能力存在于 launcher，且依据 bind 表 ----
     check('[B1] hostPathOf() defined', 'fun hostPathOf(' in launcher)
     body_start = launcher.find('fun hostPathOf(')
-    body = launcher[body_start:body_start + 2200] if body_start >= 0 else ''
+    body = launcher[body_start:].partition('\n    }')[0] if body_start >= 0 else ''
     check('[B2] hostPathOf consults buildBinds()', 'buildBinds()' in body)
-    check('[B3] rejects non-absolute paths', 'if (!guestPath.startsWith("/")) return null' in body)
+    paths = read(os.path.join(os.path.dirname(LAUNCHER), 'GuestPaths.kt')) or ''
+    absolute = paths.partition('fun absolute(path: String)')[2].partition('\n    }')[0]
+    delegates = 'val guest = GuestPaths.absolute(guestPath) ?: return null' in body
+    check('[B3] rejects non-absolute paths',
+          delegates and r"if (!path.startsWith('/') || '\u0000' in path) return null" in absolute)
     check('[B4] normalises repeated slashes',
-          'replace(Regex("/{2,}"), "/")' in body)
+          delegates and """val parts = path.split('/').filter { it.isNotEmpty() && it != "." }""" in absolute
+          and 'return parts.joinToString("/", prefix = "/")' in absolute)
+    check('[B4a] rejects parent segments', 'if (".." in parts) return null' in absolute)
     check('[B5] longest-prefix wins (maxByOrNull on length)',
           'maxByOrNull' in body and 'length' in body)
     # 前缀必须落在路径边界上，否则 /dshx 会被 /dsh 命中
@@ -114,6 +121,9 @@ def main():
         ('/dsh', DSH),
         ('/dsh/', DSH),
         ('/dsh//a//b', DSH + '/a/b'),
+        ('/dsh/./a', DSH + '/a'),
+        ('/dsh/../a', None),
+        ('/dsh/a\x00b', None),
         ('/eng/lib/bin.js', ENG + '/lib/bin.js'),
         ('/ws/proj/a.txt', WS + '/proj/a.txt'),
         # 宿主同名挂载是恒等映射

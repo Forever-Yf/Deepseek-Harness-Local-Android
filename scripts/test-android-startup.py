@@ -72,9 +72,8 @@ def tap(node):
 
 
 def onboard():
-    # On a fresh emulator the model wizard defaults to opening a browser
-    # for sign-in. Select "later" and test Web before the Flutter handoff.
-    # The previous APK has neither of these pages.
+    # On a fresh emulator skip provider sign-in and select Web before the
+    # Flutter handoff. Older releases leave the wizard automatically.
     for i in range(22):
         time.sleep(1.5)
         if i and resumed("MainActivity"):
@@ -82,6 +81,14 @@ def onboard():
         if not resumed("OnboardingActivity"):
             continue
         nodes = ui_nodes()
+        # beta.217 stays on the completion screen until a user explicitly
+        # enters. Ignore the wizard controls underneath this overlay.
+        enter = by_id(nodes, "obDoneEnter")
+        if enter is not None:
+            action = enter if enter.get("enabled") == "true" else by_id(nodes, "obDoneLater")
+            if action is not None and action.get("enabled") == "true":
+                tap(action)
+            continue
         later = next((n for n in nodes if any(n.get(attr, "").strip().casefold() in
                       ("set up later", "稍后设置") for attr in ("text", "content-desc"))), None)
         web = next((n for n in nodes if n.get("content-desc", "").startswith(

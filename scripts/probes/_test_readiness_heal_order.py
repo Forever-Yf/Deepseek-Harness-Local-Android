@@ -61,28 +61,29 @@ def body_of(fn_sig, text):
     return ""
 
 
-body = body_of(r"fun readiness\s*\(", src)
-check("A1", body != "", "readiness() 函数体没找到 —— 被改名或重构了？")
-# 2026-12-16 起 readiness() 把 node/gateDeps 的静态检查收进
-# missingRuntimeDependency(option)。顺序判据要在「readiness + 它调用的 helper」
-# 合并文本上比较，才等价于原来「heal 早于静态检查」的语义。
-helper = body_of(r"fun missingRuntimeDependency\s*\(", src)
-full = body + "\n" + helper
-
-# ---- 三个关键位置的相对顺序 ----
-i_heal = full.find("SelinuxContext.healTree")
-i_sentinel = full.find("SelinuxContext.firstDrifted")
-i_gate = full.find("gateDeps.firstOrNull")            # gateDeps 的实际判据行
-i_gate_alt = full.find("val missing = gateDeps")
-i_node = full.find("val nodeRel")
-if i_node < 0:
-    i_node = full.find("hasNode(option)")
-
+# 按调用点展开两层 helper。拼在末尾会漏掉提前调用的回归。
+code = re.sub(r"/\*.*?\*/|//[^\n]*", "", src, flags=re.S)
+body = body_of(r"fun readiness\s*\(", code)
+helper = body_of(r"fun missingRuntimeDependency\s*\(", code)
+tools = body_of(r"fun missingTools\s*\(", code)
+call = "missingRuntimeDependency(option)"
+check("A1", body.count(call) == 1 and call + "?.let { return Readiness.NeedsPackages(it) }" in body
+      and "val missing = missingTools(option)" in helper
+      and "return ctx.getString(missing.first().second)" in helper,
+      "readiness 必须按 missingTools 返回顺序报告第一个缺失依赖")
+full = body.replace(call, helper.replace("missingTools(option)", tools))
+i_heal = full.find("val healed = SelinuxContext.healTree(ctx, rootfs)")
+i_sentinel = full.find("val drifted = SelinuxContext.firstDrifted(ctx, sentinels)")
 check("A2", i_heal >= 0, "readiness() 里没有 SelinuxContext.healTree 调用")
-check("A3", i_sentinel >= 0, "readiness() 里没有 firstDrifted 探测 —— 会变成无条件全量 chcon")
-
-gate_pos = min([p for p in (i_gate, i_gate_alt) if p >= 0], default=-1)
-check("A4", gate_pos >= 0, "没找到 gateDeps 的判据（bin/bash、usr/bin/curl 那组）")
+check("A3", 0 <= i_sentinel < i_heal, "应先检查漂移再执行自愈")
+i_node = full.find("nodePath(option).trimStart('/') to R.string.linux_err_need_node")
+gate_pos = full.find('"bin/bash" to R.string.linux_err_need_bash')
+curl = full.find('"usr/bin/curl" to R.string.linux_err_need_bash')
+check("A4", 0 <= full.find("val gateDeps = listOf(") < i_node
+      and gate_pos >= 0 and curl > gate_pos
+      and re.search(r"return gateDeps\.filter \{ \(rel, _\) ->\s*"
+                    r"val tool = File\(rootfs, rel\)\s*!tool\.isFile \|\| !tool\.canExecute\(\)\s*\}", full[curl:]),
+      "必须按顺序校验 node、bash、curl 是可执行的普通文件")
 
 # ★核心断言：自愈位置必须早于两个静态检查
 if i_heal >= 0 and gate_pos >= 0:

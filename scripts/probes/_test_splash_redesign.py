@@ -197,18 +197,20 @@ for qualifier in ("values", "values-night"):
         check("%s %s logo contrast >=3:1" % (qualifier, style.get("name")),
               bool(surface and logo and _contrast(surface, logo) >= 3.0))
 
-# ── 引导页完成页鲸鱼 ──────────────────────────────────────────────────
-# 它底下压着 bg_onboarding_glow 径向光晕，而光晕在运行时被染成用户选的强调色
-# （OnboardingActivity.playDoneAnimation 里 selectedAccent.argb）。所以同一只鲸鱼
-# 要落在五种光晕上 —— 这里必须按每种强调色各算一遍，只看纯背景是不够的。
+# 封面与完成页都用主题主色绘制鲸鱼和光晕。
 _LAYOUT_ONB = read(os.path.join(
     ROOT, "app/src/main/res/layout/activity_onboarding.xml"))
-# 引导 v3 去掉了完成页（doneLogo + 光晕），鲸鱼只剩欢迎页这一只，落在 colorSurface 上。
 check("onboarding logo is tinted",
       re.search(r'android:src="@drawable/ic_launcher_foreground"\s*android:tint=', _LAYOUT_ONB)
       is not None)
+_android = "{http://schemas.android.com/apk/res/android}"
+_layout = ET.fromstring(_LAYOUT_ONB)
+_logos = [view for view in _layout.iter("ImageView")
+          if view.get(_android + "src") == "@drawable/ic_launcher_foreground"]
 check("onboarding logo tint does not reuse the splash tint",
-      "@color/onboarding_logo_tint" in _LAYOUT_ONB
+      len(_logos) == 2
+      and {view.get(_android + "id") for view in _logos} == {"@+id/obCoverLogo", "@+id/obDoneLogo"}
+      and all(view.get(_android + "tint") == "?attr/colorPrimary" for view in _logos)
       and "@color/splash_logo_tint" not in _LAYOUT_ONB)
 
 _onb_light = _hex_of("onboarding_logo_tint", _val)
@@ -233,6 +235,31 @@ def _composite(bg_hex, fg_hex, alpha):
     return "".join("%02X" % c for c in out)
 
 
+# 梯度底从 colorPrimaryContainer 变到 colorSurface，完成页则只有 colorSurface。
+# 两者各通道在固定调色板中都位于主色同侧，最差对比度是光晕最浓处叠加最接近主色的端点。
+_onboarding = read(os.path.join(ROOT, "app/src/main/java/app/dsh/mobile/OnboardingActivity.kt"))
+_alpha = {key: float(value) for key, value in re.findall(
+    r"const val GLOW_(CORE|MID)_ALPHA = ([0-9.]+)f", _onboarding)}
+check("both onboarding glows use the theme primary and tested alpha stops",
+      _onboarding.count(".background = glowDrawable()") == 2
+      and "val primary = MaterialColors.getColor(coverGlow, androidx.appcompat.R.attr.colorPrimary)" in _onboarding
+      and all("ColorUtils.setAlphaComponent(primary, (GLOW_%s_ALPHA * 255).toInt())" % key in _onboarding
+              for key in ("CORE", "MID"))
+      and 0 < _alpha.get("MID", 0) < _alpha.get("CORE", 0) <= 1)
+for qualifier in ("values", "values-night"):
+    palette = ET.parse(os.path.join(ROOT, "app/src/main/res", qualifier, "md3_palettes.xml"))
+    styles = palette.getroot().findall("style")
+    check("%s onboarding palettes found" % qualifier, len(styles) >= 4)
+    for style in styles:
+        roles = {item.get("name"): (item.text or "").strip().lstrip("#")
+                 for item in style.findall("item")}
+        primary = roles["colorPrimary"]
+        worst = min(_contrast(primary, _composite(roles[role], primary, int(_alpha["CORE"] * 255) / 255))
+                    for role in ("colorPrimaryContainer", "colorSurface"))
+        check("%s %s onboarding logo on glow >=3:1 (%.2f:1)" %
+              (qualifier, style.get("name"), worst), worst >= 3.0)
+
+# 保留旧静态资源及五种强调色的对比度回归检查。
 if _onb_light and _onb_night and _accents:
     _glow = 0.40          # bg_onboarding_glow 的 startColor #66FFFFFF ≈ 40%
     _onb_bg_light = _hex_of("bg", _val)

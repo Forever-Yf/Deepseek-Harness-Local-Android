@@ -130,7 +130,7 @@ reuse = {
     "ProfileGuardian": "隔离 overlay 复用 ProfileGuardian",
     "PluginKillSwitch.enforceBeforeBoot": "应急开关复用 PluginKillSwitch",
     "FrontendWarmup.healInstalled": "前端复用 FrontendWarmup",
-    "ProfilePluginProvisioner.restoreMissingStaged": "暂存 tgz 复用 ProfilePluginProvisioner",
+    "ProfilePluginProvisioner.repairStaged(ctx)": "暂存 tgz 复用 ProfilePluginProvisioner",
     "LogJanitor.sweep": "日志复用 LogJanitor",
 }
 for needle, why in reuse.items():
@@ -156,8 +156,14 @@ for fn_id in ("pnpm",):
     has_failed_branch = re.search(r'Status\.FAILED', seg) is not None
     chk(not has_failed_branch,
         "A6  %s 步里没有 Status.FAILED 分支（「没改写」是常态，不是失败）" % fn_id)
-chk('Status.SKIPPED, "no pnpm-workspace.yaml' in fr,
-    "A6b pnpm 步对「profile 还没装」显式 SKIPPED（不是 FAILED）")
+# 新配置没有自定义策略属于 CLEAN。只有确认文件不存在才能走该分支。
+chk(re.search(r'runStep\("pnpm", "pnpm workspace"\) \{\s*'
+              r'val policy = java\.io\.File\(\s*java\.io\.File\(EngineConfig\.dshHome\(ctx\), "profiles/web"\),\s*'
+              r'"pnpm-workspace.yaml",\s*\)\s*'
+              r'if \(java\.nio\.file\.Files\.notExists\(policy\.toPath\(\), java\.nio\.file\.LinkOption\.NOFOLLOW_LINKS\)\) \{\s*'
+              r'Step\("pnpm", "pnpm workspace", Status\.CLEAN, "no custom pnpm policy"\)\s*'
+              r'\} else if \(PluginCenter\.repairPnpmWorkspace\(ctx\)\) \{', fr),
+    "A6b pnpm 明确区分缺少自定义策略（CLEAN）与需要检查的已有文件")
 chk("dropped obsolete pnpm 11 build whitelist keys" in fr,
     "A6c 真改写时记为 FIXED 并说明改了什么")
 
@@ -170,14 +176,22 @@ chk("restored $n clobbered entry" in fr,
 print()
 print("[B] 顺序：属主最先、体检在最后、注册表在插件之前")
 
-i_own = fr.find('runStep("ownership"')
-i_lock = fr.find('runStep("stale-locks"')
-i_reg = fr.find('runStep("workspace-registry"')
-i_pnpm = fr.find('runStep("pnpm"')
-i_selfbefore = fr.find("SelfCheck.run(ctx)")
+# 在调用位置展开同步修复步骤，不能用 helper 定义的位置代表执行顺序。
+run = fr.partition("fun run(")[2].partition("internal fun shouldResume(")[0]
+stopped = fr.partition("private fun runStopped(")[2].partition("return steps")[0]
+call = "runStopped(app, includeReset, repairLinux)"
+chk(run.count(call) == 1 and "withStoppedEngineForMaintenance(" in run.partition(call)[0]
+    and 'runStep("kill-switch"' in stopped and 'runStep("deep-clean"' in stopped,
+    "B0  停机维护回调包含全部修复步骤")
+flow = run.replace(call, stopped)
+i_lock = flow.find('runStep("stale-locks"')
+i_reg = flow.find('runStep("workspace-registry"')
+i_pnpm = flow.find('runStep("pnpm"')
+i_selfbefore = flow.find("SelfCheck.run(ctx)")
+i_own = flow.find('runStep("ownership"')
 # after 体检是第二次出现
-i_selfafter = fr.find("SelfCheck.run(ctx)", i_selfbefore + 1) if i_selfbefore >= 0 else -1
-i_last = fr.find('runStep("kill-switch"')
+i_selfafter = flow.find("SelfCheck.run(ctx)", i_selfbefore + 1) if i_selfbefore >= 0 else -1
+i_last = flow.rfind('runStep("')
 
 chk(i_own >= 0 and i_own == min(x for x in (i_own, i_lock, i_reg, i_pnpm, i_last) if x >= 0),
     "B1  属主修复是第一步（后面每步都要读写 dsh-home，属主不对全废）")
@@ -239,7 +253,9 @@ chk("207" in br, "D5  部分失败返回 207（不是笼统 500）")
 ma = strip_comments(read(MA))
 chk("rowFullRepair" in ma, "D6  MaintenanceActivity 有「一键全面修复」入口")
 chk("FullRepair.run(" in ma, "D6b UI 真的调 FullRepair.run")
-chk("full-repair-last.txt" in ma or "fullRepairLast" in ma,
+chk(re.search(r'return Report\(\s*before = before, steps = steps, after = after,[\s\S]*?'
+              r'\)\.also \{ result ->\s*Log\.i\(TAG, summarize\(result\)\)\s*'
+              r'runCatching \{ File\(app\.filesDir, "full-repair-last.txt"\)\.writeText\(detail\(result\)\) \}', run),
     "D7  结果落盘（崩溃/重启后还能看上次修了什么）")
 chk("restartNeeded" in ma or "needsRestartFirst" in ma,
     "D8  UI 处理 restartNeeded（不静默丢「要重启」这个信息）")

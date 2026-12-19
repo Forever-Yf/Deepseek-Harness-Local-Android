@@ -139,7 +139,18 @@ void main() {
 
       Future<void> pickMood(DshMood mood) async {
         final card = find.byKey(ValueKey('settings-mood-' + mood.name));
-        await tester.ensureVisible(card);
+        // The personalization page grew a display-size section, so the mood
+        // grid can sit below the lazily built viewport on a small test screen.
+        await tester.scrollUntilVisible(
+          card,
+          240,
+          scrollable: find
+              .descendant(
+                of: find.byType(ListView).last,
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
         await frame();
         await tester.tap(card);
         await frame();
@@ -155,6 +166,10 @@ void main() {
         await frame();
       }
 
+      // Use the phone drawer, as in the settings integration tests.
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
       await tester.pumpWidget(const DshApp(preview: true));
       await frame();
       final shell = tester.state(find.byType(ChatShell));
