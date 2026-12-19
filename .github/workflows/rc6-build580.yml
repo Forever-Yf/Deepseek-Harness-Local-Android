@@ -1,0 +1,88 @@
+name: Publish rc.6 build 580
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rc6-build580.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.event.head_commit.message == 'release: v1.7.0-rc.6 build 580'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      SOURCE: 6f24a3c25dad8396a9a8a95168b50ad85c6a553f
+      TAG: v1.7.0-rc.6
+      TEST_RUN: '50465980719'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify tested source, checks and unchanged tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          git diff --exit-code "$SOURCE" HEAD -- app flutter_ui scripts .github/workflows/android-build.yml
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/git/ref/tags/$TAG" --jq .object.sha)" = 81b78ac3732f9e6266e1bcd7c1777f03b90f6db6
+          test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          for run in "$TEST_RUN" 50465980740 50465980726 50465980757; do
+            gh api "$repo/actions/runs/$run" | jq -e --arg sha "$SOURCE" \
+              '.head_sha==$sha and .event=="push" and .conclusion=="success" and .head_branch=="integrate/rc6-build580"'
+          done
+          gh api "$repo/actions/runs/$TEST_RUN/jobs?per_page=100" | jq -e \
+            '[.jobs[] | select(.conclusion=="success") | .name] as $ok |
+            (["verify-startup (fresh)", "verify-startup (upgrade)", "verify-startup (rc6)", "jvm-behaviour"] - $ok) == []'
+      - name: Verify the exact ARM64 artifacts from the tested run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir tested
+          while read -r id sha; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > candidate.zip
+            echo "$sha  candidate.zip" | sha256sum -c -
+            unzip -q -n candidate.zip '*-release*.apk' 'meta-arm64-v8a-*.json' -d tested
+          done <<'ARTIFACTS'
+          17300669267 094ef34dff1f4a66a1818446ea0ea0ed77ec916f53a2f45479ac16941ae9f66c
+          17301516264 0a4aa3da69746867907ee86f4e6a0cab48fd20f4b6d19ecd785094da02e9b8b1
+          ARTIFACTS
+      - name: Check the two signed ARM64 artifacts
+        run: |
+          set -euo pipefail
+          mkdir apk
+          tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
+          for kind in full noruntime; do
+            suffix=""
+            if [[ "$kind" == noruntime ]]; then suffix="-noruntime"; fi
+            file=apk/dsh-android-$TAG-build580-arm64-v8a-release$suffix.apk
+            cp tested/*-arm64-v8a-$TAG-release"$suffix".apk "$file"
+            cp "tested/meta-arm64-v8a-$kind.json" apk/
+            "$tools/apksigner" verify --print-certs "$file" > cert.txt
+            grep -F 'certificate SHA-256 digest: 0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443' cert.txt
+            "$tools/aapt" dump badging "$file" > info.txt
+            grep -F "package: name='app.dsh.mobile' versionCode='580' versionName='1.7.0-rc.6'" info.txt
+            python3 scripts/verify-apk-assets.py "$file" --expect-abi arm64-v8a --expect-package "$kind"
+          done
+          sha=$(jq -r '.sha256["arm64-v8a"]' "docs/releases/$TAG.json")
+          test "$(unzip -p apk/*-release.apk assets/runtime.zip | sha256sum | cut -d' ' -f1)" = "$sha"
+          sha256sum apk/*.apk
+      - name: Sign the updated APK index with the existing release key
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+        run: |
+          bash scripts/publish-update-index.sh --channel stable --tag "$TAG" \
+            --apk-dir apk --out-dir release --notes-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
+      - name: Add build 580 to the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/publish-rc6-build580.py
