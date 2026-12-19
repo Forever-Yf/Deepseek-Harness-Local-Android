@@ -73,8 +73,8 @@ def build(root: Path, home: str, workspace: str, *, omit_second_title=False):
                 content=[dict(type="text",text=msg)] + (refs if i == 0 else []))),
             dict(type="turn/end",seq=2,time=created+3,data=dict(turn=1,reason=None)),
             dict(type="session/title",seq=3,time=created+4,data=dict(title=title,messageSeqs=[],source=dict(kind="user")))]
-        raw = b"".join(frame(encode(x)) if i else encode(x) for x in lines)
-        log = f"sessions/{key(cwd)}/{sid}/session.v4.jsonl" + (".zstd" if i else "")
+        raw = b"".join(frame(encode(x)) for x in lines) if i else frame(b"".join(map(encode,lines)))
+        log = f"sessions/{key(cwd)}/{sid}/session.v4.jsonl.zstd"
         put(log, raw)
         cache = f"storages/session_projcache/sessions/{sid}.json"
         ident = dict(formatVersion=4, createdAt=created, cwd=cwd, isSeeded=False, inheritedEventCount=0)

@@ -160,18 +160,11 @@ def stage(root):
     uid = shell('stat -c %u ' + DATA)
     assert uid.isdigit() and int(uid)>=10000
     # The app has already configured managed storage in the disposable emulator.
-    if SCENARIO=='external' and not shell('test -L '+HOME+'/sessions && echo yes',False):
-        # Exercise the other supported session layout on this disposable device.
-        shell('mkdir -p '+EXTERNAL+'/sessions')
-        if exists(HOME+'/sessions'):
-            shell('mv '+HOME+'/sessions '+HOME+'/before-qa-sessions')
-        shell('ln -s '+EXTERNAL+'/sessions '+HOME+'/sessions')
-        shell('chown -h '+uid+':'+uid+' '+HOME+'/sessions')
-        shell('restorecon -RF '+HOME)
-        print('Fixture paths',shell('ls -ldZ '+HOME+'/sessions '+HOME+' '+EXTERNAL+'/sessions'))
     session_dir = shell('readlink -f ' + HOME + '/sessions')
     assert session_dir in (HOME+'/sessions', EXTERNAL+'/sessions', EXT+'/Android/data/'+PKG+'/files/dshdata/sessions'),session_dir
     print('Session root',session_dir)
+    if SCENARIO=='external':
+        assert session_dir==EXTERNAL+'/sessions', 'Expected the app to make the managed link itself'
     expected=seed593.build(root,HOME,WS)
     stage_private(root,uid)
     pref = ET.fromstring(read(PREF)) if exists(PREF) else ET.Element('map')
@@ -384,6 +377,8 @@ def main():
     assert adb('get-serialno').startswith('emulator-') and shell('getprop ro.kernel.qemu')=='1'
     assert shell('getprop ro.build.version.sdk')=='35'
     assert shell('pm path '+PKG,False)=='', 'requires a new empty AVD'
+    if SCENARIO=='external':
+        shell('mkdir -p '+EXTERNAL+'/sessions '+EXTERNAL+'/workspaces')
     print(adb('install','candidate.apk'))
     grant()
     startup.launch((),first=True)
