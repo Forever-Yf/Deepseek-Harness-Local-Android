@@ -7,7 +7,7 @@ from pathlib import Path
 from shlex import quote as q
 import re
 import subprocess as sp
-import sys
+MERGE = os.environ.get('BACKUP_SCENARIO') == 'merge'
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -81,7 +81,7 @@ def page():
     idle()
     s = shell('am start -W -n ' + PKG + '/.BackupActivity', False)
     ns = nodes()
-    if not find(ns, lambda n: rid(n)=='rowExportData'):
+    if find(ns, lambda n: rid(n)=='rowExportData') is None:
         print(s[:300], screen(ns))
         raise AssertionError('Native backup page was not reached')
     return ns
@@ -119,9 +119,13 @@ def import_zip(path):
     opened = False
     for attempt in range(9):
         ns = nodes()
-        if opened and any(n.get('package')==PKG for n in ns):
+        if opened and any(rid(n)=='rowImportData' or n.get('package')==PKG for n in ns):
             break
-        item = find(ns,lambda n: filename in label(n) or filename[:-4] in label(n))
+        if attempt == 0:
+            print('Picker candidates',screen(ns)[:18])
+        item = find(ns,lambda n: rid(n)!='preview_icon' and label(n).startswith(filename[:-4]))
+        if item is None:
+            item = find(ns,lambda n: rid(n)=='title' and label(n).startswith('dsh-backup-'))
         accept = find(ns,lambda n: label(n).lower() in ('open','打开','select','选择'))
         if opened and accept is not None:
             hit(accept)
@@ -154,6 +158,13 @@ def stage(root):
     uid = shell('stat -c %u ' + DATA)
     assert uid.isdigit() and int(uid)>=10000
     # The app has already configured managed storage in the disposable emulator.
+    if MERGE and not shell('test -L '+HOME+'/sessions && echo yes',False):
+        # Exercise the other supported session layout on this disposable device.
+        shell('mkdir -p '+EXTERNAL+'/sessions')
+        if exists(HOME+'/sessions'):
+            shell('mv '+HOME+'/sessions '+HOME+'/before-qa-sessions')
+        shell('ln -s '+EXTERNAL+'/sessions '+HOME+'/sessions')
+        shell('chown -h '+uid+':'+uid+' '+HOME+'/sessions')
     session_dir = shell('readlink -f ' + HOME + '/sessions')
     assert session_dir in (HOME+'/sessions', EXTERNAL+'/sessions', EXT+'/Android/data/'+PKG+'/files/dshdata/sessions'),session_dir
     print('Session root',session_dir)
@@ -180,7 +191,14 @@ def stage(root):
     return expected
 
 def verify_disk(expected, work):
-    seed593.verify(expected,lambda rel:read(HOME+'/'+rel))
+    registry = json.loads(read(HOME+'/storages/workspace.json'))
+    print('Workspace shape',[(wid,len(row['sessionIds']),row['title'][:42]) for wid,row in registry['tables']['workspaces'].items()])
+    seed593.verify(expected,lambda rel:read(HOME+'/'+rel),allow_existing=MERGE)
+    if MERGE:
+        current=expected['local_default']
+        assert current==registry['global']['defaultWorkspaceId']
+        assert expected['local_title']==registry['tables']['workspaces'][current]['title']
+        assert set(expected['local_ids'])<=set(registry['tables']['workspaces'][current]['sessionIds'])
     assert read(WORKFILE)==work, 'workspace note mismatch'
     assert read(NESTED)==BIN,'binary file mismatch'
     assert not exists(WS+'/QA593/node_modules/omit.txt')
@@ -189,6 +207,67 @@ def verify_disk(expected, work):
     assert any(x.get('name')=='mode' and x.text=='dark' for x in prefs)
     assert all(x.get('name')!='fixture_unlisted' for x in prefs)
     print('PASS disk check, workspace note and 65792-byte binary, selected preferences, exclusions')
+
+
+def verify_titles_ui(expected):
+    # Verify that Flutter can actually discover the restored records.
+    startup.verify_native_chat()
+    for i in range(6):
+        ns = nodes()
+        button=find(ns, lambda n: any(x in label(n).lower() for x in ('open session drawer', 'show session sidebar','打开会话抽屉','展开会话侧栏')))
+        if button is not None:
+            hit(button)
+            break
+        if i==2:
+            print('Session menu lookup',screen(ns)[:15])
+            adb('shell','input','swipe',1,700,540,700,340)
+    for i in range(6):
+        ns=nodes()
+        text=' '.join(label(n) for n in ns)
+        if '图文附件' in text: break
+        if i==3: print('Restored drawer',screen(ns))
+    assert '图文附件' in text, ('pinned session missing in drawer',screen(ns))
+    print('PASS restored pinned title in Flutter drawer')
+    toggle=find(ns,lambda n: re.search(r'归档\s*1\b',label(n)) is not None)
+    if toggle is None:
+        toggle=find(ns,lambda n: label(n).strip() in ('归档','Archived','Archive'))
+    assert toggle is not None, ('archive tab unavailable',screen(ns))
+    hit(toggle)
+    for i in range(5):
+        ns=nodes()
+        if any('多帧日志' in label(n) for n in ns): break
+    assert any('多帧日志' in label(n) for n in ns), ('archive session missing',screen(ns))
+    print('PASS restored multi-frame title in Flutter archive view')
+
+
+def check_damaged(backup, raw, expected):
+    from io import BytesIO
+    broken = BytesIO()
+    target = next(k for k in expected['attachments'] if '/objects/' in k)
+    with zipfile.ZipFile(BytesIO(raw)) as src, zipfile.ZipFile(broken,'w',compression=zipfile.ZIP_DEFLATED) as out:
+        for rel in src.namelist():
+            content = src.read(rel)
+            if rel == target:
+                content = bytes([content[0] ^ 1]) + content[1:]
+            out.writestr(rel,content)
+    old = read(HOME+'/'+expected['registry'])
+    write(backup,broken.getvalue())
+    try:
+        import_zip(backup)
+    except AssertionError as error:
+        if 'Invalid attachment:' not in str(error):
+            raise
+    else:
+        raise AssertionError('App accepted a damaged image')
+    assert not exists(WORKFILE) and read(HOME+'/'+expected['registry'])==old
+    for session in expected['sessions']:
+        assert not exists(HOME+'/'+session['log'])
+    for path in expected['attachments']:
+        assert not exists(HOME+'/'+path)
+    write(backup,raw)
+    assert read(backup)==raw
+    print('PASS invalid attachment rejected before writing any session, project file or registry')
+
 
 def main():
     assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('GITHUB_REPOSITORY')=='Forever-Yf/Deepseek-Harness-Local-Android'
@@ -217,7 +296,7 @@ def main():
         assert z.testzip() is None
         manifest=json.loads(z.read('manifest.json'))
         print('Counts',manifest['counts'])
-        print('Entries',z.namelist()[:42])
+        print('ZIP checked',len(z.namelist()),'entries')
         assert manifest['schemaVersion']==2
         assert len(set(z.namelist()))==len(z.namelist())
         seed593.verify(expected, z.read, archive=True)
@@ -238,6 +317,16 @@ def main():
     assert read(backup)==raw
     print('PASS empty destination verified, ZIP unchanged')
     grant()
+    if MERGE:
+        startup.launch((), first=True)
+        time.sleep(3)
+        idle()
+        before=json.loads(read(HOME+'/storages/workspace.json'))
+        existing=before['global']['defaultWorkspaceId']
+        row=before['tables']['workspaces'][existing]
+        expected.update(local_default=existing,local_title=row['title'],local_ids=row['sessionIds'])
+        print('New default group',existing,row['title'],len(row['sessionIds']))
+        check_damaged(backup,raw,expected)
     import_zip(backup)
     verify_disk(expected, WORKDATA)
     print('PASS clean restore')
@@ -253,6 +342,7 @@ def main():
     time.sleep(4)
     verify_disk(expected,local)
     print('PASS cold engine startup, workspace registry and all samples still present')
+    verify_titles_ui(expected)
     print('ALL BACKUP 593 CHECKS PASSED')
 
 if __name__=='__main__':

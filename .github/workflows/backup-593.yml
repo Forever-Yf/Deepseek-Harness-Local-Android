@@ -9,6 +9,12 @@ jobs:
   roundtrip:
     if: github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android'
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [clean, merge]
+    env:
+      BACKUP_SCENARIO: ${{ matrix.scenario }}
     timeout-minutes: 21
     steps:
       - uses: actions/checkout@v4
