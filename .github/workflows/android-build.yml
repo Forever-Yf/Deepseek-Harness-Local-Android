@@ -87,8 +87,8 @@ jobs:
   build-hardssh:
     if: >-
       github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
-      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.5' ||
-      github.event.head_commit.message != 'release: v1.7.0-rc.5'
+      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.6' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.6'
     runs-on: ubuntu-24.04
     steps:
       - name: 校验 tag 格式（正式版 v1.2.3 / 试发行 v1.2.3-beta）
@@ -141,8 +141,8 @@ jobs:
   pack-profile-plugins:
     if: >-
       github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
-      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.5' ||
-      github.event.head_commit.message != 'release: v1.7.0-rc.5'
+      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.6' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.6'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -191,8 +191,8 @@ jobs:
   fetch-runtime:
     if: >-
       github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
-      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.5' ||
-      github.event.head_commit.message != 'release: v1.7.0-rc.5'
+      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.6' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.6'
     permissions:
       contents: read
       actions: read
@@ -213,7 +213,7 @@ jobs:
           node-version: "24.24.0"
 
       - name: 安装兜底构建依赖
-        if: github.ref != 'refs/tags/v1.7.0-rc.5'
+        if: github.ref != 'refs/tags/v1.7.0-rc.6'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq apt dpkg-dev zip unzip
@@ -229,7 +229,7 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_REF" = "refs/tags/v1.7.0-rc.5" ]; then
+          if [ "$GITHUB_REF" = "refs/tags/v1.7.0-rc.6" ]; then
             # 使用与模拟器测试完全相同的 ZIP。构建产物过期后只允许同一版本同一哈希的归档。
             abi="${{ matrix.abi }}"
             lock="docs/releases/$GITHUB_REF_NAME.json"
@@ -330,8 +330,8 @@ jobs:
   jvm-behaviour:
     if: >-
       github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
-      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.5' ||
-      github.event.head_commit.message != 'release: v1.7.0-rc.5'
+      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.6' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.6'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -1151,7 +1151,7 @@ jobs:
           fetch-tags: true
 
       - name: Require successful clean-install tests on the pinned build
-        if: github.ref == 'refs/tags/v1.7.0-rc.5'
+        if: github.ref == 'refs/tags/v1.7.0-rc.6'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1381,7 +1381,7 @@ jobs:
        vars.ENABLE_CI_IN_FORK == 'true')
       && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main'
-      && github.event.head_commit.message != 'release: v1.7.0-rc.5'
+      && github.event.head_commit.message != 'release: v1.7.0-rc.6'
       && needs.build-apk.result == 'success'
     needs: [build-apk]
     runs-on: ubuntu-24.04
@@ -1594,8 +1594,8 @@ jobs:
     if: >-
       always() && (
       github.repository != 'Forever-Yf/Deepseek-Harness-Local-Android' ||
-      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.5' ||
-      github.event.head_commit.message != 'release: v1.7.0-rc.5')
+      github.event_name != 'push' || github.ref != 'refs/heads/release/v1.7.0-rc.6' ||
+      github.event.head_commit.message != 'release: v1.7.0-rc.6')
     runs-on: ubuntu-24.04
     steps:
       - name: Ergebnis-Tabelle

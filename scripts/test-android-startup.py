@@ -82,21 +82,27 @@ def onboard():
         if not resumed("OnboardingActivity"):
             continue
         nodes = ui_nodes()
-        later = next((n for n in nodes if n.get("text", "").casefold() == "set up later"), None)
+        later = next((n for n in nodes if any(n.get(attr, "").strip().casefold() in
+                      ("set up later", "稍后设置") for attr in ("text", "content-desc"))), None)
+        web = next((n for n in nodes if n.get("content-desc", "").startswith(
+                    ("Web interface,", "网页界面,"))), None)
+        button = by_id(nodes, "btnNext")
+        print(f"Wizard {i}: nodes={len(nodes)}, later={later is not None}, "
+              f"web={web is not None}, next={button is not None}", flush=True)
         if later is not None:
             tap(later)  # also advances to the next page
             continue
-        web = next((n for n in nodes if n.get("content-desc", "").startswith("Web interface,")), None)
         if web is not None:
-            if web.get("checked") != "true":
+            # markCard sets isSelected. MaterialCardView's own checked flag
+            # is independent. Selecting Web again is idempotent.
+            if web.get("selected") != "true":
                 tap(web)
-                continue
+                time.sleep(0.5)
         elif any(by_id(nodes, name) is not None for name in
                  ("pageModel", "modelContainer", "pageInterface", "uiContainer")):
             # The bottom action may be below the fold on the 720x1600 AVD.
             adb("shell", "input", "swipe", 360, 1180, 360, 440, 350)
             continue
-        button = by_id(nodes, "btnNext")
         if button is not None:
             tap(button)
     raise AssertionError("onboarding did not return to MainActivity")

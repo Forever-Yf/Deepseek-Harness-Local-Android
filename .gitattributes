@@ -16,6 +16,7 @@
 *.ttf binary
 *.otf binary
 *.so binary
+lab-usbinder/src/main/assets/*/broker binary
 
 # 脚本与工作流必须是 LF（CI 上 CRLF 会导致 bad interpreter）
 *.sh text eol=lf

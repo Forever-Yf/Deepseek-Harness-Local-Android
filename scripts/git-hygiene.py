@@ -118,6 +118,9 @@ def check_crlf(remote_sha: str | None) -> None:
         if n.lower().endswith(BINARY):
             continue
         blob = subprocess.run(["git", "show", f"HEAD:{n}"], capture_output=True)
+        # 打包进 assets 的 ELF 可执行文件（如 broker）可能没有扩展名。
+        if blob.stdout.startswith(b"\x7fELF"):
+            continue
         if blob.returncode == 0 and b"\r\n" in blob.stdout:
             bad.append(n)
     if bad:

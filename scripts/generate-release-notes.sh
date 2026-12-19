@@ -37,6 +37,9 @@ if [ "$MODE" = "tag" ]; then
   # 只认语义化版本 tag（排除 edge / list 之类的滚动 tag）
   PREV=$(git tag --merged "${TAG}^" --sort=-v:refname 2>/dev/null \
     | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+  if [[ "$TAG" == v1.7.0-rc.* ]]; then
+    PREV=$(git tag --merged "${TAG}^" --sort=-v:refname 'v1.7.0-rc.*' | head -1 || true)
+  fi
   if [ -n "$PREV" ]; then
     RANGE="${PREV}..${TAG}"
     COMPARE="[${PREV}...${TAG}](https://github.com/${REPO}/compare/${PREV}...${TAG})"
@@ -148,7 +151,7 @@ while IFS=$'\t' read -r short subject; do
     *) type=other ;;
   esac
   printf -- '- %s (`%s`)\n' "$subject" "$short" >> "$TMP/$type.md"
-done < <(git log "${LOG_ARGS[@]}" --pretty=format:'%h%x09%s%n')
+done < <(git log "${LOG_ARGS[@]}" -n 100 --pretty=format:'%h%x09%s%n')
 
 # 安装包清单：文件名 / 架构 / 形态 / 类型 / 大小 / SHA-256
 : > "$TMP/assets.md"
@@ -216,6 +219,10 @@ PLUGIN_REF="${HARDSSH_VERSION:-}"
   echo ""
   echo "## 变更内容"
   echo ""
+  if [ "$COUNT" -gt 100 ]; then
+    echo "以下按类型列出最近 100 个提交，完整变更见 ${COMPARE}。"
+    echo ""
+  fi
   for key in feat fix perf refactor build ci docs test style other; do
     if [ -s "$TMP/$key.md" ]; then
       case "$key" in
@@ -250,9 +257,9 @@ PLUGIN_REF="${HARDSSH_VERSION:-}"
   echo ""
   echo "拿不准自己的架构？在开发者选项里开启 USB 调试后执行："
   echo ""
-  echo '\`\`\`bash'
+  echo '```bash'
   echo "adb shell getprop ro.product.cpu.abi"
-  echo '\`\`\`'
+  echo '```'
   echo ""
   echo "| 输出 | 说明 |"
   echo "| --- | --- |"
