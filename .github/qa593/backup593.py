@@ -247,33 +247,43 @@ def verify_titles_ui(expected):
 
 
 def verify_messages():
-    # Start on the archive tab. Opening a log can append new events, so this
-    # deliberately follows the byte-for-byte checks with both logs still closed.
-    def open_and_check(row, words):
-        ns=nodes()
-        btn=find(ns,lambda n: row in label(n))
-        assert btn is not None,('missing row',row,screen(ns))
-        hit(btn)
-        for _ in range(6):
+    # Checks only on the post-restore emulator, after byte comparisons. Opening
+    # sessions can append events. Archived rows have no onTap until unarchived.
+    def wait_row(phrase):
+        for _ in range(5):
             ns=nodes()
-            text=' '.join(label(n) for n in ns)
-            if all(w in text for w in words):
-                print('PASS Flutter rendered user text and expected attachment labels for',row)
-                return ns
-        print('Testing synthetic fixtures only', screen(ns))
-        raise AssertionError(('unrendered chat elements',row,[w for w in words if w not in text]))
-    ns=open_and_check('多帧日志',['593-B','保留中文'])
-    btn=find(ns,lambda n: 'open session drawer' in label(n).lower() or '打开会话抽屉' in label(n))
-    if btn is not None:
-        hit(btn)
-    else:
-        adb('shell','input','swipe',1,700,540,700,340)
+            n=find(ns, lambda n: phrase in label(n))
+            if n is not None: return n
+        raise AssertionError(('missing row',phrase,screen(ns)))
+    words=['正文一','593-A','图593.png','记录 593.txt']
+    row='图文附件'
+    if SCENARIO=='archive':
+        hit(wait_row('会话操作'))
+        hit(wait_row('取消归档'))
+        for _ in range(5):
+            ns=nodes()
+            if any('没有已归档的会话' in label(n) for n in ns): break
+            confirm=find(ns,lambda n: label(n) in ('确认','确定','取消归档'))
+            if confirm is not None:hit(confirm)
+        doc=state('unarchive')
+        assert seed593.IDS[1] not in doc['global']['archivedSessionIds']
+        print('PASS unarchive via Flutter session menu')
+        words=['593-B','保留中文']
+        row='多帧日志'
     ns=nodes()
-    if not any('图文附件' in label(n) for n in ns):
-        print('Reopened drawer',screen(ns))
-        toggle=find(ns,lambda n: any(x in label(n) for x in ('返回会话','返回列表','查看全部','未归档','返回','全部会话','所有会话','当前会话','显示会话','活跃','取消归档视图')))
-        if toggle is not None:hit(toggle)
-    open_and_check('图文附件',['正文一','593-A','图593.png','记录 593.txt'])
+    back=find(ns, lambda n: label(n)=='返回会话')
+    if back is not None:hit(back)
+    btn=wait_row(row)
+    hit(btn)
+    for _ in range(7):
+        ns=nodes()
+        text=' '.join(label(n) for n in ns)
+        if all(w in text for w in words):
+            print('PASS Flutter rendered user text and all expected labels for',row,words)
+            return
+    print('Synthetic chat screen',screen(ns))
+    raise AssertionError(('unrendered chat elements',row,[w for w in words if w not in text]))
+
 
 def check_damaged(backup, raw, expected):
     from io import BytesIO
@@ -458,10 +468,20 @@ def main():
         if exists(WS): break
         time.sleep(1)
     assert exists(WS)
-    idle()
     print(adb('root'))
     adb('wait-for-device')
     assert shell('id -u')=='0', 'requires SDK userdebug emulator for synthetic fixture setup'
+    # A newly created project and the Web UI may be ready before the initial
+    # blank session is fully written, especially on a busy CI host.
+    for _ in range(35):
+        name=shell("find "+HOME+"/sessions/ -type f -name 'session.v4.jsonl.zstd' | head -1",False)
+        if name.startswith(HOME) and name.split('/')[-2].encode() in read(HOME+'/'+seed593.REGISTRY):
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError('web onboarding did not finish creating its first session')
+    time.sleep(2)
+    idle()
     print('Storage setup',shell("logcat -d | grep -E 'externalise sessions|workspaces=false|dsh-home/sessions|publicDataRoot:|externalise failed:|public storage NOT writable' | tail -10",False))
     adb('logcat','-c')
     describe_original()
@@ -544,7 +564,7 @@ def main():
     verify_titles_ui(expected)
     verify_disk(expected,local)
     print('PASS cold engine startup, workspace registry and all samples still present')
-    if SCENARIO=='messages': verify_messages()
+    if SCENARIO in ('messages','archive'): verify_messages()
     print('ALL BACKUP 593 CHECKS PASSED')
 
 if __name__=='__main__':
