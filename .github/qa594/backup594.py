@@ -189,7 +189,7 @@ def stage(root):
         shell(f'chown -R {uid}:{uid} {q(session_dir)} && restorecon -RF {q(session_dir)}')
     return expected
 
-def verify_disk(expected, work):
+def verify_disk(expected, work, *, before_clear=False):
     registry = json.loads(read(HOME+'/storages/workspace.json'))
     print('Workspace shape',[(wid,len(row['sessionIds']),row['title'][:42]) for wid,row in registry['tables']['workspaces'].items()])
     check_private(registry)
@@ -202,11 +202,17 @@ def verify_disk(expected, work):
     assert read(WORKFILE)==work, 'workspace note mismatch'
     assert read(WS+'/QA593/session.v4.jsonl')==WORKDATA, 'ordinary JSONL project file was lost'
     assert read(NESTED)==BIN,'binary file mismatch'
-    assert not exists(WS+'/QA593/node_modules/omit.txt')
-    assert not exists(HOME+'/profiles/web/fixture-omit.txt')
+    # Package updates preserve local-only data. Only a subsequent wipe + ZIP
+    # restore must omit these excluded files and nonportable settings.
+    for path in [WS+'/QA593/node_modules/omit.txt', HOME+'/profiles/web/fixture-omit.txt']:
+        if before_clear:
+            assert read(path)==b'EXCLUDED_593', ('Upgrade changed excluded local file',path)
+        else:
+            assert not exists(path), ('A local-only file was exported or restored',path)
     prefs=ET.fromstring(read(PREF))
     assert any(x.get('name')=='mode' and x.text=='dark' for x in prefs)
-    assert all(x.get('name')!='fixture_unlisted' for x in prefs)
+    private=[x.text for x in prefs if x.get('name')=='fixture_unlisted']
+    assert private==(['EXCLUDED_593'] if before_clear else [])
     print('PASS disk check, workspace note and 65792-byte binary, selected preferences, exclusions')
 
 
@@ -549,11 +555,11 @@ def main():
         print('Upgrading signed Build 593 in place to 594 before restore testing')
         assert 'Success' in adb('install','-r','candidate.apk')
         assert 'versionCode=594 ' in shell('dumpsys package '+PKG)
-        verify_disk(expected,WORKDATA)
+        verify_disk(expected,WORKDATA,before_clear=True)
         assert read(backup)==raw
         startup.launch((), first=True)
         verify_titles_ui(expected)
-        verify_disk(expected,WORKDATA)
+        verify_disk(expected,WORKDATA,before_clear=True)
         print('PASS signed 593 to 594 in-place upgrade, prior conversation hashes, files and visible titles')
         idle()
     assert 'Success' in shell('pm clear '+PKG)
