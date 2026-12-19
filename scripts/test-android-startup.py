@@ -54,7 +54,8 @@ def resumed(activity):
 
 
 def ui_nodes():
-    xml = adb("exec-out", "uiautomator", "dump", "/dev/tty", check=False)
+    xml = adb("shell", "p=/data/local/tmp/dsh-rc6-ui.xml; rm -f $p; "
+              "uiautomator dump $p >/dev/null && cat $p; rm -f $p", check=False)
     if "<hierarchy" not in xml or "</hierarchy>" not in xml:
         return []
     root = ET.fromstring(xml[xml.index("<hierarchy"):xml.index("</hierarchy>") + 12])
@@ -80,17 +81,23 @@ def onboard():
         if i and resumed("MainActivity"):
             return
         if not resumed("OnboardingActivity"):
+            print("Wizard waiting for activity", i, "native", resumed("NativeChatActivity"))
             continue
         nodes = ui_nodes()
-        later = next((n for n in nodes if n.get("text", "").casefold() == "set up later"), None)
+        def matches(n, label):
+            return any(n.get(attr, "").strip().casefold().split(",")[0] == label.casefold()
+                       for attr in ("text", "content-desc"))
+        later = next((n for n in nodes if matches(n, "Set up later") or matches(n, "稍后设置")), None)
+        web = next((n for n in nodes if matches(n, "Web interface") or matches(n, "网页界面")), None)
+        visible = [n.get("resource-id", "").split("/")[-1] for n in nodes if n.get("resource-id")]
+        print("Wizard", i, "nodes", len(nodes), visible[:24], "later", later is not None,
+              "web", web is not None, "checked", web.get("checked") if web is not None else None)
         if later is not None:
-            tap(later)  # also advances to the next page
+            tap(later)
             continue
-        web = next((n for n in nodes if n.get("content-desc", "").startswith("Web interface,")), None)
         if web is not None:
-            if web.get("checked") != "true":
-                tap(web)
-                continue
+            tap(web)
+            time.sleep(0.5)
         elif any(by_id(nodes, name) is not None for name in
                  ("pageModel", "modelContainer", "pageInterface", "uiContainer")):
             # The bottom action may be below the fold on the 720x1600 AVD.
@@ -98,7 +105,11 @@ def onboard():
             continue
         button = by_id(nodes, "btnNext")
         if button is not None:
+            print("Tap next", button.get("bounds"))
             tap(button)
+        elif not nodes and i >= 2:
+            # The cover may not return an idle window on a slow emulator.
+            adb("shell", "input", "tap", 535, 1470)
     raise AssertionError("onboarding did not return to MainActivity")
 
 
@@ -106,6 +117,7 @@ def verify_native_chat():
     for _ in range(8):
         button = by_id(ui_nodes(), "btnNativeChat")
         if button is not None:
+            print("Native chat action", button.get("bounds"))
             tap(button)
             break
         time.sleep(1)
@@ -116,6 +128,8 @@ def verify_native_chat():
         logs = adb("logcat", "-d", "-s", "NativeChatFade", "AndroidRuntime", "EngineSupervisor")
         for error in ("launch handoff failed:", "Process: app.dsh.mobile,", "engine exited"):
             assert error not in logs, error
+        if _ % 10 == 0:
+            print("Native ready", _, resumed("NativeChatActivity"), "fade events", logs.count("NativeChatFade"))
         if "backdrop released by flutter" in logs and resumed("NativeChatActivity"):
             print("PASS Web to Flutter chat handoff and content-ready callback", flush=True)
             return
@@ -136,6 +150,10 @@ def launch(occupied, first=False):
     for _ in range(100 if first else 55):
         logs = adb("logcat", "-d", "-s", "EngineSupervisor", "AgentBridge", "DshWebView", "AndroidRuntime")
         ports = re.search(r"local ports: web=(\d+) bridge=(\d+)", logs)
+        if _ % 10 == 0:
+            print("Health poll", _, {s: logs.count(s) for s in ("local ports:", "plugin health: ok=true",
+                  "engine healthy on :", "WebUI finished on :", "Process: app.dsh.mobile,", "engine exited")},
+                  "native", resumed("NativeChatActivity"))
         if ports and "plugin health: ok=true" in logs and "engine healthy on :" in logs and "WebUI finished on :" in logs:
             break
         if "Process: app.dsh.mobile," in logs or "plugin health: ok=false" in logs:
