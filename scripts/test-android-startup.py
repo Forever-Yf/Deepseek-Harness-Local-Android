@@ -47,24 +47,79 @@ def get(port, path="/"):
         adb("forward", "--remove", f"tcp:{local}")
 
 
+def resumed(activity):
+    top = adb("shell", "dumpsys", "activity", "activities")
+    return any(f"{PACKAGE}/.{activity}" in s for s in top.splitlines()
+               if "mResumedActivity:" in s or "topResumedActivity=" in s)
+
+
+def ui_nodes():
+    xml = adb("exec-out", "uiautomator", "dump", "/dev/tty", check=False)
+    if "<hierarchy" not in xml or "</hierarchy>" not in xml:
+        return []
+    root = ET.fromstring(xml[xml.index("<hierarchy"):xml.index("</hierarchy>") + 12])
+    return [n for n in root.iter("node") if n.get("package") == PACKAGE]
+
+
+def by_id(nodes, name):
+    return next((n for n in nodes if n.get("resource-id") == f"{PACKAGE}:id/{name}"), None)
+
+
+def tap(node):
+    a, b, c, d = map(int, re.findall(r"-?\d+", node.attrib["bounds"]))
+    assert a < c and b < d, "control is not visible"
+    adb("shell", "input", "tap", (a + c) // 2, (b + d) // 2)
+
+
 def onboard():
-    for _ in range(18):
+    # On a fresh emulator the model wizard defaults to opening a browser
+    # for sign-in. Select "later" and test Web before the Flutter handoff.
+    # The previous APK has neither of these pages.
+    for i in range(22):
         time.sleep(1.5)
-        top = adb("shell", "dumpsys", "activity", "activities")
-        lines = [s for s in top.splitlines() if "mResumedActivity:" in s or "topResumedActivity=" in s]
-        if _ > 0 and any(".MainActivity" in line for line in lines):
+        if i and resumed("MainActivity"):
             return
-        if not any("OnboardingActivity" in line for line in lines):
+        if not resumed("OnboardingActivity"):
             continue
-        xml = adb("exec-out", "uiautomator", "dump", "/dev/tty", check=False)
-        x, y = 535, 1470
-        if "<hierarchy" in xml and "</hierarchy>" in xml:
-            root = ET.fromstring(xml[xml.index("<hierarchy"):xml.index("</hierarchy>") + 12])
-            target = next((n for n in root.iter("node") if n.get("resource-id", "").endswith(":id/btnNext")), None)
-            if target is not None:
-                a, b, c, d = map(int, re.findall("[0-9]+", target.attrib["bounds"]))
-                x, y = (a + c) // 2, (b + d) // 2
-        adb("shell", "input", "tap", x, y)
+        nodes = ui_nodes()
+        later = next((n for n in nodes if n.get("text", "").casefold() == "set up later"), None)
+        if later is not None:
+            tap(later)  # also advances to the next page
+            continue
+        web = next((n for n in nodes if n.get("content-desc", "").startswith("Web interface,")), None)
+        if web is not None:
+            if web.get("checked") != "true":
+                tap(web)
+                continue
+        elif any(by_id(nodes, name) is not None for name in
+                 ("pageModel", "modelContainer", "pageInterface", "uiContainer")):
+            # The bottom action may be below the fold on the 720x1600 AVD.
+            adb("shell", "input", "swipe", 360, 1180, 360, 440, 350)
+            continue
+        button = by_id(nodes, "btnNext")
+        if button is not None:
+            tap(button)
+    raise AssertionError("onboarding did not return to MainActivity")
+
+
+def verify_native_chat():
+    for _ in range(8):
+        button = by_id(ui_nodes(), "btnNativeChat")
+        if button is not None:
+            tap(button)
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError("native chat entry missing from the web toolbar")
+    for _ in range(45):
+        time.sleep(1)
+        logs = adb("logcat", "-d", "-s", "NativeChatFade", "AndroidRuntime", "EngineSupervisor")
+        for error in ("launch handoff failed:", "Process: app.dsh.mobile,", "engine exited"):
+            assert error not in logs, error
+        if "backdrop released by flutter" in logs and resumed("NativeChatActivity"):
+            print("PASS Web to Flutter chat handoff and content-ready callback", flush=True)
+            return
+    raise AssertionError("Flutter chat did not confirm its first content frame")
 
 
 def assert_previous(occupied):
@@ -160,6 +215,7 @@ def main():
                             time.sleep(1)
                         else:
                             raise AssertionError("default workspace not found")
+                        verify_native_chat()
                     if previous and i == 1:
                         assert adb("shell", f"cat {marker}") == "preserved"
                         log = adb("logcat", "-d", "-s", "RuntimeInstaller")

@@ -28,6 +28,7 @@ import app.dsh.mobile.engine.RemoteAccess
 import app.dsh.mobile.engine.RemoteAccessServer
 import app.dsh.mobile.update.AppUpdateBus
 import app.dsh.mobile.update.Phase
+import kotlin.math.roundToInt
 
 /**
  * 独立设置页（MIUI 分组卡片风格，替代原先的悬浮菜单）。
@@ -49,6 +50,9 @@ class SettingsActivity : ThemedActivity() {
     private var appliedTheme: ThemeMode = ThemeMode.DARK
     private var appliedPalette: String = ThemeAccent.BLUE
     private var appliedLayout: SettingsLayoutMode = SettingsLayoutMode.LIST
+
+    /** 扩展计数请求的代次：只有最新一轮的后台线程允许回填，见 [refreshExtEntry]。 */
+    private var extCountGeneration = 0
 
     override fun attachBaseContext(newBase: android.content.Context) {
         super.attachBaseContext(LocaleHelper.wrap(newBase))
@@ -108,8 +112,16 @@ class SettingsActivity : ThemedActivity() {
             else getString(R.string.setting_lan_web_sub) + "\n\n" + addr
         }
 
-        // AI 触摸点开关 v1.7.9 起搬到「权限与能力 → 无障碍」子页（A11ySettingsActivity），
-        // 主页个性化分组只剩「外观与显示」一行。
+        // AI 触摸点开关 v1.7.9 起搬到「权限与能力 → 无障碍」子页（A11ySettingsActivity）。
+        // 个性化分组现在是「外观与显示」+「默认进入原生界面」两行。
+
+        // —— 个性化：默认进入原生界面 ——
+        // 和引导最后一步写的是同一个偏好；下次冷启动、引擎就绪后由 MainActivity 读取分流。
+        // 只影响「启动后进哪个界面」，不会把当前界面切走，所以这里不需要 recreate。
+        val swNative = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.swPreferNative)
+        swNative.isChecked = OnboardingChoices.preferNativeUi(this)
+        swNative.setOnCheckedChangeListener { _, on -> OnboardingChoices.setPreferNativeUi(this, on) }
+        findViewById<LinearLayout>(R.id.rowPreferNative).setOnClickListener { swNative.toggle() }
 
         swLan.isChecked = DshApp.lanWebEnabled(this)
         // v1.2.162：验证码只在**刚生成时**用提示框展示一次（行内不再保留）。
@@ -172,29 +184,32 @@ class SettingsActivity : ThemedActivity() {
                 remoteSubText()
                 return@setOnCheckedChangeListener
             }
-            com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
-                .setTitle(R.string.setting_remote_access)
-                .setMessage(R.string.remote_access_consent)
-                .setNegativeButton(R.string.action_cancel) { _, _ ->
+            app.dsh.mobile.ui.DshDialog(this)
+                .icon(R.drawable.ic_lan)
+                .title(R.string.setting_remote_access)
+                .message(R.string.remote_access_consent)
+                .negative(R.string.action_cancel) {
                     swRemote.isChecked = false   // 拒绝就把开关弹回去
                 }
-                .setPositiveButton(R.string.remote_access_allow) { _, _ ->
+                .positive(R.string.remote_access_allow) {
                     RemoteAccess.setEnabled(this, true)
                     remoteSubText()
                     // 开启后立刻打开配对（用户开这个开关的唯一目的就是配对）
                     RemoteAccessSheet.show(this) { remoteSubText() }
                 }
-                .setOnCancelListener { swRemote.isChecked = false }
+                .onCancel { swRemote.isChecked = false }
                 .show()
         }
 
         lanSubText()
         swLan.setOnCheckedChangeListener { _, checked ->
             if (checked) {
-                com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
-                    .setTitle(R.string.setting_lan_web)
-                    .setMessage(R.string.lan_web_consent)
-                    .setPositiveButton(android.R.string.ok) { _, _ ->
+                app.dsh.mobile.ui.DshDialog(this)
+                    .icon(R.drawable.ic_lan)
+                    .title(R.string.setting_lan_web)
+                    .message(R.string.lan_web_consent)
+                    .negative(android.R.string.cancel) { swLan.isChecked = false }
+                    .positive(android.R.string.ok) {
                         DshApp.setLanWebEnabled(this, true)
                         // 每次开启都重新生成 6 位验证码
                         val code = DshApp.regenerateLanWebPassword(this)
@@ -213,8 +228,7 @@ class SettingsActivity : ThemedActivity() {
                                 .onFailure { android.util.Log.w("Settings", "lan proxy: ${it.message}") }
                         }, "lan-start").apply { isDaemon = true }.start()
                     }
-                    .setNegativeButton(android.R.string.cancel) { _, _ -> swLan.isChecked = false }
-                    .setOnCancelListener { swLan.isChecked = false }
+                    .onCancel { swLan.isChecked = false }
                     .show()
             } else {
                 DshApp.setLanWebEnabled(this, false)
@@ -223,13 +237,7 @@ class SettingsActivity : ThemedActivity() {
             }
         }
 
-        // —— 扩展：运行时下载代理（v1.4.21）——
-        // 运行时 zip / 签名索引都从 GitHub Releases 取；国内直连经常超时。
-        // 默认 gh-proxy.org，可换自建前缀，留空则直连。
-        refreshRuntimeProxyRow()
-        findViewById<LinearLayout>(R.id.rowRuntimeProxy).setOnClickListener {
-            showRuntimeProxyDialog()
-        }
+        // 运行时下载代理已搬到「升级」子页（和更新信息的代理开关放在一起）。
 
 
         // —— 顶部返回 ——
@@ -358,12 +366,11 @@ class SettingsActivity : ThemedActivity() {
                 langLabel(LocaleHelper.get(this)),
             )
         }
+        // 副标题常显当前语言：refreshLangSub 以前只定义、从没调用，副标题一直重复标题（设置页核查）
+        refreshLangSub()
         // 语言：行内展开（issue #111）。点行就在下面铺开 6 个语言项，
         // 当前项加粗 + 打勾 —— 弹窗的形式看不到「现在用的是哪个」，这是它被换掉的原因。
         val rowLanguage = findViewById<LinearLayout>(R.id.rowLanguage)
-        // ★ v1.9.0：整形的行被包进 MaterialCardView（FrameLayout 系），
-        // `parent as LinearLayout` 会抛 ClassCastException —— 真机「点设置就崩」
-        // 就是这一处。改用 SettingUi 的安全入口拿「分组容器」。
         val langHost = SettingUi.rowContainer(rowLanguage) ?: return
         rowLanguage.setOnClickListener {
             val panel = InlinePanels.attach(langHost, rowLanguage) { p ->
@@ -404,6 +411,13 @@ class SettingsActivity : ThemedActivity() {
         }
         findViewById<LinearLayout>(R.id.rowDeveloperOptions).setOnClickListener { startActivity(Intent(this, DeveloperOptionsActivity::class.java)) }
         refreshDeveloperOptionsEntry()
+
+        if (intent.getBooleanExtra("native_chat_open_language", false)) {
+            intent.removeExtra("native_chat_open_language")
+            findViewById<LinearLayout>(R.id.rowLanguage).post {
+                findViewById<LinearLayout>(R.id.rowLanguage).performClick()
+            }
+        }
 
         // 记忆面板（M8）的入口 v1.7.9 起收进「权限与能力 → 无障碍 → 任务记忆」，
         // 主页不再单列一个「记忆」分组（同一页两个入口只会让人犹豫点哪个）。
@@ -487,11 +501,35 @@ class SettingsActivity : ThemedActivity() {
         )
     }
 
-    /** 扩展中心行副标题：已激活扩展数（v1.4.58 起该行回到主页第一屏） */
+    /**
+     * 扩展中心行副标题：已激活扩展数（v1.4.58 起该行回到主页第一屏）。
+     *
+     * v1.6.x 代码优化（2026-12-04）：原实现直接在 onResume 里调用
+     * ExtensionManager(this).activeCount() —— 那是主线程上的一条真实 IO 链：
+     * 构造 ExtensionManager 跑一遍已装扩展迁移（解析 26KB catalog + 逐目录重建软链）；
+     * activeCount 再对每个已激活扩展做一次目录探测（首次还需 walkFileTree 修软链）。设置页每次回到前台
+     * 都要付这笔账。改成后台线程算，先显示「…」占位，算完再回填，语义不变。
+     */
     private fun refreshExtEntry() {
-        val count = runCatching { ExtensionManager(this).activeCount() }.getOrDefault(0)
-        findViewById<TextView>(R.id.valExt)?.text =
-            getString(R.string.setting_ext_active_count, count)
+        val tv = findViewById<TextView>(R.id.valExt) ?: return
+        // 占位：数量未知时不给 0（0 会被读成「一个扩展都没装」）
+        tv.text = getString(R.string.setting_ext_count_pending)
+        // 代次：这一轮的结果只在这一轮有效。连续进出设置页时，旧线程算完才回填，
+        // 会把新一轮的占位覆盖成上一轮的数（值虽相同，但语义上不该跨轮）。
+        val generation = ++extCountGeneration
+        Thread({
+            val count = runCatching { ExtensionManager(this).activeCount() }.getOrDefault(-1)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (generation != extCountGeneration) return@runOnUiThread
+                findViewById<TextView>(R.id.valExt)?.text = if (count < 0) {
+                    // 读失败就回落到旧行为（0），至少界面不空着
+                    getString(R.string.setting_ext_active_count, 0)
+                } else {
+                    getString(R.string.setting_ext_active_count, count)
+                }
+            }
+        }, "ext-count").apply { isDaemon = true }.start()
     }
 
     /**
@@ -610,7 +648,6 @@ class SettingsActivity : ThemedActivity() {
             //      留下一个空白的残格。
             // 数据分区里剩下的行背景是 top / mid / bottom 三段，摘掉中间这段后
             // rowFilesDir 变成末行仍是 bottom，轮廓不缺角。
-            // 摘「容器里的直接子节点」：已分段时那是行卡，直接摘行会留下空卡缝隙。
             val container = SettingUi.rowContainer(row)
             val anchor = if (container != null) SettingUi.anchorOf(row, container) else row
             (anchor.parent as? android.view.ViewGroup)?.removeView(anchor)
@@ -686,104 +723,6 @@ class SettingsActivity : ThemedActivity() {
     // 监听、麦克风权限回调、运行权限模式对话框（双警告 + 引擎重启）。
     // 本页只保留两个分类入口行（rowPermEngine / rowPermCaps）。
 
-    // ================= 扩展：运行时下载代理 =================
-
-    /** 刷新「运行时下载代理」行的说明文字（默认 / 自定义 / 直连）。 */
-    private fun refreshRuntimeProxyRow() {
-        val sub = findViewById<TextView>(R.id.subRuntimeProxy)
-        val current = RuntimeDownloadConfig.proxy(this)
-        sub.text = when {
-            current.isBlank() -> getString(R.string.setting_runtime_proxy_value_direct)
-            RuntimeDownloadConfig.isDefault(this) ||
-                current.equals(RuntimeDownloadConfig.DEFAULT_PROXY.trimEnd('/'), ignoreCase = true) ->
-                getString(R.string.setting_runtime_proxy_value_default)
-            else -> getString(R.string.setting_runtime_proxy_value_custom, current)
-        }
-    }
-
-    /**
-     * 运行时下载代理编辑框（v1.4.21）。
-     *
-     * 运行时 zip 与签名索引都从 GitHub Releases 取；默认 gh-proxy.org，
-     * 国内网络不用先等一轮直连超时。用户可换自建镜像，或留空直连。
-     */
-    private fun showRuntimeProxyDialog() {
-        // 代理：改成行内展开（issue #111）。语义与原对话框**完全一致** ——
-        // 同样的 isValid 校验、同样的 RuntimeDownloadConfig.setProxy、同样的 toast。
-        // 换掉只因原对话框把「当前值」藏起来了：输入框里的值要等对话框盖上来才看见，
-        // 而这个值恰恰是用户要先确认的东西。
-        val row = findViewById<LinearLayout>(R.id.rowRuntimeProxy) ?: return
-        // 同上：行可能已被包进行卡，用安全入口向上找分组容器。
-        val host = SettingUi.rowContainer(row) ?: return
-        val panel = InlinePanels.attach(host, row) { p ->
-            val input = EditText(p.context).apply {
-                setText(RuntimeDownloadConfig.proxy(p.context))
-                hint = RuntimeDownloadConfig.DEFAULT_PROXY
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                setSingleLine()
-                setSelection(text.length)
-            }
-            val tip = TextView(p.context).apply {
-                text = p.context.getString(
-                    R.string.setting_runtime_proxy_dialog_hint,
-                    RuntimeDownloadConfig.DEFAULT_PROXY,
-                )
-                textSize = 12f
-                setTextColor(p.context.dshColor(R.attr.dshTextSecondary, R.color.text_secondary))
-                setLineSpacing(p.context.dp(2).toFloat(), 1f)
-            }
-            val errorText = TextView(p.context).apply {
-                visibility = View.GONE
-                textSize = 12f
-                setTextColor(p.context.dshColor(R.attr.dshDanger, R.color.danger))
-            }
-            val buttons = LinearLayout(p.context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END
-                setPadding(0, p.context.dp(4), 0, p.context.dp(4))
-            }
-            buttons.addView(
-                InlinePanels.actionButton(p.context, getString(R.string.setting_runtime_proxy_reset), primary = false) {
-                    RuntimeDownloadConfig.setProxy(this, null)
-                    refreshRuntimeProxyRow()
-                    input.setText("")
-                    errorText.visibility = View.GONE
-                    Toast.makeText(
-                        this, getString(R.string.setting_runtime_proxy_reset_done), Toast.LENGTH_SHORT,
-                    ).show()
-                },
-            )
-            buttons.addView(
-                InlinePanels.actionButton(p.context, getString(R.string.user_prompt_save), primary = true) {
-                    val raw = input.text.toString()
-                    if (!RuntimeDownloadConfig.isValid(raw)) {
-                        errorText.text = getString(R.string.setting_runtime_proxy_invalid)
-                        errorText.visibility = View.VISIBLE
-                        return@actionButton
-                    }
-                    errorText.visibility = View.GONE
-                    RuntimeDownloadConfig.setProxy(this, raw)
-                    refreshRuntimeProxyRow()
-                    Toast.makeText(
-                        this, getString(R.string.setting_runtime_proxy_saved), Toast.LENGTH_SHORT,
-                    ).show()
-                    // 保存后收起面板：`p` 就是面板本体（fill 回调的参数），
-                    // 这里不能写 panel —— 那个 val 正在被 attach 赋值，闭包里还是未定义。
-                    p.visibility = View.GONE
-                },
-            )
-            val body = LinearLayout(p.context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(p.context.dp(16), p.context.dp(8), p.context.dp(16), p.context.dp(6))
-                addView(input)
-                addView(tip)
-                addView(errorText)
-                addView(buttons)
-            }
-            p.addView(body)
-        }
-        InlinePanels.toggle(panel)
-    }
     /** dp → px 小工具（对话框内边距用） */
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -919,9 +858,6 @@ class SettingsActivity : ThemedActivity() {
                     }
                     card.orientation = LinearLayout.VERTICAL
                     rowsOf(card).forEach { row ->
-                        // 按 parent 真实类型生成 LayoutParams：已分段时行在
-                        // MaterialCardView(FrameLayout) 里，塞 LinearLayout.LayoutParams
-                        // 会在测量时抛 ClassCastException。
                         SettingUi.setRowSize(
                             row,
                             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -931,9 +867,6 @@ class SettingsActivity : ThemedActivity() {
                     }
                 }
             }
-            // 说明：LIST 只改行的布局参数（宽高），不拆分段行卡 —— 分段列表的
-            // 2dp 间隙与首/中/末圆角由 SettingUi 负责，这里是「同一套外观下的
-            // 排布模式」，两个模式不能各改一半外观，否则又回到「每页不统一」。
             SettingsLayoutMode.GRID -> {
                 // v1.6.1 重写。旧实现有三个真缺陷（宝宝真机反馈「轮廓异常 + 大量字符
                 // 被隐藏」）：
@@ -984,25 +917,34 @@ class SettingsActivity : ThemedActivity() {
                         // 上下拼出的轮廓会参差（v1.6.1 已被投诉过锯齿）。
                         val rowHasControl = pair.any { rowHasInlineControl(it) }
                         pair.forEachIndexed { idx, row ->
-                            // ★ v1.9.0：行可能还挂在分段行卡（MaterialCardView /
-                            // FrameLayout 系）里。先摘出来再换参数 —— 否则给一个
-                            // FrameLayout 的子 View 设 LinearLayout.LayoutParams，
-                            // 下一次测量会抛 ClassCastException（真机网格模式崩溃点）。
+                            // 行可能还挂在分段行卡或其他 FrameLayout 中。先摘出来，
+                            // 再给即将放入网格行的卡片设置 LinearLayout 参数。
                             (row.parent as? android.view.ViewGroup)?.removeView(row)
                             gridCell(row, rowHasControl)
                             val cell = com.google.android.material.card.MaterialCardView(this).apply {
-                                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                layoutParams = LinearLayout.LayoutParams(
+                                    0,
+                                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                                    1f,
+                                ).apply {
                                     // 首格永远留 gap：奇数行（最后一格独占）若不加，
                                     // 它的宽度会比偶数行的格子宽 gap/2 —— 实测
                                     // 552px 对 538px，右侧边缘对不齐。
                                     if (idx == 0) marginEnd = gap
                                 }
-                                setCardBackgroundColor(com.google.android.material.color.MaterialColors.getColor(
-                                    this, com.google.android.material.R.attr.colorSurfaceContainer,
-                                ))
-                                radius = resources.getDimension(R.dimen.md3_card_radius)
+                                setCardBackgroundColor(dshColor(R.attr.dshSurface, R.color.surface))
+                                radius = StylePref.dimension(
+                                    this@SettingsActivity,
+                                    R.attr.dshGridCellRadius,
+                                    dp(16).toFloat(),
+                                )
                                 cardElevation = 0f
-                                strokeWidth = 0
+                                strokeWidth = StylePref.dimension(
+                                    this@SettingsActivity,
+                                    R.attr.dshCardStroke,
+                                    dp(1).toFloat(),
+                                ).roundToInt().coerceAtLeast(0)
+                                setStrokeColor(dshColor(R.attr.dshStroke, R.color.stroke))
                             }
                             row.layoutParams = android.widget.FrameLayout.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1118,18 +1060,7 @@ class SettingsActivity : ThemedActivity() {
         return out
     }
 
-    /**
-     * 找到承载设置行的容器。
-     *
-     * v1.9.0 起 SettingUi 把每个分组拆成分段列表：外层分组 MaterialCardView 里
-     * 仍是那个垂直容器，但容器下面每一行都被包进一张独立小卡
-     * （container → MaterialCardView(行卡) → 行）。所以**不能**再按
-     * 「第一个 MaterialCardView 的第一个 LinearLayout」往下钻 —— 那会钻到第一张
-     * 行卡里，把「第一行」当成整个容器，网格模式于是只排出一格。
-     *
-     * 新判据：外层卡片的第一层 LinearLayout（垂直容器）就是行容器；
-     * 若该层不存在（旧版直接以行容器为 card），退回 card 本身。
-     */
+    /** 兼容「外层 LinearLayout → MaterialCardView → 行容器」及旧版直接行容器。 */
     private fun rowContainerOf(card: LinearLayout): LinearLayout {
         for (i in 0 until card.childCount) {
             val child = card.getChildAt(i)
@@ -1143,15 +1074,7 @@ class SettingsActivity : ThemedActivity() {
             .firstOrNull() ?: card
     }
 
-    /**
-     * 容器里的设置行。
-     *
-     * 两种形态都要支持：
-     *   · 未分段（其它页面 / 关闭外观整形时）：行是容器的直接子 LinearLayout；
-     *   · 已分段（v1.9.0 SettingUi）：行被包进一张行卡（MaterialCardView）里，
-     *     需要再向下取一层。
-     * 只认横排 LinearLayout，避免把行内的「标题列」当成设置入口。
-     */
+    /** 分隔线不是行；不向下递归，以免把行内标题容器误认为设置入口。 */
     private fun rowsOf(card: LinearLayout): List<LinearLayout> {
         val content = rowContainerOf(card)
         val out = ArrayList<LinearLayout>()
@@ -1305,9 +1228,6 @@ class SettingsActivity : ThemedActivity() {
                 // 标题在竖排上行里是唯一的伸缩项：宽度给 0 + weight=1。
                 // 直接沿用原来的 MATCH_PARENT 会跟 28dp 图标抢整格宽度，
                 // 图标被压扁。
-                // 目标容器 top 是 LinearLayout，因此这里用 LinearLayout.LayoutParams 是对的；
-                // 注意「行本身」在分段形态下挂在 MaterialCardView 里，那时必须用
-                // FrameLayout.LayoutParams（见 SettingUi.setRowSize 的实现）。
                 if (v is TextView) {
                     v.layoutParams = LinearLayout.LayoutParams(
                         0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,

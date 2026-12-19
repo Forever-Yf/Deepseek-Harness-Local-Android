@@ -144,6 +144,11 @@ for layout in sorted((RES / "layout").glob("activity_*.xml")):
     text = strip_comments(layout.read_text(encoding="utf-8"))
     # 旧写法：用 1dp 的 <View> 当分隔线（背景色遮住卡片底）
     for m in re.finditer(r'<View[^>]*android:layout_height="1dp"[^>]*>', text):
+        # The terminal keyboard is permanently dark, outside the settings row system.
+        if (layout.name == "activity_terminal.xml"
+                and 'android:id="@+id/pty_keys_divider"' in m.group(0)
+                and 'android:background="@color/term_divider"' in m.group(0)):
+            continue
         if "background" in m.group(0):
             old_divider.append(layout.name)
             break

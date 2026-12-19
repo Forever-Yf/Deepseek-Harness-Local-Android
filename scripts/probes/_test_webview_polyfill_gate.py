@@ -112,11 +112,14 @@ def run_gate(index_html: str, src_block: str = block) -> tuple[bool, str]:
         return False, str(e)
 
 
-V4 = '<html><!-- [dsh-android] legacy-webview polyfill v4 --><script>if(!Promise.withResolvers){} if(!AbortSignal.any){} function throwIfAborted(){}</script></html>'
-V5 = '<html><!-- [dsh-android] legacy-webview polyfill v5 --><script>if(!Promise.withResolvers){} if(!AbortSignal.any){} function throwIfAborted(){}</script></html>'
+# Use the production definitions so a script mentioning the API names only in
+# comments cannot pass. Change just the version tag to test the version gate.
+template = patch.split("POLYFILL = r'''", 1)[1].split("'''", 1)[0]
+V5 = re.sub(r"legacy-webview polyfill v\d+", "legacy-webview polyfill v5", template)
+V4 = V5.replace("polyfill v5", "polyfill v4")
 V9 = V5.replace("polyfill v5", "polyfill v99")
 NONE = "<html><script>console.log(1)</script></html>"
-WEAK = '<html><!-- [dsh-android] legacy-webview polyfill v5 --><script>function throwIfAborted(){}</script></html>'
+WEAK = V5.replace("def(AbortSignal.prototype, 'throwIfAborted'", "def(AbortSignal.prototype, 'missing'")
 
 for label, html, want in [
     ("v4 产物应通过（兼容老 runtime）", V4, True),
@@ -256,9 +259,14 @@ check(
 # 全仓扫一遍，别处不许再冒出裸字面量（docs 与探针自身除外）
 leaks = []
 for dirpath, dirnames, filenames in os.walk(ROOT):
+    # .scratch/ 是被 .gitignore 忽略的本地备份树（pre-recovery / stagedtree / verify-head 等
+    # 整棵仓库副本）。它们不是仓库内容，扫进来只会让这道门禁对「谁本地留过备份」长期假红
+    # ——2026-12-04 实测就因此红了：三份旧副本里各有一份带版本号的 patch 脚本。
+    # 排除的是「不在版本控制里的目录」，不是放宽判据：受管文件写死版本号照样会红。
     dirnames[:] = [d for d in dirnames
                    if d not in (".git", "build", "node_modules", "docs", ".gradle",
-                                "probes", "_runtime_bak", "keystore", "debug-signing")]
+                                "probes", "_runtime_bak", "keystore", "debug-signing",
+                                ".scratch")]
     for fn in filenames:
         if not fn.endswith((".kts", ".kt", ".sh", ".yml", ".yaml", ".py", ".mjs", ".js")):
             continue

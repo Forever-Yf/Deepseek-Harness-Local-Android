@@ -1463,8 +1463,28 @@
             </intent-filter>
         </activity>
 
+        <!-- 自带网页内核宿主（-PwithGecko=true 才有真实实现；标准包里是同名空壳，
+             被误启动只会提示「此版本不含内置内核」，不会 NoClassDefFoundError）。
+             不做 launcher：用户在「关于」里手动进入或由未来 low 包入口调起。 -->
+        <activity
+            android:name=".LowBrowserActivity"
+            android:exported="false"
+            android:label="@string/low_browser_title"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- 扩展包装包走统一 ApkInstaller + InstallResultReceiver（KIND_EXTENSION），
              不需要上游的 ExtensionApkInstallActivity 专用回调，故不注册。 -->
+
+        <!-- 独立 Flutter 聊天入口；不作为 launcher，主 WebView 仍由 MainActivity 提供回退。 -->
+        <!-- 专用主题 + 窗口淡入淡出。真正撑住引擎冷启空窗的是 MainActivity 拍下的
+             入场底图（见 validation 3.8），主题只负责「窗口是透明的」这件事。 -->
+        <activity
+            android:name=".NativeChatActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Dsh.NativeChat"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden" />
 
         <activity
             android:name=".OnboardingActivity"

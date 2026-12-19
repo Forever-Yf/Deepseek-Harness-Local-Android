@@ -9,12 +9,21 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
+import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
+import java.io.File
+import java.io.FileOutputStream
+import java.io.ByteArrayInputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -24,15 +33,17 @@ import android.widget.ImageView
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
+import app.dsh.mobile.engine.DeepSeekSignIn
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import app.dsh.mobile.coldentry.*
 import app.dsh.mobile.engine.BootTrace
 import app.dsh.mobile.engine.OpenBridge
 import app.dsh.mobile.engine.RepoConfig
+import app.dsh.mobile.engine.ShareBridge
 import app.dsh.mobile.engine.RuntimeInstaller
-import app.dsh.mobile.engine.WebViewPolyfill
 import app.dsh.mobile.engine.WebViewDownloader
+import app.dsh.mobile.engine.WebViewPolyfill
 import app.dsh.mobile.engine.EngineSupervisor
 import app.dsh.mobile.engine.Privilege
 import app.dsh.mobile.engine.EngineModeSelector
@@ -42,15 +53,11 @@ import app.dsh.mobile.update.AppUpdateBus
 import app.dsh.mobile.update.AppUpdateDownloadService
 import app.dsh.mobile.update.AppUpdateScheduler
 import app.dsh.mobile.update.UpdateDialogs
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import java.io.ByteArrayInputStream
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * WebView 容器。
@@ -58,7 +65,7 @@ import java.net.URL
  * UI 策略：不重写官方 WebUI（上游 developer preview 迭代快，追协议是无底洞），
  * 只做原生外壳 —— 引擎 Healthy 后加载 127.0.0.1 回环页面，状态条显示引擎生命周期。
  *
- * 设置入口：右上角 ⋯ 跳转独立设置页（SettingsActivity，MIUI 风格分组卡片），
+ * 设置入口：右上角按钮打开独立设置页（SettingsActivity），
  * 不再使用悬浮弹窗菜单。
  */
 class MainActivity : ThemedActivity() {
@@ -100,6 +107,14 @@ class MainActivity : ThemedActivity() {
      */
     @Volatile private var backMobile = false
     @Volatile private var backConsumable = false
+
+    private val sessionHandoff = WebSessionHandoff(
+        currentView = { if (::webView.isInitialized && !isFinishing && !isDestroyed) webView else null },
+        engineUrl = { (application as DshApp).supervisor.webUrl() },
+        onUnavailable = {
+            Toast.makeText(this, R.string.native_session_handoff_failed, Toast.LENGTH_SHORT).show()
+        },
+    )
 
     /** 上一次「再按一次退出」的时刻（elapsedRealtime，不受用户改系统时间影响）。 */
     private var lastBackAt = 0L
@@ -171,8 +186,17 @@ class MainActivity : ThemedActivity() {
     private var splashController: app.dsh.mobile.ui.SplashController? = null
     /** 是否已经淡出（幂等） */
     private var splashDismissed = false
+    private var startupWebReady = false
+    private var webPageReady = false
+    private var mainFrameFailed = false
+    private var currentMainUrl: String? = null
+    private var forwardedShare: String? = null
+    /**
+     * 本次冷启动还要不要按引导里的选择分流（打开模型配置 / 进原生界面）。
+     * 只在全新启动时做一次：转屏重建、从原生界面返回、分享拉起都不再触发。
+     */
+    private var launchRoutePending = false
     private var splashMinMs = 700L
-    // Non-configuration retention is in-process only; saved instance state can survive process death.
     private data class RecreatedSplashState(
         val engineState: EngineSupervisor.State,
         val bootSnapshot: BootTrace.Snapshot,
@@ -180,9 +204,6 @@ class MainActivity : ThemedActivity() {
     private var recreateTransitionState: EngineSupervisor.State? = null
     private var recreateBootSnapshot: BootTrace.Snapshot? = null
     private var recreateTransition = false
-    private var webPageReady = false
-    private var mainFrameFailed = false
-    private var currentMainUrl: String? = null
     /** 当前 Activity 已应用的主题；从设置页返回时检测变化并 recreate。 */
     private var appliedTheme: ThemeMode? = null
     /**
@@ -193,9 +214,8 @@ class MainActivity : ThemedActivity() {
      * 记一个快照，onResume 对不上就重建（与 SettingsActivity 的做法一致）。
      */
     private var appliedAccent: Int = 0
-    private var appliedPalette: String = ThemeAccent.BLUE
     /** 运行时下载面板（v1.6.18）。持有引用判重，同 gateDialog 范式。 */
-    private var runtimeSetupDialog: AlertDialog? = null
+    private var runtimeSetupDialog: android.app.Dialog? = null
     /** 预热历史条目是否已清理（幂等标记；clearHistory 只该做一次） */
     private var preheatHistoryDropped = false
 
@@ -206,9 +226,13 @@ class MainActivity : ThemedActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        forwardedShare = savedInstanceState?.getString("share.forwarded")
+        nativeEntryResults.restore(
+            savedInstanceState?.getInt(ENTRY_NEXT_CODE, 0) ?: 0,
+            savedInstanceState?.getInt(ENTRY_CHILD_CODE, 0)?.takeIf { it != 0 },
+        )
         appliedTheme = ThemePref.get(this)
         appliedAccent = Accent.current(this).argb
-        appliedPalette = ThemeAccent.selected(this)
         // 用户主动打开了 App → 清除「显式退出」标记，恢复正常保活行为。
         // 与 EngineService.exitCompletely() 的置位成对：退出后不复活，重开即恢复。
         runCatching { DshApp.setUserExitedExplicitly(this, false) }
@@ -218,8 +242,27 @@ class MainActivity : ThemedActivity() {
             finish()
             return
         }
-        setContentView(R.layout.activity_main)
+        // MainActivity owns shares, pending setup, and native activity results.
+        if (BuildConfig.HAS_GECKO &&
+            (intent?.action == Intent.ACTION_MAIN || intent?.action == null) &&
+            !OnboardingChoices.preferNativeUi(this) &&
+            OnboardingChoices.peekModelSetup(this) == null &&
+            nativeEntryResults.launchedCode == null &&
+            !RuntimeInstaller(this).needsRuntimeDownload()
+        ) {
+            val forward = Intent().setClassName(
+                packageName,
+                "app.dsh.mobile.LowBrowserActivity",
+            )
+            if (BuildConfig.DEBUG) intent?.extras?.let { forward.putExtras(it) }
+            startActivity(forward)
+            finish()
+            return
+        }
+        launchRoutePending = savedInstanceState?.getBoolean(KEY_LAUNCH_ROUTE_PENDING)
+            ?: (intent?.action != NativeChatActivity.ACTION_SHARED_DRAFT)
         bottomToolbarCollapsed = savedInstanceState?.getBoolean("bottom_toolbar_collapsed") ?: false
+        setContentView(R.layout.activity_main)
 
         // 记录本页生效的语言（onResume 里比对，设置页改过就重建本页）
         appliedLocale = LocaleHelper.get(this)
@@ -235,6 +278,7 @@ class MainActivity : ThemedActivity() {
         // 任何 await 引擎状态的 UI 逻辑之前 —— 这样 Chromium 的 700ms
         // 初始化与引擎启动并行，而不是串行叠加。
         preheatWebView()
+        sessionHandoff.restore(savedInstanceState)
         // 读回用户保存的页面缩放与屏幕朝向偏好
         readUiPrefs()
         applyOrientation(orientationMode)
@@ -268,6 +312,7 @@ class MainActivity : ThemedActivity() {
         findViewById<View>(R.id.btnTerminal).setOnClickListener {
             startActivity(Intent(this, TerminalActivity::class.java))
         }
+        findViewById<View>(R.id.btnNativeChat).setOnClickListener { requestNativeChat() }
         // 齿轮按钮：跳转独立设置页
         findViewById<View>(R.id.btnMore).setOnClickListener {
             startActivity(Intent(this, SettingsActivity::class.java))
@@ -287,11 +332,8 @@ class MainActivity : ThemedActivity() {
 runCatching { (application as DshApp).supervisor.webUrl() }
                 .getOrNull()?.takeIf { it.isNotEmpty() }?.let { loadLocalUrl(it) }
         }
-        // Failed diagnostics remain accessible after the automatic dialog is dismissed.
-        statusBar.setOnClickListener {
-            val failed = (application as DshApp).supervisor.state.value as? EngineSupervisor.State.Failed
-            if (failed != null) FailureDialog.show(this, failed) else toggleToolbar()
-        }
+        // 工具栏收起/唤回：点横栏文字空白区收起（网页全屏）
+        statusBar.setOnClickListener { toggleToolbar() }
         // 把手：可拖到屏幕边缘任意位置（避让遮挡）；移动距离小于阈值视为点击唤回工具栏
         setupHandleBar()
 
@@ -306,12 +348,9 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         app.supervisor.onExplicitExit = exitCallback
         uiScope.launch {
             app.supervisor.state.collectLatest {
+                coldEntryCoordinator.onHostChanged(it.coldEntrySnapshot())
+                maybeRouteAfterLaunch(it.coldEntrySnapshot())
                 render(it)
-                // 自动更新的检查时机（R9）：引擎就绪才算"应用打开了"，
-                // 首启可能正在解压 580MB 运行时，此时抢网络/IO 只会拖慢启动。
-                if (it is EngineSupervisor.State.Healthy || it is EngineSupervisor.State.SafeMode) {
-                    AppUpdateScheduler.onEngineReady(this@MainActivity)
-                }
             }
         }
         // 下载完成 / 需要二选一时弹窗（服务在后台把状态推到总线）
@@ -359,16 +398,17 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         // 现在改成：**没有任何关闭途径**的必选面板 —— 不可取消、没有负面按钮、
         // 只有一个「下载并启动」。退到后台再回来仍是同一个（runtimeSetupDialog?.isShowing
         // 挡住重复创建）。
-        val dialog = MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.runtime_setup_title)
-            .setMessage(getString(R.string.runtime_setup_message, sizeText))
-            .setPositiveButton(R.string.runtime_setup_download) { _, _ ->
-                EngineService.start(this)
-            }
-            .setNeutralButton(R.string.runtime_setup_full) { d, _ ->
+        // 统一玻璃弹窗（DshDialog）：圆角、遮罩、按钮排布与 Flutter 端同一套；
+        // 原来的系统 AlertDialog 是方角灰框 + 全大写按钮，长按钮还会挤成两行。
+        lateinit var dialog: android.app.Dialog
+        dialog = app.dsh.mobile.ui.DshDialog(this)
+            .icon(R.drawable.ic_download)
+            .title(R.string.runtime_setup_title)
+            .message(getString(R.string.runtime_setup_message, sizeText))
+            .neutral(R.string.runtime_setup_full, dismiss = false) {
                 // 「获取完整包」只是引导去下载带运行时的 APK，面板不关：
                 // 关掉它就回到「卡在空界面」的原状。
-                (d as? AlertDialog)?.let { keepRuntimeSetupVisible(it) }
+                keepRuntimeSetupVisible(dialog)
                 runCatching {
                     startActivity(
                         Intent(Intent.ACTION_VIEW, Uri.parse(RepoConfig.RELEASES_PAGE))
@@ -376,9 +416,11 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                     )
                 }
             }
-            .setCancelable(false)
+            .positive(R.string.runtime_setup_download) {
+                EngineService.start(this)
+            }
+            .cancelable(false)
             .create()
-        dialog.setCanceledOnTouchOutside(false)
         // 返回键也吞掉（setCancelable(false) 已覆盖按键，这里显式再挡一次，
         // 因为有 OEM 会绕过）
         dialog.setOnKeyListener { _, keyCode, _ -> keyCode == android.view.KeyEvent.KEYCODE_BACK }
@@ -393,7 +435,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
      * neutral 按钮则不会，所以这里不需要额外动作。留这个方法是为了
      * 把「面板不能消失」的意图写在调用点上。
      */
-    private fun keepRuntimeSetupVisible(dialog: AlertDialog) {
+    private fun keepRuntimeSetupVisible(dialog: android.app.Dialog) {
         if (!dialog.isShowing) runCatching { showRuntimeSetupDialog() }
     }
 
@@ -409,36 +451,256 @@ runCatching { (application as DshApp).supervisor.webUrl() }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-    }
-
-    override fun onSaveInstanceState(outState: Bundle) {
-        outState.putBoolean("bottom_toolbar_collapsed", bottomToolbarCollapsed)
-        super.onSaveInstanceState(outState)
-    }
-
-    override fun onRetainNonConfigurationInstance(): Any? {
-        val state = (application as DshApp).supervisor.state.value
-        val snapshot = BootTrace.snapshot.value
-        return if (webPageReady && isUsableEngineState(state) && !snapshot.running) {
-            RecreatedSplashState(state, snapshot)
-        } else null
-    }
-
-    private fun isUsableEngineState(state: EngineSupervisor.State): Boolean =
-        when (state) {
-            is EngineSupervisor.State.Healthy -> !state.tokenUrl.isNullOrEmpty()
-            is EngineSupervisor.State.SafeMode -> !state.tokenUrl.isNullOrEmpty()
-            else -> false
+        if (intent.action == ShareInboxActivity.ACTION_WEB_INBOX && ::webView.isInitialized &&
+            startupWebReady && webView.progress == 100) {
+            val url = webView.url?.let(Uri::parse)
+            if (url?.scheme == "http" && url.host in setOf("127.0.0.1", "localhost") &&
+                url.port == (application as DshApp).supervisor.healthyPort) deliverInboxFiles(webView)
         }
+    }
 
-    private fun sameEngineSession(a: EngineSupervisor.State, b: EngineSupervisor.State): Boolean =
-        when {
-            a is EngineSupervisor.State.Healthy && b is EngineSupervisor.State.Healthy ->
-                a.port == b.port && a.tokenUrl == b.tokenUrl
-            a is EngineSupervisor.State.SafeMode && b is EngineSupervisor.State.SafeMode ->
-                a.port == b.port && a.tokenUrl == b.tokenUrl
-            else -> false
+    private val nativeEntryResults get() = NativeEntryProcess.results
+    private val entryHandler = Handler(Looper.getMainLooper())
+    private val coldEntryCoordinator by lazy {
+        ColdEntryCoordinator(
+            object : EntryPorts {
+                override fun hostSnapshot(): HostSnapshot =
+                    (application as DshApp).supervisor.state.value.coldEntrySnapshot().also {
+                        Log.i("DshNativeEntry", "host phase=" + it.phase + " boot=" + it.epoch + " loadable=" + it.hasLoadableUrl)
+                    }
+                override fun activityAlive() = !isFinishing && !isDestroyed && nativeEntryResults.launchedCode == null
+                override fun reserveBackdrop(attemptId: Long): ExclusiveBackdrop =
+                    BackdropFiles.reserve(File(cacheDir, "native-chat-backdrop")) {
+                        Log.w("DshNativeEntry", "owned backdrop delete deferred; retry on next entry")
+                    }
+                override fun captureBackdrop(target: ExclusiveBackdrop, done: (CaptureOutcome) -> Unit) =
+                    captureWindowBackdrop(target, done)
+                override fun readCurrentWebSession(done: (SessionOutcome) -> Unit) =
+                    this@MainActivity.readCurrentWebSession(done)
+                override fun startForResult(entry: NativeEntry) {
+                    val code = nativeEntryResults.launched(entry)
+                    try {
+                        startActivityForResult(Intent(this@MainActivity, NativeChatActivity::class.java).apply {
+                            entry.sessionId?.let { putExtra(NativeChatActivity.EXTRA_SESSION_ID, it) }
+                            entry.backdropPath?.let { putExtra(NativeChatActivity.EXTRA_BACKDROP, it) }
+                        }, code)
+                    } catch (failure: Exception) {
+                        nativeEntryResults.abandon(code)
+                        throw failure
+                    }
+                }
+                override fun trace(attemptId: Long?, foregroundGeneration: Long, snapshot: HostSnapshot, event: String) {
+                    Log.i("DshNativeEntry", "entry=" + event + " attempt=" + attemptId + " foreground=" + foregroundGeneration + " boot=" + snapshot.epoch + " phase=" + snapshot.phase)
+                }
+                override fun showNotice(notice: EntryNotice) {
+                    Log.i("DshNativeEntry", "entry notice=" + notice)
+                    val reason = if (notice == EntryNotice.NotReady || notice == EntryNotice.HostChanged) {
+                        getString(R.string.priv_gray_hint)
+                    } else getString(R.string.native_session_handoff_failed)
+                    Toast.makeText(this@MainActivity, reason + " · " + getString(R.string.about_update_action_retry), Toast.LENGTH_SHORT).show()
+                }
+            },
+            object : EntryScheduler {
+                override fun nowMs() = SystemClock.elapsedRealtime()
+                override fun after(delayMs: Long, action: () -> Unit): Cancellation {
+                    val task = Runnable { action() }
+                    entryHandler.postDelayed(task, delayMs)
+                    return Cancellation { entryHandler.removeCallbacks(task) }
+                }
+            },
+            NativeEntryProcess.deliveries,
+            NativeEntryProcess.ids,
+            NATIVE_ENTRY_PREPARATION_TIMEOUT_MS,
+        )
+    }
+
+    /**
+     * 按引导里的选择分流，引擎就绪后执行一次（见 [OnboardingChoices]）。
+     *
+     * 等就绪再做：原生界面和模型配置都要读引擎，没起来时进去只会看到空页。
+     * 入口被拒（还没 onResume、已有一次进入在途）就留着，等下一次状态变化或 onResume 再试。
+     */
+    private fun maybeRouteAfterLaunch(snapshot: HostSnapshot) {
+        if (!launchRoutePending || !coldEntryCoordinator.isReady(snapshot)) return
+        // 先读、做完才清（peek + clear）：读完立刻清是本轮真机反馈里「登录没反应、也没法重试」
+        // 的一半原因 —— 引擎地址还没出来或授权失败时，这个选择就永久丢了。
+        when (OnboardingChoices.peekModelSetup(this)) {
+            // 一键登录：后台调引擎登录接口拿到官网授权地址，直接开浏览器；不进任何设置页 ——
+            // 用网页界面的用户被带进原生设置页既突兀、登完也回不到原处。正常分流照常往下走。
+            OnboardingChoices.ModelSetup.LOGIN -> {
+                // 引擎还没给出带令牌的地址：保留选择，等下一次状态变化再试，并当场说清楚
+                if (!startDeepSeekSignIn()) return
+                OnboardingChoices.clearModelSetup(this)
+            }
+            OnboardingChoices.ModelSetup.OTHER -> {
+                OnboardingChoices.clearModelSetup(this)
+                if (OnboardingChoices.preferNativeUi(this)) {
+                    launchRoutePending = false
+                    startActivity(NativeChatActivity.settingsIntent(this, "models"))
+                    return
+                }
+                // 网页界面的设置没有可直达的地址：告诉用户去哪儿加，比把人塞进原生页好
+                app.dsh.mobile.ui.DshDialog(this)
+                    .icon(R.drawable.ic_key)
+                    .title(R.string.ob_other_provider_hint_title)
+                    .message(R.string.ob_other_provider_hint_web)
+                    .positive(R.string.ob_got_it)
+                    .show()
+            }
+            // KEY 已在引擎启动前写进凭据库（PendingCredential），LATER 什么都不做
+            OnboardingChoices.ModelSetup.KEY, OnboardingChoices.ModelSetup.LATER -> 
+                OnboardingChoices.clearModelSetup(this)
+            null -> Unit
         }
+        if (BuildConfig.HAS_GECKO &&
+            !OnboardingChoices.preferNativeUi(this) &&
+            nativeEntryResults.launchedCode == null &&
+            !RuntimeInstaller(this).needsRuntimeDownload()
+        ) {
+            launchRoutePending = false
+            startActivity(
+                Intent().setClassName(packageName, "app.dsh.mobile.LowBrowserActivity"),
+            )
+            finish()
+            return
+        }
+        if (!OnboardingChoices.preferNativeUi(this)) {
+            launchRoutePending = false
+            return
+        }
+        coldEntryCoordinator.request()
+    }
+
+    /**
+     * 引导选了「登录 DeepSeek」：引擎就绪后一键发起官方登录（见 [app.dsh.mobile.engine.DeepSeekSignIn]）。
+     * 放在进程级作用域：主界面随后可能被原生对话盖住甚至回收，登录发起不该跟着被取消。
+     */
+    /** @return false 表示这次没能发起（引擎地址还没出来），调用方应保留引导里的选择重试。 */
+    private fun startDeepSeekSignIn(): Boolean {
+        val appCtx = applicationContext
+        val webUrl = (application as DshApp).supervisor.webUrl()
+        if (webUrl.isEmpty()) {
+            // 之前这里直接 return：用户点了「登录 DeepSeek」但屏幕上什么也没发生。
+            Toast.makeText(appCtx, R.string.ob_signin_engine_not_ready, Toast.LENGTH_LONG).show()
+            return false
+        }
+        (application as DshApp).appScope.launch {
+            val outcome = DeepSeekSignIn.begin(
+                webUrl, LocaleHelper.get(appCtx),
+                runCatching { appCtx.packageManager.getPackageInfo(appCtx.packageName, 0).versionName }.getOrNull() ?: "0",
+            )
+            launch(Dispatchers.Main) {
+                when (outcome) {
+                    is DeepSeekSignIn.Outcome.OpenBrowser -> {
+                        val opened = runCatching {
+                            appCtx.startActivity(
+                                Intent(Intent.ACTION_VIEW, outcome.url)
+                                    .addCategory(Intent.CATEGORY_BROWSABLE)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }.isSuccess
+                        if (!opened) Toast.makeText(appCtx, R.string.ob_signin_failed, Toast.LENGTH_LONG).show()
+                    }
+                    DeepSeekSignIn.Outcome.AlreadySignedIn -> Unit
+                    is DeepSeekSignIn.Outcome.Failed ->
+                        Toast.makeText(appCtx, R.string.ob_signin_failed, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        return true
+    }
+
+    private fun requestNativeChat() {
+        if (coldEntryCoordinator.request() == EntryDecision.Accepted) {
+            window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    /** PixelCopy and PNG encoding retain one exclusive lease until writer close, then UI continuation. */
+    private fun captureWindowBackdrop(target: ExclusiveBackdrop, onResult: (CaptureOutcome) -> Unit) {
+        fun finishWithoutWriter(outcome: CaptureOutcome) {
+            target.writerFinished(false)
+            onResult(outcome)
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            finishWithoutWriter(CaptureOutcome.Unavailable)
+            return
+        }
+        val view = window.decorView
+        if (view.width <= 0 || view.height <= 0) {
+            finishWithoutWriter(CaptureOutcome.Unavailable)
+            return
+        }
+        var allocated: Bitmap? = null
+        try {
+            val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+            allocated = bitmap
+            PixelCopy.request(window, bitmap, { copyResult: Int ->
+                if (!coldEntryCoordinator.permitsCapture(target)) {
+                    bitmap.recycle()
+                    finishWithoutWriter(CaptureOutcome.Failed)
+                } else if (copyResult != PixelCopy.SUCCESS) {
+                    bitmap.recycle()
+                    finishWithoutWriter(CaptureOutcome.Failed)
+                } else {
+                    try {
+                        Thread {
+                            var ok = false
+                            try {
+                                if (!target.abandoned) {
+                                    ok = FileOutputStream(File(target.path)).use { out ->
+                                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                                    }
+                                }
+                            } catch (_: Exception) {
+                                Log.w("DshNativeEntry", "backdrop encoding failed")
+                            } finally {
+                                bitmap.recycle()
+                                // Stream is closed before release is allowed to unlink the exact file.
+                                target.writerFinished(ok)
+                            }
+                            entryHandler.post { onResult(if (ok) CaptureOutcome.Ready else CaptureOutcome.Failed) }
+                        }.start()
+                    } catch (_: Exception) {
+                        bitmap.recycle()
+                        finishWithoutWriter(CaptureOutcome.Failed)
+                    }
+                }
+            }, entryHandler)
+        } catch (_: Exception) {
+            allocated?.recycle()
+            finishWithoutWriter(CaptureOutcome.Failed)
+        }
+    }
+
+    private fun readCurrentWebSession(onResult: (SessionOutcome) -> Unit) {
+        val view = if (::webView.isInitialized) webView else null
+        if (view == null) {
+            onResult(SessionOutcome.Value(null))
+            return
+        }
+        val js = """
+            (function () {
+              try {
+                var raw = window.localStorage.getItem('dsh.sessions.current');
+                if (!raw) return '';
+                var value = JSON.parse(raw);
+                return value && typeof value.sessionId === 'string' ? value.sessionId : '';
+              } catch (error) { return ''; }
+            })();
+        """.trimIndent()
+        runCatching {
+            view.evaluateJavascript(js) { raw ->
+                val outcome = try {
+                    SessionOutcome.Value(jsString(raw).takeIf { it.isNotBlank() })
+                } catch (_: Exception) { SessionOutcome.Failed }
+                onResult(outcome)
+            }
+        }.onFailure {
+            logWebView("read current session failed")
+            onResult(SessionOutcome.Failed)
+        }
+    }
 
     /** 点「已下载完成」通知进来：直接提交安装（有权限/闸门检查，见 UpdateDialogs）。 */
     private fun handleOpenInstallIntent() {
@@ -465,27 +727,16 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         // 外侧圆角」这套几何的地方。
         // ⚠️ 原注释写「按新图片/形状/尺寸重绘」——v1.7.6 删掉外观里的圆点
         // 配置项后已不成立，那个入口也早已是空壳。
-        runCatching {
-            val storedDock = CustomVisualPref.islandDock(this)
-            if (storedDock != islandDock) {
-                islandDock = storedDock
-                resetSidePanel(animate = false)
-            }
-            applyDock()
-            // ★ v1.7.22：面板逻辑上开着、但 alpha 停在中间值时补到 1。
-            // 淡入动画在后台会被冻结（帧回调停摆），回到前台时补一次自愈，
-            // 否则面板会以半透明甚至全透明的样子继续吃掉全屏点击。
-            if (sidePanelOpen) sideHost?.let { if (it.alpha < 1f) it.alpha = 1f }
-        }
+        val dock = CustomVisualPref.islandDock(this)
+        if (dock != islandDock) resetSidePanel(animate = false)
+        islandDock = dock
+        runCatching { applyDock() }
+        if (sidePanelOpen) sideHost?.let { if (it.alpha < 1f) it.alpha = 1f }
         val currentTheme = ThemePref.get(this)
         val currentAccent = Accent.current(this).argb
-        val currentPalette = ThemeAccent.selected(this)
-        if ((appliedTheme != null && appliedTheme != currentTheme) ||
-            appliedAccent != currentAccent || appliedPalette != currentPalette
-        ) {
+        if ((appliedTheme != null && appliedTheme != currentTheme) || appliedAccent != currentAccent) {
             appliedTheme = currentTheme
             appliedAccent = currentAccent
-            appliedPalette = currentPalette
             recreate()
             return
         }
@@ -563,6 +814,54 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         if (oldScale != pageScale || oldMode != orientationMode) {
             webView.reload()
         }
+        sessionHandoff.resume()
+        coldEntryCoordinator.onResume()
+        lastRenderedState?.let { maybeRouteAfterLaunch(it.coldEntrySnapshot()) }
+        if (intent?.action == NativeChatActivity.ACTION_SHARED_DRAFT) {
+            if (RuntimeInstaller(this).needsRuntimeDownload()) return
+            val batch = intent.getStringExtra(NativeChatActivity.EXTRA_SHARE_BATCH) ?: return
+            intent.action = null
+            if (forwardedShare == batch) return
+            forwardedShare = batch
+            startActivityForResult(Intent(this, NativeChatActivity::class.java).apply {
+                action = NativeChatActivity.ACTION_SHARED_DRAFT
+                addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }, REQ_NATIVE_CHAT)
+        } else {
+            NativeChatActivity.returnedToWeb(this)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("bottom_toolbar_collapsed", bottomToolbarCollapsed)
+        outState.putBoolean(KEY_LAUNCH_ROUTE_PENDING, launchRoutePending)
+        super.onSaveInstanceState(outState)
+        sessionHandoff.save(outState)
+        outState.putString("share.forwarded", forwardedShare)
+        outState.putInt(ENTRY_NEXT_CODE, nativeEntryResults.nextCode)
+        nativeEntryResults.launchedCode?.let { outState.putInt(ENTRY_CHILD_CODE, it) }
+    }
+
+    override fun onRetainNonConfigurationInstance(): Any? {
+        val state = (application as DshApp).supervisor.state.value
+        val snapshot = BootTrace.snapshot.value
+        return if (webPageReady && isUsableEngineState(state) && !snapshot.running) {
+            RecreatedSplashState(state, snapshot)
+        } else null
+    }
+
+    private fun isUsableEngineState(state: EngineSupervisor.State): Boolean = when (state) {
+        is EngineSupervisor.State.Healthy -> !state.tokenUrl.isNullOrEmpty()
+        is EngineSupervisor.State.SafeMode -> !state.tokenUrl.isNullOrEmpty()
+        else -> false
+    }
+
+    private fun sameEngineSession(a: EngineSupervisor.State, b: EngineSupervisor.State): Boolean = when {
+        a is EngineSupervisor.State.Healthy && b is EngineSupervisor.State.Healthy ->
+            a.port == b.port && a.tokenUrl == b.tokenUrl
+        a is EngineSupervisor.State.SafeMode && b is EngineSupervisor.State.SafeMode ->
+            a.port == b.port && a.tokenUrl == b.tokenUrl
+        else -> false
     }
 
     /**
@@ -577,6 +876,8 @@ runCatching { (application as DshApp).supervisor.webUrl() }
      * 这是「后台也要能收到 AI 回复」这个需求的必要成本。
      */
     override fun onPause() {
+        coldEntryCoordinator.onPause()
+        sessionHandoff.pause()
         // v1.6.20：记下离开前台的时刻。回来后用「在后台待了多久」决定要不要
         // 强制重连 —— 这是判断「进程是否可能被系统冻结过」唯一可靠的信号。
         // 用 elapsedRealtime 而不是 currentTimeMillis：后者会被用户改时间/校时
@@ -905,6 +1206,13 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             OpenBridge(applicationContext),
             "DshAndroidOpen",
         )
+        // 2026-11-18：WebView 没有 W3C Web Share（navigator.share 为 undefined），
+        // 插件里的「系统分享」在应用内无处可去。这条桥走真实的 ACTION_SEND +
+        // FileProvider，与 LogViewer 的分享是同一套（cache/shared 子树只读授权）。
+        webView.addJavascriptInterface(
+            ShareBridge(applicationContext),
+            "DshAndroidShare",
+        )
         // 返回栈桥（手机形态布局插件专用）：页面把「当前能不能安全回退」上报
         // 到这里。没有这个桥时 onBackPressed 只能猜（canGoBack），一旦 WebView
         // 历史里混入跨文档条目，返回就变成整页重载。
@@ -925,14 +1233,8 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             "DshAndroidBack",
         )
         webView.webViewClient = object : WebViewClient() {
-            // 上游：首屏 index 由拦截器注入 polyfill（模块解析前生效），必须保留。
             // onPageFinished/evaluateJavascript is too late for module initialization.
-            override fun shouldInterceptRequest(
-                view: WebView?, request: WebResourceRequest?,
-            ): WebResourceResponse? = interceptWebUiDocument(request)
-
-            // PR：记录本次主导航，供 interceptWebUiDocument 判定 webPageReady 用。
-            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 if (view === webView) {
                     webPageReady = false
@@ -940,6 +1242,10 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                     currentMainUrl = url
                 }
             }
+
+            override fun shouldInterceptRequest(
+                view: WebView?, request: WebResourceRequest?,
+            ): WebResourceResponse? = interceptWebUiDocument(request)
 
             override fun onReceivedError(
                 view: WebView?, request: WebResourceRequest?, error: android.webkit.WebResourceError?,
@@ -953,7 +1259,9 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             }
 
             override fun onReceivedHttpError(
-                view: WebView?, request: WebResourceRequest?, response: android.webkit.WebResourceResponse?,
+                view: WebView?,
+                request: WebResourceRequest?,
+                response: android.webkit.WebResourceResponse?,
             ) {
                 super.onReceivedHttpError(view, request, response)
                 if (view === webView && request?.isForMainFrame == true) mainFrameFailed = true
@@ -1013,6 +1321,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 // 必须在这里（真实页面加载完成、且已排除预热页）调用 —— 见
                 // dropPreheatHistory 的注释，早调清不掉。
                 dropPreheatHistory()
+                if (view === webView) sessionHandoff.documentChanged()
                 // 环境自检：把 WebView 版本与关键 API 存在性写进日志，用户报障时一眼定位
                 val activePort = (application as DshApp).supervisor.healthyPort
                 if (url?.startsWith("http://127.0.0.1:$activePort/") == true) {
@@ -1080,6 +1389,15 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 BootTrace.noteWebViewLoaded(this@MainActivity)
                 webPageReady = view === webView && url != null && url == currentMainUrl &&
                     !mainFrameFailed
+                val readyUri = url?.let(Uri::parse)
+                val enginePort = (application as DshApp).supervisor.healthyPort
+                if (view === webView && readyUri?.scheme == "http" &&
+                    readyUri.host in setOf("127.0.0.1", "localhost") &&
+                    enginePort > 0 && readyUri.port == enginePort
+                ) {
+                    startupWebReady = true
+                    if (splashController == null) AppUpdateScheduler.onStartupUiReady(this@MainActivity)
+                }
                 dismissSplash()
             }
 
@@ -1106,7 +1424,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             conn.connectTimeout = 5_000
             conn.readTimeout = 10_000
             conn.useCaches = false
-            // Let WebView handle redirects/auth/error responses with its own URL semantics.
             conn.instanceFollowRedirects = false
             val skipped = setOf(
                 "host", "connection", "content-length", "accept-encoding",
@@ -1285,12 +1602,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
     // 竖排面板 IslandSidePanel。两者互斥：切到侧边就把 XML 那套藏起来，切回顶部
     // 再按原样恢复，避免两套视图同时出现。
     private var islandDock: IslandDock = IslandDock.TOP
-    private var bottomToolbar: DshBottomToolbarController? = null
-    private var bottomMenu: DshBottomMenu? = null
-    private var bottomToolbarCollapsed = false
-    private var bottomToolbarInset = 0
-    private var bottomToolbarImeVisible = false
-    private var imeFreeWindowBottom = 0
 
     /**
      * 灵动岛是否处于「收起态」（只剩下把手的缩小状态）。
@@ -1310,27 +1621,12 @@ runCatching { (application as DshApp).supervisor.webUrl() }
     /** 缓存的侧面板是按哪个停靠边构造的；与当前 dock 不一致时必须重建。 */
     private var sidePanelDock: IslandDock? = null
     private var sideHost: android.widget.FrameLayout? = null
-
-    /**
-     * 侧面板是否处于「用户已打开」的逻辑状态（v1.7.22）。
-     *
-     * ## 为什么不能再用 sideHost.visibility 当状态
-     *
-     * 旧实现把 `sideHost.visibility == VISIBLE` 直接当作「面板打开」：
-     * 打开流程是 `visibility = VISIBLE` → `alpha = 0f` → 120ms 淡入动画升到 1。
-     * 只要淡入在跑到一半时被打断（切后台 / 锁屏 / 来电 / 旋屏，Choreographer
-     * 帧回调停止，动画冻结在当前值），host 就永久停在「VISIBLE + 完全透明」。
-     * 后果是一整条链：
-     *   ① renderIslandVisibility 里 panelOpen 恒为 true → showHandle = false
-     *      → 把手被设成 GONE，屏幕上**什么都看不见**；
-     *   ② 那层 MATCH_PARENT、isClickable=true 的透明 scrim 还在最上层吃点击
-     *      → 点屏幕任意空白都会命中它 → toggleSidePanel 走关闭分支 → 把手回来
-     *      —— 用户看到的就是「完全透明，但点空白能唤出来」；
-     *   ③ applyDock 只在 TOP/BOTTOM 清 sideHost，LEFT/RIGHT 永不清 → 无法自愈。
-     *
-     * 现在把状态与视图分开：这里记逻辑状态，alpha 只负责观感。
-     */
     private var sidePanelOpen = false
+    private var bottomToolbar: DshBottomToolbarController? = null
+    private var bottomMenu: DshBottomMenu? = null
+    private var bottomToolbarCollapsed = false
+    private var bottomToolbarImeVisible = false
+    private var imeFreeWindowBottom = 0
 
     private fun setupIslandDock() {
         islandDock = CustomVisualPref.islandDock(this)
@@ -1353,6 +1649,9 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             ).show()
             true
         }
+        findViewById<View>(R.id.handleHit)?.setOnLongClickListener {
+            findViewById<View>(R.id.handleBar)?.performLongClick() == true
+        }
         applyDock()
     }
 
@@ -1369,7 +1668,9 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                     else Toast.makeText(this@MainActivity, R.string.status_idle, Toast.LENGTH_SHORT).show()
                 }
                 override fun onMenu() { showBottomMenu() }
-                override fun onSettings() { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
+                override fun onSettings() {
+                    startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
+                }
                 override fun onExpand() { bottomToolbarCollapsed = false; renderBottomToolbar() }
                 override fun onCollapse() { bottomToolbarCollapsed = true; renderBottomToolbar() }
                 override fun onDragRatio(ratio: Float) {
@@ -1410,6 +1711,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
     private fun showBottomMenu() {
         val menu = bottomMenu ?: DshBottomMenu(this).also { sheet ->
             sheet.onRunMode = { showRunModeOverlay() }
+            sheet.onNativeChat = { window.decorView.post { requestNativeChat() } }
             sheet.onRestart = {
                 urlLoaded = false
                 (application as DshApp).supervisor.restart()
@@ -1447,7 +1749,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         val ratio = CustomVisualPref.islandAlongRatio(this)
 
         if (islandDock == IslandDock.TOP || islandDock == IslandDock.BOTTOM) {
-            // ★ v1.7.22：换到贴顶/贴底时面板必须一起归位（状态 + 视图 + alpha）。
             resetSidePanel(animate = false)
         } else {
             // ⚠️ 侧面板是按构造时的 dock 算圆角的（贴边侧平直、外侧圆角）。用户从
@@ -1460,9 +1761,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         }
         // 先把把手按当前停靠边摆好（尺寸/贴边/沿边位置都在 placeCollapsedHandle 里）
         if (islandDock != IslandDock.BOTTOM) placeCollapsedHandle(handle, islandDock, pw, ph, ratio)
-        // 把手换边/换尺寸后，48dp 触控层要跟着搬（不能等 renderIslandVisibility ——
-        // 它的 handle.post 只在「刚变成可见」时跑，停靠边切换时把手本来就可见）。
-        handle.post { placeHandleHit() }
         renderBottomToolbar()
         // ★ v1.7.13：可见性一律由 renderIslandVisibility() 按状态推导，
         // 不再在这里「TOP 就无条件 GONE」——
@@ -1645,8 +1943,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             (250 * resources.displayMetrics.density).toInt(),
             ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply {
-            topMargin = dpV(24)
-            bottomMargin = dpV(24)
             gravity = if (islandDock == IslandDock.RIGHT)
                 android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL
             else android.view.Gravity.START or android.view.Gravity.CENTER_VERTICAL
@@ -1666,17 +1962,8 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         (h.parent as? ViewGroup)?.removeView(h)
     }
 
-    /**
-     * 把侧面板状态与视图**一起**归位（v1.7.22）。
-     *
-     * 所有「需要面板消失」的路径都必须走这里，不许再各自写
-     * `sideHost?.visibility = View.GONE` —— 那样只改视图、不改 [sidePanelOpen]，
-     * 逻辑状态会残留成「开着」，把手照样被藏起来。反过来，只改状态不改视图，
-     * 透明 scrim 会继续吃点击。两者必须同时归零，所以收敛成一个函数。
-     *
-     * @param animate 需要淡出观感时传 true（用户主动收起）；立即消失传 false
-     *   （换停靠边、回首页、旋屏重排 —— 这些场景下淡出反而闪）。
-     */
+    private fun closeSidePanelImmediately() = resetSidePanel(animate = false)
+
     private fun resetSidePanel(animate: Boolean) {
         sidePanelOpen = false
         val h = sideHost ?: run {
@@ -1692,8 +1979,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         }
         h.animate().alpha(0f).setDuration(120L).withEndAction {
             h.visibility = View.GONE
-            // ★ 收尾时把 alpha 复位成 1：下次打开是「VISIBLE + 从 0 淡入」，
-            // 若这里留 0，任何一次打断都会让面板停在不可见状态。
             h.alpha = 1f
             renderIslandVisibility()
         }.start()
@@ -1719,6 +2004,11 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         val menuDock = if (islandDock == IslandDock.BOTTOM) IslandDock.RIGHT else islandDock
         val panel = sidePanel?.takeIf { sidePanelDock == menuDock } ?: IslandSidePanel(this, menuDock).also { sp ->
             sp.onCollapse = { runOnUiThread { toggleSidePanel() } }
+            sp.onNativeChat = {
+                closeSidePanelImmediately()
+                renderIslandVisibility()
+                requestNativeChat()
+            }
             // 先收起侧面板再开运行模式浮层：否则面板会从卡片左边露出一条，
             // 看起来像"两个浮层叠在一起"（真机截图一眼可见）。
             sp.onRunMode = { runOnUiThread { closeSidePanelNow(); showRunModeOverlay() } }
@@ -1803,7 +2093,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             val blur = dpV(18).toFloat()
             val dy = dpV(4).toFloat()
             val extra = (blur + dy).toInt() + dpV(2)
-            val dockLeft = islandDock == IslandDock.LEFT
+            val dockLeft = menuDock == IslandDock.LEFT
             val shadow = IslandPanelShadowView(
                 this,
                 dockLeft = dockLeft,
@@ -1853,11 +2143,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
 
     private fun toggleToolbar() {
         // 贴长边时展开的是竖排面板（见 IslandSidePanel），与顶部横条是两套形态。
-        if (islandDock == IslandDock.BOTTOM) {
-            bottomToolbarCollapsed = !bottomToolbarCollapsed
-            renderBottomToolbar()
-            return
-        }
         if (islandDock != IslandDock.TOP) { hideRunModeOverlay(); toggleSidePanel(); return }
         val row = findViewById<View>(R.id.statusBarRow)
         val handle = findViewById<View>(R.id.handleBar)
@@ -1896,39 +2181,22 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         } else {
             // 展开：从把手位置撑开成岛（灵动岛展开的观感）
             //
-            // ★ v1.7.13：同样先改状态、先渲染，动画只做观感。
-            // ★ v1.7.14：渲染**之前**必须先把 row 压回「展开起点」。
-            //   renderIslandVisibility() 会在同一帧把 row 设成 VISIBLE；此时若
-            //   scale/alpha 还留着上一次收起收尾复位的 (1f, 1f, 1f)，岛会先整条
-            //   满宽亮相一次，过一会儿才被压小再撑开 —— 用户报的「连续展开两次」
-            //   就是这两段叠加。把起点属性放到渲染前，第一帧画出来就是小而透明，
-            //   屏幕上只剩一次撑开。
+            // 起点必须在设为 VISIBLE 前就位，否则整条岛会先闪现，再缩小后展开。
             islandCollapsed = false
             row.scaleX = 0.7f
             row.scaleY = 0.4f
             row.alpha = 0f
-            // 把手的淡出动画不再需要：renderIslandVisibility() 在
-            // islandCollapsed=false 的同一帧就把 handle 设成 GONE（贴顶展开态
-            // handle 恒隐藏），旧代码那 120ms 的 handle 动画在 GONE 的 View 上空转，
-            // 却把岛的撑开整整推迟了两轮视觉。
             handle.scaleX = 1f
             handle.scaleY = 1f
             handle.alpha = 1f
             handle.translationX = 0f
             handle.translationY = 0f
             renderIslandVisibility()
-            // ⚠️ 必须等一次布局后再取 width：GONE → VISIBLE 的同一帧里
-            // row.width 还是 0，pivotX 会被算成 0.5px，岛就从左上角展开
-            // 而不是从中心撑开。post 到下一帧即可拿到真实宽度。
+            // GONE -> VISIBLE 后等布局完成再取 width，避免从左上角展开。
             row.post {
-                // 布局还没跑完时 width 仍是 0，此时按屏宽兜底，避免 pivotX=0
-                // 让岛从左上角展开（收起分支 :1502 用的是同一套兜底）。
                 row.pivotX = if (row.width > 0) row.width / 2f
                 else resources.displayMetrics.widthPixels / 2f
                 row.pivotY = 0f
-                // ★不能硬用 alpha(1f)：那会把「活跃度透明度」覆盖掉
-                //   （引擎空闲时岛本应退到 0.55）。用当前状态的目标值收尾，
-                //   否则每次手动收起再展开，岛都会变回满不透明。
                 val targetAlpha = islandIdleAlphaFor(lastRenderedState)
                 row.animate().scaleX(1f).scaleY(1f).alpha(targetAlpha)
                     .setDuration(180L)
@@ -1950,64 +2218,48 @@ runCatching { (application as DshApp).supervisor.webUrl() }
     private fun setupHandleBar() {
         // 摆放已由 setupIslandDock() 里的 applyDock() 完成（本函数只挂触摸手势）
         val handle = findViewById<View>(R.id.handleBar)
-        // ★ v1.7.21：44dp 见方的把手上再挂一层 48dp 透明命中视图（@id/handleHit）。
-        // 手势挂在**两个 View 上**：直接点到把手本体走 handle，点到外围扩展区走
-        // hit。两者共用同一套逻辑，位移始终作用在 handle 上（视觉主体不变）。
         findViewById<View>(R.id.handleHit)?.let { attachHandleGesture(it, handle) }
         attachHandleGesture(handle, handle)
-        // 把手每次重新布局（换边、换尺寸、insets 回调）后都要重摆触控层。
-        // 只靠 post{} 会漏掉「布局晚于 post」的时序（首次出现时就是这种）。
-        // （post 而不是直接调用：在 layout 回调里改 layoutParams 会请求二次布局）
         handle.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             handle.post { placeHandleHit() }
         }
     }
 
-    /**
-     * 给 [source] 挂灵动岛把手的手势：点击唤回工具栏，拖动吸附到最近的边。
-     *
-     * @param source 实际接收触摸的 View（把手本体，或它外围的透明命中层）
-     * @param target 被拖动 / 变换的 View（永远是把手本体）
-     */
     private fun attachHandleGesture(source: View, target: View) {
         val slop = (6 * resources.displayMetrics.density).toFloat()
-        var rawX0 = 0f; var rawY0 = 0f
-        var initTx = 0f; var initTy = 0f
+        var rawX0 = 0f
+        var rawY0 = 0f
+        var initTx = 0f
+        var initTy = 0f
         var moved = false
         val hit = findViewById<View>(R.id.handleHit)
         source.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
-                    rawX0 = ev.rawX; rawY0 = ev.rawY
-                    initTx = target.translationX; initTy = target.translationY
+                    rawX0 = ev.rawX
+                    rawY0 = ev.rawY
+                    initTx = target.translationX
+                    initTy = target.translationY
                     moved = false
                     true
                 }
                 android.view.MotionEvent.ACTION_MOVE -> {
-                    val dxm = ev.rawX - rawX0; val dym = ev.rawY - rawY0
-                    if (!moved && dxm * dxm + dym * dym > slop * slop) {
+                    val dx = ev.rawX - rawX0
+                    val dy = ev.rawY - rawY0
+                    if (!moved && dx * dx + dy * dy > slop * slop) {
                         moved = true
-                        // 拖离边缘时四角全圆：贴边那侧的直角只在贴边时有意义，
-                        // 悬空时留直角会像"被切掉一块"。
-                        if (islandDock != IslandDock.TOP) {
-                            target.background = floatingHandleBackground()
-                        }
+                        if (islandDock != IslandDock.TOP) target.background = floatingHandleBackground()
                     }
                     if (moved) {
                         val parent = target.parent as View
-                        // ⚠️ 范围要按视图当前的 left/top 换算成「相对位移」：
-                        // 原来 translationY 下限写死 0，侧边停靠时把手本来就靠垂直居中，
-                        // 于是**永远拖不到顶部**（用户反馈「拖不到上方，恢复不了原来的灵动岛」）。
                         val minTx = -target.left.toFloat()
                         val maxTx = (parent.width - target.width - target.left).toFloat()
                         val minTy = -target.top.toFloat()
                         val maxTy = (parent.height - target.height - target.top).toFloat()
-                        val tx = (initTx + dxm).coerceIn(minTx, maxTx.coerceAtLeast(minTx))
-                        val ty = (initTy + dym).coerceIn(minTy, maxTy.coerceAtLeast(minTy))
+                        val tx = (initTx + dx).coerceIn(minTx, maxTx.coerceAtLeast(minTx))
+                        val ty = (initTy + dy).coerceIn(minTy, maxTy.coerceAtLeast(minTy))
                         target.translationX = tx
                         target.translationY = ty
-                        // 触控层跟着一起走：它停原地的话松手瞬间会露出「把手已经
-                        // 挪走、但一块看不见的区域还压在原处」的错位感，也无法继续拖。
                         hit?.let { h ->
                             h.translationX = tx
                             h.translationY = ty
@@ -2016,12 +2268,10 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                     true
                 }
                 android.view.MotionEvent.ACTION_UP -> {
-                    val dx = ev.rawX - rawX0; val dy = ev.rawY - rawY0
-                    if (!moved || dx * dx + dy * dy < slop * slop) {
-                        toggleToolbar()
-                    } else {
-                        snapHandleToEdge(target)
-                    }
+                    val dx = ev.rawX - rawX0
+                    val dy = ev.rawY - rawY0
+                    if (!moved || dx * dx + dy * dy < slop * slop) toggleToolbar()
+                    else snapHandleToEdge(target)
                     true
                 }
                 android.view.MotionEvent.ACTION_CANCEL -> {
@@ -2029,6 +2279,49 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                     true
                 }
                 else -> false
+            }
+        }
+    }
+
+    private fun placeHandleHit() {
+        val handle = findViewById<View>(R.id.handleBar) ?: return
+        val hit = findViewById<View>(R.id.handleHit) ?: return
+        val parent = hit.parent as? View ?: return
+        // 尚未布局（GONE 期间 or 首帧）时不计算 —— 用 0 尺寸算出来的矩形会落在
+        // 左上角，变成一块「看不见但吃触摸」的幽灵区域。此时干脆先藏起来，
+        // 等 handle 真正布局完（OnLayoutChangeListener / 下一次 post）再摆。
+        // 可见性不在这里决定 —— 由 renderIslandVisibility 统一推导，两处都写会打架。
+        if (handle.width <= 0 || handle.height <= 0) return
+
+        val dm = resources.displayMetrics
+        val pw = parent.width.takeIf { it > 0 } ?: dm.widthPixels
+        val ph = parent.height.takeIf { it > 0 } ?: dm.heightPixels
+        val minTouch = (IslandChrome.HANDLE_MIN_TOUCH_DP * dm.density).toInt()
+
+        val visual = IslandChrome.Metrics(handle.left, handle.top, handle.width, handle.height)
+        val m = IslandChrome.hitRect(visual, pw, ph, minTouch)
+        (hit.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
+            if (lp.leftMargin != m.x || lp.topMargin != m.y ||
+                lp.width != m.w || lp.height != m.h
+            ) {
+                lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
+                lp.leftMargin = m.x
+                lp.topMargin = m.y
+                lp.width = m.w
+                lp.height = m.h
+                hit.layoutParams = lp
+            }
+        }
+        // 拖拽会临时改 translation，复位交给这里（每次重新摆位都是干净状态）
+        hit.translationX = 0f
+        hit.translationY = 0f
+        // 贴边把手压在系统手势区上（两台测试设备都是手势导航）。
+        // 没有排除区时，从边缘起手会被系统当成「返回」吞掉 —— 这也是
+        // 「点不开」的一条独立通路。API 29+ 才支持，低版本忽略。
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q && m.w > 0 && m.h > 0) {
+            runCatching {
+                hit.systemGestureExclusionRects =
+                    listOf(android.graphics.Rect(0, 0, m.w, m.h))
             }
         }
     }
@@ -2052,9 +2345,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         val dLeft = cx
         val dRight = pw - cx
         val dTop = cy
-        val dBottom = parent.height - cy
         val next = when {
-            dBottom <= dTop && dBottom <= dLeft && dBottom <= dRight -> IslandDock.BOTTOM
             dTop <= dLeft && dTop <= dRight -> IslandDock.TOP
             dLeft <= dRight -> IslandDock.LEFT
             else -> IslandDock.RIGHT
@@ -2065,14 +2356,13 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         val d = resources.displayMetrics.density
         val safe = IslandChrome.EDGE_SAFE_DP * d
         val ratio = when (next) {
-            IslandDock.TOP, IslandDock.BOTTOM -> (cx / pw.toFloat()).coerceIn(0f, 1f)
+            IslandDock.TOP -> (cx / pw.toFloat()).coerceIn(0f, 1f)
             else -> {
                 val usable = (parent.height - v.height - safe).coerceAtLeast(1f)
                 ((cy - safe) / usable).coerceIn(0f, 1f)
             }
         }
-        if (next == IslandDock.BOTTOM) CustomVisualPref.setIslandBottomAlongRatio(this, ratio)
-        else CustomVisualPref.setIslandAlongRatio(this, ratio)
+        CustomVisualPref.setIslandAlongRatio(this, ratio)
         islandDock = next
         CustomVisualPref.setIslandDock(this, next)
         // 先把拖拽位移收回，再由 applyDock 按新停靠边重新摆位
@@ -2098,7 +2388,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        imeFreeWindowBottom = 0
         // ⚠️ v1.5.1：自由窗口/分屏的**尺寸变化也走这里**（configChanges 含 screenSize），
         // 而且拖动时每变一像素来一次。旧实现无条件 reload() → 拖动过程中连续整页重载
         // （卡顿、闪白、反复重走启动遮罩）。
@@ -2119,7 +2408,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
      */
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
         super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
-        imeFreeWindowBottom = 0
         scheduleViewportReapply("multiwindow=$isInMultiWindowMode")
     }
 
@@ -2322,17 +2610,13 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         val root = findViewById<android.view.View>(R.id.splash) ?: return
         splash = root
         splashDismissed = false
-
         val state = (application as DshApp).supervisor.state.value
-        // Any new boot invalidates the retained trace, even if the port or token is reused.
         if (retained != null && isUsableEngineState(retained.engineState) &&
             isUsableEngineState(state) && sameEngineSession(retained.engineState, state) &&
             !retained.bootSnapshot.running &&
             BootTrace.snapshot.value === retained.bootSnapshot &&
             !RuntimeInstaller(this).needsRuntimeDownload()
         ) {
-            // Keep blocking the new WebView until its own page-ready callback, without
-            // replaying the engine startup UI for an already completed boot.
             recreateTransitionState = state
             recreateBootSnapshot = retained.bootSnapshot
             recreateTransition = true
@@ -2374,11 +2658,12 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             onHidden = {
                 splash = null
                 splashController = null
+                if (startupWebReady) AppUpdateScheduler.onStartupUiReady(this)
             },
         )
     }
 
-    /** BootTrace records individual attempts; only a terminal supervisor failure is current. */
+    /** Only terminal supervisor failures should remain visible in the splash trace. */
     private fun splashSnapshotForDisplay(snapshot: BootTrace.Snapshot): BootTrace.Snapshot {
         if (snapshot.stage != BootTrace.Stage.FAILED) return snapshot
         return when ((application as DshApp).supervisor.state.value) {
@@ -2430,7 +2715,8 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 !sameEngineSession(previous, state) || BootTrace.snapshot.value !== recreateBootSnapshot
             ) {
                 restoreStartupSplash()
-                if (state is EngineSupervisor.State.Idle || state is EngineSupervisor.State.Installing ||
+                if (state is EngineSupervisor.State.Idle ||
+                    state is EngineSupervisor.State.Installing ||
                     state is EngineSupervisor.State.Starting || isUsableEngineState(state)
                 ) return
             }
@@ -2451,18 +2737,19 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         if (key == lastDegradedKey) return
         lastDegradedKey = key
         val detail = degraded.affected.joinToString("\n") { "\u00b7 $it" }
-        MaterialAlertDialogBuilder(this)
-            .setTitle(getString(R.string.degraded_title))
-            .setMessage(
+        app.dsh.mobile.ui.DshDialog(this)
+            .icon(R.drawable.ic_info)
+            .title(getString(R.string.degraded_title))
+            .message(
                 getString(
                     if (degraded.missingServices.isEmpty()) R.string.degraded_plugins_body else R.string.degraded_body,
                     degraded.affected.size, detail,
                 ),
             )
-            .setPositiveButton(R.string.degraded_open_maintenance) { _, _ ->
-                startActivity(android.content.Intent(this, MaintenanceActivity::class.java))
+            .negative(android.R.string.ok)
+            .positive(R.string.degraded_open_maintenance) {
+                startActivity(NativeChatActivity.settingsIntent(this, "diagnostics"))
             }
-            .setNegativeButton(android.R.string.ok, null)
             .show()
     }
 
@@ -2506,6 +2793,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         val w = window ?: return
         runCatching {
             val hide = immersiveEnabled(this)
+            val hideNav = immersiveNavEnabled(this)
             // 状态栏可见性变了 → 岛的位置要跟着重新算
             applyIslandInsets()
             if (hide) {
@@ -2538,36 +2826,15 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 w.setSoftInputMode(
                     android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
                 )
-                val hideNav = immersiveNavEnabled(this)
-                if (android.os.Build.VERSION.SDK_INT >= 30) {
-                    w.setDecorFitsSystemWindows(false)
-                    val c = WindowInsetsControllerCompat(w, w.decorView)
-                    var bars = WindowInsetsCompat.Type.statusBars()
-                    if (hideNav) bars = bars or WindowInsetsCompat.Type.navigationBars()
-                    c.hide(bars)
-                    c.systemBarsBehavior =
-                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                }
-                // ⚠️ #123：API < 30 也要能隐藏导航栏，否则低版本用户勾了「含导航栏」
-                // 完全没反应。flags 是全版本都认的，单独补一份。
-                if (hideNav) {
-                    @Suppress("DEPRECATION")
-                    run {
-                        val cur = w.decorView.systemUiVisibility
-                        w.decorView.systemUiVisibility = cur or
-                            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-                            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                    }
-                }
-                @Suppress("DEPRECATION")
-                w.decorView.systemUiVisibility = w.decorView.systemUiVisibility
-                    .or(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY)
-                    .or(View.SYSTEM_UI_FLAG_FULLSCREEN)
-                    .or(View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
-                    .or(View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN)
-                WindowInsetsControllerCompat(w, w.decorView)
-                    .hide(WindowInsetsCompat.Type.statusBars())
+                if (Build.VERSION.SDK_INT >= 30) w.setDecorFitsSystemWindows(false)
+                applyImmersiveLayoutFlags(w, hideNav)
+                val controller = WindowInsetsControllerCompat(w, w.decorView)
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                var bars = WindowInsetsCompat.Type.statusBars()
+                if (hideNav) bars = bars or WindowInsetsCompat.Type.navigationBars()
+                controller.hide(bars)
+                if (!hideNav) controller.show(WindowInsetsCompat.Type.navigationBars())
                 // ⚠️ v1.4.51（用户报「有些系统不会自动隐藏状态栏，导致状态栏遮挡页面」）：
                 // 部分 OEM 系统（MIUI/EMUI/部分 Android 12 定制版）在 Activity 刚
                 // 创建、或从后台切回、或 WebView 重新加载时会**重置** systemUiVisibility，
@@ -2609,8 +2876,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                         View.SYSTEM_UI_FLAG_FULLSCREEN or
                         View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
                         View.SYSTEM_UI_FLAG_IMMERSIVE or
-                        // #123：隐藏导航栏时设的位也必须清干净，否则退出全屏后
-                        // 导航栏仍然不回来，用户会以为系统坏了。
                         View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
                         View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                     @Suppress("DEPRECATION")
@@ -2621,8 +2886,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 // 交给 ThemeManager.applyBars 恢复「主题背景色 + 正确的图标明暗」。
                 ThemeManager.applyBars(this)
                 WindowInsetsControllerCompat(w, w.decorView).show(
-                    WindowInsetsCompat.Type.statusBars() or
-                        WindowInsetsCompat.Type.navigationBars(),
+                    WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars(),
                 )
                 // v1.4.57：立刻重算一次布局（岛的 topMargin、WebView 的底部 padding
                 // 都按 immersive 分支切换）。只靠 insets 回调是不够的 —— 退出全屏时
@@ -2648,6 +2912,15 @@ runCatching { (application as DshApp).supervisor.webUrl() }
      */
     private var immersiveReassertToken = 0
 
+    @Suppress("DEPRECATION")
+    private fun applyImmersiveLayoutFlags(window: android.view.Window, hideNav: Boolean) {
+        val navFlags = View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        val flags = (window.decorView.systemUiVisibility and navFlags.inv()) or
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+        window.decorView.systemUiVisibility = if (hideNav) flags or navFlags else flags
+    }
+
     private fun scheduleImmersiveReassert() {
         if (!immersiveEnabled(this)) return
         val token = ++immersiveReassertToken
@@ -2660,30 +2933,13 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 if (isFinishing || isDestroyed) return@postDelayed
                 val w2 = window ?: return@postDelayed
                 runCatching {
-                    val hideNav2 = immersiveNavEnabled(this)
-                    if (android.os.Build.VERSION.SDK_INT >= 30) {
-                        w2.setDecorFitsSystemWindows(false)
-                        var bars2 = WindowInsetsCompat.Type.statusBars()
-                        if (hideNav2) bars2 = bars2 or WindowInsetsCompat.Type.navigationBars()
-                        WindowInsetsControllerCompat(w2, w2.decorView).hide(bars2)
-                    }
-                    @Suppress("DEPRECATION")
-                    // Keep the theme's light status/navigation icon flags when restoring fullscreen.
+                    val hideNav = immersiveNavEnabled(this)
+                    if (Build.VERSION.SDK_INT >= 30) w2.setDecorFitsSystemWindows(false)
+                    applyImmersiveLayoutFlags(w2, hideNav)
                     w2.decorView.systemUiVisibility = w2.decorView.systemUiVisibility
-                        .or(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY)
-                        .or(View.SYSTEM_UI_FLAG_FULLSCREEN)
-                        .or(View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
-                        .or(View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN)
-                    if (hideNav2) {
-                        @Suppress("DEPRECATION")
-                        run {
-                            val cur = w2.decorView.systemUiVisibility
-                            w2.decorView.systemUiVisibility = cur or
-                                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-                                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                        }
-                    }
+                    var bars = WindowInsetsCompat.Type.statusBars()
+                    if (hideNav) bars = bars or WindowInsetsCompat.Type.navigationBars()
+                    WindowInsetsControllerCompat(w2, w2.decorView).hide(bars)
                     // 系统重置后窗口可能又开始为状态栏预留空间 → 立刻重算岛位置
                     w2.decorView.requestApplyInsets()
                 }
@@ -2713,78 +2969,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
      * 横屏时挖孔通常在左侧或右侧，此时 `displayCutout` 的 left/right 会大于 0、
      * top 可能为 0；岛是水平居中的，因此只需保证 top 安全，横向由居中布局自行避开。
      */
-    /**
-     * 把收起态把手的**触控区**扩到 48dp 见方（v1.7.21 重写）。
-     *
-     * ## 为什么需要
-     * 把手视觉尺寸只有 26×44dp（侧边停靠）或 44×26dp（顶部停靠），短边 26dp
-     * 远低于 Android 的 48dp 最小触控尺寸。用户实测「我都点不到」。
-     *
-     * ## 旧实现为什么不生效（v1.4.59 → v1.7.20 一直是死代码）
-     * 旧做法是在父容器上挂 [android.view.TouchDelegate]，向外扩 48dp。
-     * 实测（模拟器 vC397，把手的 48dp 扩展区网格逐点点击）**全部点不动**，
-     * 只有视觉矩形本身可点。SDK 源码给出了两层原因：
-     *
-     *  1. `TouchDelegate.mBounds` 要求的是**父容器局部坐标**
-     *     （android/view/TouchDelegate.java:45-47 注释原文：
-     *     "Bounds in local coordinates of the containing view"），而旧代码
-     *     按「以把手为原点」写成负起点 —— 把手不在父原点时整块矩形错位。
-     *  2. 更致命：`mTouchDelegate` 唯一的查询点在 `View.onTouchEvent`
-     *     （View.java:18290），而 `ViewGroup.dispatchTouchEvent` 只有
-     *     `mFirstTouchTarget == null`（没有任何子视图命中）时才走到 `super`。
-     *     把手的父容器是根 FrameLayout，它的 WebView / 启动遮罩都铺满全屏，
-     *     手指一落就有子视图命中 → 委托**永远不被查询** → 扩展区是死代码。
-     *
-     * ## 现在的做法
-     * 用一个**真实存在的透明命中视图**（布局里的 `@id/handleHit`）：
-     *  · 它是把手的兄弟节点、在 XML 里声明得更晚 → z 序更高 → 先收到触摸；
-     *  · 位置/尺寸由纯函数 [IslandChrome.hitRect] 计算（可 JVM 断言）；
-     *  · 可见性与把手同步，手势（点击 + 拖拽）挂在它身上而不是把手上；
-     *  · 贴边时申请系统手势排除区，避免被全面屏手势抢走起手点击。
-     */
-    private fun placeHandleHit() {
-        val handle = findViewById<View>(R.id.handleBar) ?: return
-        val hit = findViewById<View>(R.id.handleHit) ?: return
-        val parent = hit.parent as? View ?: return
-        // 尚未布局（GONE 期间 or 首帧）时不计算 —— 用 0 尺寸算出来的矩形会落在
-        // 左上角，变成一块「看不见但吃触摸」的幽灵区域。此时干脆先藏起来，
-        // 等 handle 真正布局完（OnLayoutChangeListener / 下一次 post）再摆。
-        // 可见性不在这里决定 —— 由 renderIslandVisibility 统一推导，两处都写会打架。
-        if (handle.width <= 0 || handle.height <= 0) return
-
-        val dm = resources.displayMetrics
-        val pw = parent.width.takeIf { it > 0 } ?: dm.widthPixels
-        val ph = parent.height.takeIf { it > 0 } ?: dm.heightPixels
-        val minTouch = (IslandChrome.HANDLE_MIN_TOUCH_DP * dm.density).toInt()
-
-        val visual = IslandChrome.Metrics(handle.left, handle.top, handle.width, handle.height)
-        val m = IslandChrome.hitRect(visual, pw, ph, minTouch)
-        (hit.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
-            if (lp.leftMargin != m.x || lp.topMargin != m.y ||
-                lp.width != m.w || lp.height != m.h
-            ) {
-                lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
-                lp.leftMargin = m.x
-                lp.topMargin = m.y
-                lp.width = m.w
-                lp.height = m.h
-                hit.layoutParams = lp
-            }
-        }
-        // 拖拽会临时改 translation，复位交给这里（每次重新摆位都是干净状态）
-        hit.translationX = 0f
-        hit.translationY = 0f
-        // 贴边把手压在系统手势区上（两台测试设备都是手势导航）。
-        // 没有排除区时，从边缘起手会被系统当成「返回」吞掉 —— 这也是
-        // 「点不开」的一条独立通路。API 29+ 才支持，低版本忽略。
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q && m.w > 0 && m.h > 0) {
-            runCatching {
-                hit.systemGestureExclusionRects =
-                    listOf(android.graphics.Rect(0, 0, m.w, m.h))
-            }
-        }
-    }
-
     /**
      * 上一次应用的底部让位高度（物理 px）。
      *
@@ -2893,7 +3077,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             //   · 视觉直径 = min(孔尺寸 + 余量, 圆心到屏幕顶距离 × 2)
             //     —— 保证圆完整可见、不溢出，同时比摄像头大一圈（真机 134px）；
             //   · 触控区由独立的透明命中层扩到 48dp 见方（见 placeHandleHit）。
-            //     v1.7.21 之前用 TouchDelegate，实测完全不生效（死代码），已替换。
             // 这样「看起来比摄像头大一圈、贴住顶部、手指点得中」三者同时成立。
             val coverPad = (4 * d).toInt()
             val holeSize = maxOf(cutHoleW, cutHoleH) + coverPad
@@ -3005,7 +3188,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 }
                 if (dirty) {
                     handle.layoutParams = lp
-                    // 布局变了 → 触控层要跟着重算（等一帧布局完成后再摆）
+                    // 布局变了 → 触控区要跟着重算（等一次布局完成后再装）
                     handle.post { placeHandleHit() }
                 }
             }
@@ -3073,7 +3256,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             }
             val visibleRect = android.graphics.Rect()
             val location = IntArray(2)
-            val content = findViewById<View>(R.id.webView).parent as? View ?: root
+            val content = webView.parent as? View ?: root
             content.getWindowVisibleDisplayFrame(visibleRect)
             content.getLocationOnScreen(location)
             val overlap = if (!visibleRect.isEmpty && content.height > 0) {
@@ -3117,9 +3300,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             //     直接顶到键盘上方）；
             //   · 键盘收起 → 让位 navBottom **仅在全屏时**需要（窗口铺到屏幕最底，
             //     手势条会压住内容）；非全屏时系统已让开，留 0。
-            // #123：缺省「隐藏导航栏」时不能再主动让出 navBottom —— 那条让位
-            // 恰恰就是用户看到的白带本身（导航栏已经 hide，再让位等于凭空留白）。
-            // 键盘弹起时仍必须让位（IME 高度已含导航区）。
             val navHidden = immersive && immersiveNavEnabled(this@MainActivity)
             val bottomPad = if (imeAffectsViewport) {
                 imeBottom
@@ -3128,30 +3308,28 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             } else {
                 0
             }
+
             val toolbar = bottomToolbar
             if (bottomToolbarImeVisible != imeVisible) {
                 bottomToolbarImeVisible = imeVisible
                 renderBottomToolbar()
             }
-            val barShown = islandDock == IslandDock.BOTTOM && !imeVisible && toolbar != null
             if (toolbar != null) {
                 val sideInsets = if (immersive && Build.VERSION.SDK_INT >= 30) {
                     insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
                 } else null
+                val barBottom = if (immersive && !navHidden) navBottom else 0
                 toolbar.setHorizontalInsets(sideInsets?.left ?: 0, sideInsets?.right ?: 0)
-                toolbar.setFloatingInsets(sideInsets?.left ?: 0, maxOf(statusTop, cutTop),
-                    sideInsets?.right ?: 0, if (immersive) navBottom else 0)
-            }
-            val bar = toolbar?.root
-            if (bar != null) {
-                val barLp = bar.layoutParams as? android.widget.FrameLayout.LayoutParams
-                val barBottom = if (immersive) navBottom else 0
-                if (barLp != null && barLp.bottomMargin != barBottom) {
-                    barLp.bottomMargin = barBottom
-                    bar.layoutParams = barLp
+                toolbar.setFloatingInsets(sideInsets?.left ?: 0, maxOf(statusTop, cutTop), sideInsets?.right ?: 0, barBottom)
+                val lp = toolbar.root.layoutParams as? android.widget.FrameLayout.LayoutParams
+                if (lp != null && lp.bottomMargin != barBottom) {
+                    lp.bottomMargin = barBottom
+                    toolbar.root.layoutParams = lp
                 }
             }
-            bottomToolbarInset = if (barShown && toolbar?.isExpanded == true) bar?.height ?: 0 else 0
+            val bottomToolbarInset = if (islandDock == IslandDock.BOTTOM && !imeVisible && toolbar?.isExpanded == true) {
+                toolbar.root.height
+            } else 0
             val viewportBottom = bottomPad + bottomToolbarInset
 
             // v1.4.63（宝宝反馈「网页感觉有点被压缩太狠了，还是改回全屏吧，
@@ -3194,19 +3372,10 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 }
             }
             if (webView.paddingBottom != 0) webView.setPadding(0, 0, 0, 0)
-
-            // ⚠️ #123：输入法弹起会**重置**导航栏的 hide 状态（系统把 IME 当成
-            // 一次新的系统栏布局），用户会看到「键盘一出，手势条又回来了」并且
-            // 我们刚归零的 bottomPad 也失去意义。这里按当前档位重新断言一次。
-            // 只在「隐藏导航栏」档位下做，其余档位完全不碰系统栏状态。
-            if (immersive && immersiveNavEnabled(this@MainActivity)) {
-                runCatching {
-                    WindowInsetsControllerCompat(window, window.decorView)
-                        .hide(
-                            WindowInsetsCompat.Type.statusBars() or
-                                WindowInsetsCompat.Type.navigationBars(),
-                        )
-                }
+            if (navHidden && imeAffectsViewport) {
+                WindowInsetsControllerCompat(window, window.decorView).hide(
+                    WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars(),
+                )
             }
             insets
         }
@@ -3283,7 +3452,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
 
     private fun render(state: EngineSupervisor.State) {
         lastRenderedState = state
-        if (!splashDismissed) splashController?.render(BootTrace.snapshot.value)
         if (recreateTransition &&
             (!isUsableEngineState(state) ||
                 recreateTransitionState?.let { !sameEngineSession(it, state) } != false)
@@ -3320,7 +3488,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 }
             }
             is EngineSupervisor.State.Healthy, is EngineSupervisor.State.SafeMode -> {
-                FailureDialog.resetAutoShowGuard()
                 // ⚠️ 这里**只能有一个** Healthy/SafeMode 分支。
                 // 2026-11-07 实测踩过：加降级提示时又写了一个同样的 when 条件，
                 // Kotlin 只走第一个匹配分支，第二段成了**永不执行的死代码** ——
@@ -3409,9 +3576,13 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             }
         }
         applyIslandActivity(state)
-        bottomMenu?.update(statusBar.text.toString(), "", islandPal().dot, state is EngineSupervisor.State.Failed)
         if (sidePanelOpen) {
-            sidePanel?.update(statusBar.text.toString(), "", islandPal().dot, state is EngineSupervisor.State.Failed)
+            sidePanel?.update(
+                state = statusBar.text.toString(),
+                detail = "",
+                dotColor = islandPal().dot,
+                statusClickable = state is EngineSupervisor.State.Failed,
+            )
         }
     }
 
@@ -3597,6 +3768,18 @@ runCatching { (application as DshApp).supervisor.webUrl() }
      */
     @Deprecated("startActivityForResult is the established contract for the WebView file chooser")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (nativeEntryResults.recognizes(requestCode)) {
+            val delivered = nativeEntryResults.complete(requestCode)
+            if (delivered && resultCode == RESULT_OK) {
+                sessionHandoff.enqueue(data?.getStringExtra(NativeChatActivity.EXTRA_SESSION_ID))
+            }
+            return
+        }
+        // Legacy fixed-code children retain SID handoff, never guessed screenshot cleanup.
+        if (requestCode == REQ_NATIVE_CHAT) {
+            if (resultCode == RESULT_OK) sessionHandoff.enqueue(data?.getStringExtra(NativeChatActivity.EXTRA_SESSION_ID))
+            return
+        }
         if (requestCode == app.dsh.mobile.engine.cap.ScreenRecordRelay.REQ_CAPTURE) {
             // 屏幕录制授权：系统弹窗的「开始录制」结果只能在这里收到，转交给 RecordCap。
             // 打日志是因为授权链路一旦断了，从外部只看到「permission_pending 永远 false」，
@@ -3770,7 +3953,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
      * 重入），旧实现每次都 `show()` 一个新对话框 → **无限叠堆**（且 setCancelable(false)
      * 无法取消）。独立审查指出后补上这道守卫。
      */
-    private var gateDialog: AlertDialog? = null
+    private var gateDialog: android.app.Dialog? = null
 
     /**
      * 用户在内核门禁里点了「用浏览器打开」（v1.6.8）。
@@ -3806,17 +3989,18 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             if (report.chrome > 0) report.chrome.toString() else "?",
             AppGate.MIN_WEBVIEW_CHROME,
         )
-        val builder = MaterialAlertDialogBuilder(this)
-            .setTitle(getString(R.string.webview_gate_title))
-            .setMessage(msg)
-            .setPositiveButton(R.string.webview_gate_update) { _, _ ->
-                openWebViewUpdate(report)
-            }
-            .setNegativeButton(R.string.webview_gate_continue) { _, _ ->
+        val builder = app.dsh.mobile.ui.DshDialog(this)
+            .icon(R.drawable.ic_info)
+            .title(getString(R.string.webview_gate_title))
+            .message(msg)
+            .negative(R.string.webview_gate_continue) {
                 AppGate.overrideWebViewGate()
                 onResume()   // 重新走一遍（这次会启动引擎）
             }
-            .setCancelable(false)
+            .positive(R.string.webview_gate_update) {
+                openWebViewUpdate(report)
+            }
+            .cancelable(false)
 
         // 第三条出路（v1.6.8）：把同一个 WebUI 地址交给系统浏览器渲染。
         // 这是「内核换不了」前提下**唯一**能让老设备真正看到界面的办法 ——
@@ -3826,7 +4010,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             this, PROBE_URL_FOR_BROWSER,
         ) != null
         if (hasBrowser) {
-            builder.setNeutralButton(R.string.webview_gate_open_browser) { _, _ ->
+            builder.neutral(R.string.webview_gate_open_browser) {
                 // 此刻引擎可能还没起来（门禁在 onResume，早于引擎 Healthy），
                 // 拿不到带 token 的地址。置一个待办标记，等首个 Healthy + URL
                 // 就绪时立刻拉起浏览器，用户不必自己去点第二次。
@@ -4141,6 +4325,8 @@ runCatching { (application as DshApp).supervisor.webUrl() }
     }
 
     override fun onDestroy() {
+        coldEntryCoordinator.onDestroy()
+        sessionHandoff.pause()
         bottomMenu?.dismiss()
         bottomMenu = null
         // 注意：引擎由前台服务持有，Activity 销毁不影响后台任务。
@@ -4267,24 +4453,19 @@ runCatching { (application as DshApp).supervisor.webUrl() }
      * 引擎与会话完全不受影响（它们不在渲染进程里）。
      */
     private fun recoverWebView() {
-        webPageReady = false
-        currentMainUrl = null
         runCatching {
             stopHangWatchdog()
             val parent = webView.parent as? android.view.ViewGroup
+            val index = parent?.indexOfChild(webView) ?: 0
+            val params = webView.layoutParams ?: ViewGroup.LayoutParams(-1, -1)
             val oldUrl = runCatching { webView.url }.getOrNull()
-            val index = parent?.indexOfChild(webView) ?: -1
-            val params = webView.layoutParams
             parent?.removeView(webView)
             runCatching { webView.destroy() }
             val fresh = WebView(this)
             fresh.id = R.id.webView
             parent?.addView(fresh, index.coerceAtLeast(0), params)
             webView = fresh
-            webView.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
-                if (right - left != oldRight - oldLeft) scheduleViewportReapply("layout ${right - left}px")
-            }
-            findViewById<View>(android.R.id.content)?.requestApplyInsets()
+            sessionHandoff.documentChanged()
             // 新渲染层还没有页面上报：先回到「不认识」状态，让 onBackPressed
             // 走原逻辑，避免拿旧 WebView 的条目判断去退新页面。
             backMobile = false
@@ -4380,6 +4561,12 @@ runCatching { (application as DshApp).supervisor.webUrl() }
     }
 
     companion object {
+        private const val REQ_NATIVE_CHAT = 1081
+        private const val ENTRY_NEXT_CODE = "native.entry.nextCode"
+        private const val ENTRY_CHILD_CODE = "native.entry.childCode"
+        private const val KEY_LAUNCH_ROUTE_PENDING = "native.launch.route.pending"
+        /** Bounds PixelCopy + SID preparation only, not Flutter readiness or ANR. */
+        private const val NATIVE_ENTRY_PREPARATION_TIMEOUT_MS = 10000L
         /** WebView 文件选择器的请求码（onShowFileChooser → onActivityResult） */
         private const val REQ_FILE_CHOOSER = 1001
 
@@ -4496,18 +4683,8 @@ runCatching { (application as DshApp).supervisor.webUrl() }
 
         /**
          * 环境自检脚本：报告 WebView 版本与引擎所需关键 API 是否存在。
-         *
-         * 语义要对齐 [app.dsh.mobile.WebViewDiagnostics.MIN_CHROME] = 85，别写成「需要 126」：
-         * 上游产物里门槛最高的单点是 `URL.parse`（Chrome 126，pdf.js 用），但它在 85 上由
-         * polyfill 补齐（见 `scripts/patch-webview-polyfill.py` 的 22 次安装），语法层
-         * 则由 `scripts/patch-webview-syntax-floor.py` 用 esbuild 转译掉 `static {}`。
-         * 所以这里的 `need` 表是「**未装 polyfill 时**各 API 的原生门槛」，用于判断
-         * 「polyfill 到底补上没有」，不是门禁阈值 —— 缺项时日志打 `polyfill=MISSING:…`，
-         * 说明注入没生效（问题在交付链路，不是内核太老）。
-         *
-         * ⚠️ 覆盖范围只到 **JS API**。`:has()` / `color-mix()` / `anchor()` 这类 CSS
-         * 能力本探针查不到（polyfill 也补不了），它们在内核 85–124 上是静默降级——
-         * 自检全绿不代表样式正确，见 README「边界」。
+         * 引擎实际需要 Chrome 126（pdf.js 用 URL.parse），polyfill 可补 API 但补不了语法
+         * （`??=` 需 Chrome 85，语法错误会导致白屏 —— 那种情况日志里会看到 SyntaxError）。
          */
         private const val WEBVIEW_SELFCHECK_JS = """
 (function () {
@@ -4840,35 +5017,18 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         private const val KEY_IMMERSIVE_NAV = "immersive_navbar"
         private const val DEFAULT_IMMERSIVE = false
 
-        /**
-         * 全屏模式的三档（issue #123）。
-         *
-         * 原来只有一个布尔「全屏（隐藏状态栏）」，用户报「底部导航栏依旧占位，
-         * 内容区被卡在导航栏上方，底部留一条空白带，正文永远贴不到屏幕最底边」。
-         * 那条白带其实是**两件事叠在一起**，只改一件都还在：
-         *
-         *   ① 导航栏本身没 hide —— `hide()` 只传了 `statusBars()`；
-         *   ② 底部让位 `bottomPad = navBottom` 主动把那条高度让出来。
-         *
-         * 所以做成三档而不是再加一个独立开关：隐藏导航栏必须同时改这两处，
-         * 拆成两个互不相干的开关就会出现「勾了但白带还在」的组合。
-         */
+        /** Three display modes used by AppearanceActivity and kept compatible with old callers. */
         enum class ImmersiveMode {
-            /** 都不隐藏（原「关闭」）。 */
             OFF,
-
-            /** 只隐藏状态栏（原「开启」，#123 之前的唯一开启态）。 */
             STATUS,
-
-            /** 状态栏 + 导航栏都隐藏，内容铺到屏幕最底（#123 新增）。 */
             STATUS_NAV,
         }
 
         @JvmStatic
         fun immersiveMode(ctx: Context): ImmersiveMode {
-            val p = ctx.getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE)
-            if (!p.getBoolean(KEY_IMMERSIVE, DEFAULT_IMMERSIVE)) return ImmersiveMode.OFF
-            return if (p.getBoolean(KEY_IMMERSIVE_NAV, false)) {
+            val prefs = ctx.getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE)
+            if (!prefs.getBoolean(KEY_IMMERSIVE, DEFAULT_IMMERSIVE)) return ImmersiveMode.OFF
+            return if (prefs.getBoolean(KEY_IMMERSIVE_NAV, false)) {
                 ImmersiveMode.STATUS_NAV
             } else {
                 ImmersiveMode.STATUS
@@ -4884,20 +5044,16 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 .apply()
         }
 
-        /** 兼容旧调用点：true = 至少隐藏状态栏。 */
         @JvmStatic
         fun immersiveEnabled(ctx: Context): Boolean = immersiveMode(ctx) != ImmersiveMode.OFF
 
-        /** 兼容旧调用点：setImmersiveEnabled(true) 等价于只隐藏状态栏。 */
         @JvmStatic
         fun setImmersiveEnabled(ctx: Context, on: Boolean) {
             setImmersiveMode(ctx, if (on) ImmersiveMode.STATUS else ImmersiveMode.OFF)
         }
 
-        /** 导航栏是否也要隐藏（#123）。 */
         @JvmStatic
-        fun immersiveNavEnabled(ctx: Context): Boolean =
-            immersiveMode(ctx) == ImmersiveMode.STATUS_NAV
+        fun immersiveNavEnabled(ctx: Context): Boolean = immersiveMode(ctx) == ImmersiveMode.STATUS_NAV
 
         /** 竖屏页面缩放范围/步长/默认值（等价浏览器 Ctrl- 缩小一点，用户可再调） */
         private const val DEFAULT_PAGE_SCALE = 90

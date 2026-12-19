@@ -77,7 +77,10 @@ check(
     "容器分组只列真正装好的形态（按 flavor，不按 family）",
     "usableCatalog" in ov_code and "flavorPackagesReady" in ov_code,
 )
-check("没有可用的 Linux 时给下载入口", "LinuxActivity" in ov_code)
+empty = ov_code.partition("if (deployed.isEmpty()) {")[2].partition("} else {")[0]
+check("没有可用的 Linux 时给下载入口",
+      "R.string.run_mode_download" in empty and
+      'act.startActivity(NativeChatActivity.settingsIntent(act, "containers"))' in empty)
 check(
     "选完用弹窗问是否立刻重启",
     "R.string.run_mode_restart_q" in ov_code and "supervisor.restart()" in ov_code,

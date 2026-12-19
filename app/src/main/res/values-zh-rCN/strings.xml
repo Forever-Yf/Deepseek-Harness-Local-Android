@@ -25,6 +25,14 @@
     <string name="btn_hide">隐藏</string>
     <string name="btn_back">← 主页</string>
     <string name="status_preview">预览模式 · 127.0.0.1:%1$d</string>
+    <!-- 自带内核（-PwithGecko=true）网页宿主的少量文案 -->
+    <string name="low_browser_booting">内置浏览器内核启动中…</string>
+    <string name="low_browser_title">内置浏览器</string>
+    <string name="low_browser_load_failed">页面加载失败</string>
+    <string name="low_browser_crashed">页面进程崩溃了，点击重试。</string>
+    <string name="low_browser_killed">页面进程被系统回收，点击重试。</string>
+    <string name="low_browser_engine_failed">引擎异常：%1$s</string>
+    <string name="low_browser_unavailable">此版本不含内置浏览器内核，请改用标准版。</string>
     <string name="menu_title">设置选项</string>
     <string name="menu_landscape">横屏模式</string>
     <string name="menu_hide_toolbar">隐藏工具栏</string>
@@ -155,6 +163,7 @@
     <string name="file_editor_path">路径</string>
     <string name="file_editor_read_failed">无法读取该文件</string>
     <string name="file_editor_save_failed">保存失败：%1$s</string>
+    <string name="file_editor_changed">文件已被其他操作修改，请重新载入后再保存。</string>
     <string name="file_editor_too_large">该文件 %1$s，太大，不适合在这里编辑。可以在对话里让 AI 打开或修改它。</string>
     <string name="file_editor_binary">该文件不是 UTF-8 文本，无法在这里编辑。</string>
     <string name="file_editor_unsaved_title">放弃修改？</string>
@@ -167,8 +176,10 @@
             <string name="setting_config_files">配置文件</string>
     <string name="setting_config_files_sub">打开 AGENTS.md、工作区注册表或插件清单</string>
     <string name="setting_chat_import">导入 DeepSeek 对话</string>
-    <string name="setting_chat_import_sub">导入官方 DeepSeek 对话应用导出的压缩包</string>
-    <string name="setting_chat_import_restart_hint">导入层在引擎启动时加载。现在重启引擎以生效？</string>
+    <string name="setting_chat_import_sub">开启并重启引擎后，点侧栏「新建会话」旁的上传按钮，选择官方导出的 ZIP 文件。</string>
+    <string name="setting_chat_import_general">开启并重启引擎后，在聊天页的「设置 → 通用设置 → 数据管理」中导入官方 ZIP 文件。</string>
+    <string name="setting_chat_import_update">当前运行时缺少导入组件。点此进入「升级」，选择「运行时」更新后返回。</string>
+    <string name="setting_chat_import_restart_hint">更改将在引擎重启后生效。现在重启？</string>
     <string name="config_files_none">还没有配置文件 —— 先启动一次引擎</string>
     <string name="config_files_failed">无法打开：%1$s</string>
 <string name="setting_import_data">导入数据</string>
@@ -180,6 +191,7 @@
     <string name="import_done">已恢复 %1$d 个会话文件、%2$d 个工作区文件（保留了 %3$d 个同名文件）</string>
     <string name="import_skipped">已跳过 %1$d 个路径不安全或不受支持的条目。</string>
     <string name="import_registry_changed">工作区列表已更新。重启引擎后生效。</string>
+    <string name="import_preferences_done">已恢复 %1$d 项应用偏好，重新打开应用后生效。</string>
     <string name="import_failed">导入失败：%1$s</string>
     <string name="import_done_title">恢复完成</string>
     <string name="import_done_body">已恢复 %1$d 个文件。重启引擎后会在会话列表里显示。</string>
@@ -209,6 +221,15 @@
     <string name="settings_section_network_sub">局域网访问</string>
     <string name="settings_section_maintenance">诊断与维护</string>
     <string name="settings_section_maintenance_sub">体检、日志与重启</string>
+    <string name="maint_group_diagnose">诊断</string>
+    <string name="maint_group_repair">修复</string>
+    <string name="maint_group_danger">危险操作</string>
+    <string name="setting_row_unavailable">暂不可用</string>
+    <string name="action_go_grant">去授权</string>
+    <string name="appearance_group_theme">主题与布局</string>
+    <string name="appearance_group_screen">屏幕与方向</string>
+    <string name="appearance_group_web">网页界面</string>
+    <string name="appearance_group_more">更多</string>
     <string name="settings_section_about">关于</string>
     <string name="settings_section_about_sub">语言与应用信息</string>
 <string name="setting_accent">配色方案</string>
@@ -289,6 +310,7 @@
     <string name="setting_touch_marks_sub">AI 点击时显示圆点、滑动时显示轨迹。关掉只是不画点，手势照常执行。</string>
     <string name="setting_ext_sub">下载 Python、Git、JDK 等环境扩展，激活后并入引擎</string>
     <string name="setting_ext_active_count">%1$d 个已激活</string>
+    <string name="setting_ext_count_pending">…</string>
     <string name="ext_title">扩展中心</string>
     <string name="ext_subtitle">设备架构 %1$s · 已激活 %2$d / %3$d 个</string>
     <string name="ext_state_none">未下载</string>
@@ -674,6 +696,7 @@
     <string name="boot_trace_running">当前有一次启动正在进行中。</string>
         <string name="error_auth_expired">登录状态或 API Key 已失效，引擎无法启动。请重新打开应用并登录，或在设置里更新 API Key。自动重启无法解决这个问题。</string>
 <string name="error_runtime_arch_mismatch">这个安装包内置的运行环境与设备 CPU 架构不匹配，无法在本机运行。请安装对应架构的安装包（手机请选 arm64-v8a）。</string>
+    <string name="error_runtime_asset_corrupt">这个安装包内置的运行环境读不出来（下载或拷贝没有完成）。请在「设置 → 维护」里重装运行时，或重新安装一次安装包。</string>
     <string name="setting_recover_chats">对话恢复</string>
     <string name="setting_recover_chats_sub">扫描磁盘上没出现在列表里的会话，重新登记回来</string>
     <string name="recover_scanning">正在扫描…</string>
@@ -712,7 +735,7 @@
     <string name="setting_export_data">导出数据</string>
     <string name="setting_view_log">查看日志</string>
     <string name="setting_view_log_sub">引擎日志尾部（engine.log / boot.log），排查崩溃与无限重启时用。</string>
-    <string name="setting_export_data_sub">把对话、工作区和工作区列表打包成 .zip。不包含 API 密钥与登录态。</string>
+    <string name="setting_export_data_sub">把对话、工作区、工作区列表和部分应用偏好打包成 .zip。不包含 API 密钥与登录态。</string>
     <string name="export_preparing">正在准备导出…</string>
     <string name="export_progress">正在导出… %1$d / %2$d 个文件</string>
     <string name="export_done">已导出对话文件 %1$d 个、工作区文件 %2$d 个</string>
@@ -722,24 +745,42 @@
     <string name="export_no_registry">注意：未找到工作区列表（workspace.json），恢复后对话可能不会出现在列表里。</string>
     <!-- 原生终端（对齐 DSHA 的 PTY 终端页） -->
     <string name="btn_terminal">终端</string>
-    <string name="terminal_title">终端</string>
-    <string name="terminal_new">新建</string>
-    <string name="terminal_empty">暂无终端\n点击「新建」打开一个终端</string>
+    <string name="btn_native_chat">原生对话</string>
+    <string name="terminal_empty">暂无终端\n点右上角 +（或点这里）新建一个</string>
     <string name="terminal_number">终端 %1$d</string>
     <string name="terminal_closing">终端 %1$d · 关闭中…</string>
     <string name="terminal_switch_to">切换到终端 %1$d</string>
     <string name="terminal_close">关闭终端 %1$d</string>
-    <string name="terminal_font_smaller">A−</string>
-    <string name="terminal_font_larger">A+</string>
-    <string name="terminal_session_ended">会话已结束（退出码 %1$s）</string>
     <string name="terminal_copied">已复制</string>
     <string name="terminal_start_failed">终端启动失败：%1$s</string>
     <string name="terminal_linux_not_ready">Linux 环境尚未就绪，请先部署根文件系统。</string>
-    <string name="terminal_title_linux">Alpine · 容器 shell</string>
-    <string name="terminal_title_pty">DSH · PTY</string>
     <string name="terminal_number_linux">容器 %1$d</string>
     <string name="terminal_close_failed">关闭失败，会话仍保留：%1$s</string>
-    <string name="terminal_session_ended_hint">会话已结束，请点击「新建」</string>
+    <string name="terminal_session_ended_hint">会话已结束：按回车关闭它，或点 + 新建</string>
+    <string name="terminal_new_desc">新建终端</string>
+    <string name="terminal_more">更多选项</string>
+    <string name="terminal_tab_label">%1$d · %2$s</string>
+    <string name="terminal_tab_ended">%1$d · 已退出（%2$s）</string>
+    <string name="terminal_keyboard_toggle">显示或隐藏键盘</string>
+    <string name="terminal_menu_paste">粘贴</string>
+    <string name="terminal_menu_quick">快捷命令</string>
+    <string name="terminal_menu_font_larger">放大字号</string>
+    <string name="terminal_menu_font_smaller">缩小字号</string>
+    <string name="terminal_menu_hide_keys">隐藏扩展键</string>
+    <string name="terminal_menu_show_keys">显示扩展键</string>
+    <string name="terminal_menu_close">关闭当前会话</string>
+    <string name="terminal_font_size">字号 %1$d</string>
+    <string name="terminal_paste_empty">剪贴板是空的</string>
+    <string name="terminal_exit_confirm">再按一次返回退出，并结束所有会话</string>
+    <string name="terminal_quick_title">快捷命令（长按删除）</string>
+    <string name="terminal_quick_add">添加</string>
+    <string name="terminal_quick_add_title">添加快捷命令</string>
+    <string name="terminal_quick_add_hint">以空格结尾 = 只填入不执行</string>
+    <string name="terminal_quick_empty">还没有快捷命令，点「添加」新建一条。</string>
+    <string name="terminal_quick_remove">删除「%1$s」？</string>
+    <string name="terminal_quick_remove_ok">删除</string>
+    <string name="terminal_quick_reset">恢复默认</string>
+    <string name="terminal_quick_reset_confirm">用默认列表替换现有的快捷命令？</string>
     <!-- 日志查看器 -->
     <string name="log_viewer_title">日志</string>
     <string name="log_viewer_refresh">刷新</string>
@@ -1045,6 +1086,7 @@
     <string name="update_fail_too_old">当前版本过低，无法使用该渠道</string>
     <string name="update_fail_no_asset">没有匹配本机的安装包</string>
     <string name="update_fail_unknown">检查更新失败</string>
+    <string name="update_fail_debug_not_published">Debug 构建已不再发布。请到 Releases 页安装正式签名版，之后才能继续收到更新。</string>
     <string name="about_update_install_failed">安装失败：%1$s</string>
     <string name="about_update_tap_hint">正在后台下载 · 进度见通知栏</string>
     <string name="about_runtime_bg_started">运行时正在后台安装，进度见通知栏</string>
@@ -1251,6 +1293,7 @@
     <string name="setting_bg_blur">模糊程度</string>
     <string name="setting_bg_blur_sub">四档预设 —— 连续模糊每次都要重算整张图，太卡</string>
     <string name="setting_bg_blur_value">%d</string>
+    <string name="setting_bg_blur_hint">模糊百分比（0-75）</string>
     <string name="setting_status_preview">预览</string>
     <string name="ob_wizard_language_title">选择语言</string>
     <string name="ob_wizard_language_desc">之后随时可以在设置里更改。</string>
@@ -1308,7 +1351,7 @@
     <string name="ob_wizard_welcome_eyebrow">DEEPSEEK HARNESS · 完整移植</string>
     <string name="ob_wizard_welcome_title">完整的 DeepSeek Harness\n住进了你的手机</string>
     <string name="ob_wizard_welcome_lede">克隆仓库、编译项目、运行测试、提交代码，也能读屏、点按、输入。引擎与工具在手机本地执行。</string>
-    <string name="ob_wizard_welcome_prereq">运行环境随安装包自带；模型与 API Key 进入后单独配置。</string>
+    <string name="ob_wizard_welcome_prereq">运行环境随安装包自带；模型在后面一步接入，登录或填 key 都行。</string>
     <string name="ob_wizard_welcome_cover_label">欢迎</string>
     <string name="ob_wizard_mode_title">运行模式</string>
     <string name="ob_wizard_welcome_step_hint">约 30 秒完成设置；运行环境在后台解压</string>
@@ -1366,6 +1409,42 @@
     <string name="ob_done_cta_failed">进入维护里重试</string>
     <string name="ob_done_cta_lite">进入应用 · 需要时下载</string>
     <string name="ob_done_browse">先浏览应用</string>
+    <!-- 引导 v3：权限 / 模型与 API / 选择界面 -->
+    <string name="ob_perm_title">权限</string>
+    <string name="ob_perm_desc">决定 AI 能深入系统到什么程度。大多数人选普通就够了，之后随时可以在设置里改。</string>
+    <string name="ob_perm_more">逐项的能力开关在 设置 → 权限管理 里。</string>
+    <string name="ob_model_title">接入模型</string>
+    <string name="ob_model_login">登录 DeepSeek 账号</string>
+    <string name="ob_model_login_desc">引擎就绪后直接打开浏览器，到官网完成登录</string>
+    <string name="ob_model_key">填写 DeepSeek API key</string>
+    <string name="ob_model_key_desc">引擎第一次启动时写入，进去就能对话</string>
+    <string name="ob_model_other">使用其他服务商</string>
+    <string name="ob_model_other_desc">OpenAI 兼容等其他服务商，在 设置 → 模型配置 里添加</string>
+    <string name="ob_key_hint">DeepSeek API key</string>
+    <string name="ob_key_get">获取 API key</string>
+    <string name="ob_key_invalid">这看起来不像 API key</string>
+    <string name="ob_chip_model_login">登录 DeepSeek</string>
+    <string name="ob_chip_model_key">已填 API key</string>
+    <string name="ob_chip_model_other">其他服务商</string>
+    <string name="ob_other_provider_hint_title">添加服务商</string>
+    <string name="ob_other_provider_hint_web">在当前页面打开 设置 → 模型，添加服务商并填入 API key 即可。</string>
+    <string name="ob_got_it">知道了</string>
+    <string name="ob_signin_failed">没能发起 DeepSeek 登录，稍后可在设置里登录。</string>
+
+    <string name="ob_signin_engine_not_ready">引擎还在启动，就绪后会自动重试登录。</string>
+    <string name="ob_model_desc">选一种接入方式。引擎就绪前不会发送任何内容。</string>
+    <string name="ob_model_later">稍后设置</string>
+    <string name="ob_ui_title">选择界面</string>
+    <string name="ob_ui_desc">两种界面用的是同一个引擎、同一份对话，随时可以一键切换。</string>
+    <string name="ob_ui_native">原生界面</string>
+    <string name="ob_ui_native_desc">为手机设计，操作更顺滑</string>
+    <string name="ob_ui_web">网页界面</string>
+    <string name="ob_ui_web_desc">完整的桌面版 WebUI，功能最全</string>
+    <string name="ob_ui_change_later">之后随时可以在 设置 → 个性化 里修改。</string>
+    <string name="ob_badge_recommended">推荐</string>
+    <string name="ob_chip_model_later">模型稍后配置</string>
+    <string name="settings_prefer_native">默认进入原生界面</string>
+    <string name="settings_prefer_native_sub">启动后引擎就绪时直接打开原生对话界面</string>
     <string name="sensitive_kind_calendar">日历</string>
     <string name="sensitive_kind_contacts">联系人</string>
     <string name="sensitive_kind_sms">短信</string>
@@ -1669,6 +1748,10 @@
     <string name="linux_diag_dns_log_tail">代理日志（engine/dns.log）尾：</string>
     <string name="linux_diag_no_dns_log">&lt;无文件 —— 代理从未启动过&gt;</string>
     <string name="linux_diag_unreadable">&lt;读不到&gt;</string>
+    <string name="remote_hub_title">Remote Hub · 连接与配对</string>
+    <string name="remote_hub_guide">开启 Remote Hub，等待引擎重启。要连接其他设备上的 DSH，请到「设备管理」填写对方地址。\n\n要管理本机账号，请在「账号与信任」用 admin 和初始密码登录，修改密码并绑定双重验证。默认仅本机可访问。需要其他设备连接时，可在设备面板切换到可信局域网。\n\n如需电脑控制手机，请在下方单独开启并配对。若插件已被统一停用，请先恢复插件。</string>
+    <string name="remote_hub_initial">查看初始密码</string>
+    <string name="remote_hub_unavailable">Remote Hub 尚未就绪，请在「连接与远程」检查运行状态。</string>
     <string name="setting_remote_access">远程访问手机能力</string>
     <string name="setting_remote_access_sub">让同一 Wi-Fi 下的电脑直接调用这台手机的能力</string>
     <string name="remote_access_consent">开启后会在局域网开放一个端口，让另一台设备使用这台手机的能力：读屏、点击、通知、相机、定位、传感器、Linux 容器等等。只有配对过的设备才会被接受。配对码一次性有效，5 分钟后自动失效，用完请随手关掉。</string>
@@ -1693,7 +1776,7 @@
     <string name="island_side_no_plugins">还没有安装插件</string>
     <string name="island_side_plugin_count">已装 %1$d 个</string>
     <string name="island_dock_switched">停靠位置：%1$s</string>
-    <string name="setting_island_dock">状态悬浮窗</string>
+    <string name="setting_island_dock">状态坞</string>
     <string name="setting_island_dock_sub">选择灵动岛或工具栏及其位置</string>
     <string name="setting_island_dock_island">灵动岛</string>
     <string name="setting_island_dock_toolbar">工具栏</string>
@@ -1821,7 +1904,7 @@
     <string name="a11y_service_off_done">已关闭无障碍服务</string>
     <string name="a11y_no_settings_page">打不开系统无障碍设置</string>
     <string name="a11y_memory_sub">录制过的任务步骤，命中即可直接重放</string>
-    <string name="a11y_row_overlay">状态悬浮窗</string>
+    <string name="a11y_row_overlay">无障碍状态浮层</string>
     <string name="a11y_overlay_sub">点一下立刻显示，再点收起</string>
     <string name="a11y_overlay_on">已显示 · 点一下收起</string>
     <string name="a11y_overlay_off">已收起 · 点一下显示</string>
@@ -1841,6 +1924,8 @@
     <string name="linux_workbench_state_missing">缺依赖</string>
     <string name="linux_workbench_state_setup">未部署</string>
     <string name="linux_workbench_state_fault">需要修复</string>
+    <string name="linux_workbench_state_loading">读取中…</string>
+    <string name="linux_workbench_banner_loading">正在读取系统镜像…</string>
     <string name="linux_workbench_metric_tools">已装工具</string>
     <string name="linux_workbench_metric_disk">磁盘占用</string>
     <string name="linux_workbench_value_unknown">—</string>
@@ -1867,7 +1952,8 @@
     <string name="linux_workbench_image_not_installed">未安装</string>
     <string name="linux_workbench_image_unavailable">本机不支持</string>
     <string name="linux_workbench_setup_title">首次配置</string>
-    <string name="linux_workbench_setup_sub">3 步，完成后即可使用</string>
+    <string name="linux_workbench_setup_sub">每一步做完会自动进入下一步，可以离开本页，进度不会丢。</string>
+    <string name="linux_workbench_setup_remaining">还差 %1$d 步就能用</string>
     <string name="linux_workbench_step_choose">选择系统镜像</string>
     <string name="linux_workbench_step_choose_sub">体积最小的镜像解压即可用</string>
     <string name="linux_workbench_step_unpack">解压到私有目录</string>
@@ -1878,6 +1964,7 @@
     <string name="linux_workbench_tools_title">已装工具</string>
     <string name="linux_workbench_tools_count">%1$d 个</string>
     <string name="linux_workbench_tools_pending">待安装</string>
+    <string name="linux_workbench_tools_loading">正在读取已装工具…</string>
     <string name="linux_workbench_tools_empty">部署完成后自动安装 bash、node、curl 等基础工具</string>
     <string name="linux_workbench_tools_more">+%1$d</string>
     <string name="linux_workbench_tools_less">收起</string>
@@ -2035,6 +2122,7 @@
     <string name="full_repair_progress">正在修复…（最长约一分钟）</string>
     <string name="full_repair_restart">重启引擎</string>
     <string name="full_repair_failed">修复异常中断，详见 full-repair-last.txt</string>
+    <string name="share_draft_failed">分享文件导入失败。请选择可读取的文件，最多 5 个，总计不超过 20 MiB。</string>
 
     <!-- v1.10 扩展中心 -->
     <string name="ext_empty_filter">没有符合当前筛选的扩展</string>
@@ -2047,4 +2135,5 @@
     <!-- v1.10 扩展中心：分类 chip 行 -->
     <string name="ext_filter_show_all">显示全部</string>
     <string name="ext_filter_title">按分类筛选</string>
+    <string name="native_session_handoff_failed">未能打开该会话，请从会话列表选择。</string>
 </resources>

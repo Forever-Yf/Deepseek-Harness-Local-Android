@@ -116,5 +116,28 @@
         <item name="dshButtonRadius">20dp</item>
         <item name="dshControlRadius">12dp</item>
         <item name="dshGridCellRadius">16dp</item>
+        <item name="dshDialogRadius">28dp</item>
+        <item name="dshDialogBlur">24dp</item>
+    </style>
+
+    <!-- 原生对话页专用主题：窗口透明，冷启动空窗由入场底图覆盖。 -->
+    <style name="Theme.Dsh.NativeChat" parent="Theme.Dsh">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarDividerColor">@android:color/transparent</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="android:windowAnimationStyle">@style/Animation.Dsh.NativeChat</item>
+    </style>
+
+    <style name="Animation.Dsh.NativeChat" parent="@android:style/Animation.Activity">
+        <item name="android:activityOpenEnterAnimation">@anim/dsh_hold</item>
+        <item name="android:activityOpenExitAnimation">@anim/dsh_hold</item>
+        <item name="android:activityCloseEnterAnimation">@anim/dsh_hold</item>
+        <item name="android:activityCloseExitAnimation">@anim/dsh_hold</item>
     </style>
 </resources>

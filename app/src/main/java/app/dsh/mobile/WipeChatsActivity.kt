@@ -89,7 +89,7 @@ class WipeChatsActivity : ThemedActivity() {
         }
 
         findViewById<com.google.android.material.appbar.MaterialToolbar>(R.id.toolbar).setNavigationOnClickListener { finish() }
-        
+
         btnDeleteSelected.setOnClickListener { confirmDeleteSelected() }
         findViewById<TextView>(R.id.btnClearAll).setOnClickListener { confirmClearAll() }
 

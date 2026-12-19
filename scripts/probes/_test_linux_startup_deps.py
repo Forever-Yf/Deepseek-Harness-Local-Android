@@ -124,7 +124,8 @@ def main():
         manager = strip_comments(f.read())
 
     print("[A] readiness() 的前置产物判据")
-    ok(re.search(r'readiness\(\)', launcher) is not None, "A0 readiness 函数存在")
+    ok(re.search(r'fun readiness\(option: LinuxRootfsCatalog\.Option = env\.activeOption\(\)\)', launcher) is not None,
+       "A0 readiness 默认检查当前选项")
     # bash 必须在判据里，且是 rootfs 相对路径
     ok(re.search(r'"bin/bash"\s*to\s*R\.string\.', launcher) is not None,
        "A1 bash 纳入 readiness 判据（带可操作文案）")
@@ -139,8 +140,9 @@ def main():
     ok(re.search(r"false\s*&&\s*missing\.isNotEmpty|missing\.isNotEmpty\(\)\s*&&\s*false",
                  launcher) is None,
        "A3b 条件里没有恒假短路（防假通过）")
-    ok(re.search(r"missing\.isNotEmpty\(\)\)\s*\{(.{0,300}?)NeedsPackages", launcher, re.S) is not None,
-       "A4 分支确实返回 NeedsPackages")
+    ok(re.search(r"missing\.isNotEmpty\(\)\)\s*\{.{0,300}?return missing\.first\(\)\.second", launcher, re.S)
+       and re.search(r"missingRuntimeDependency\(option\)\?\.let\s*\{\s*return Readiness\.NeedsPackages\(ctx\.getString\(it\)\)", launcher),
+       "A4 分支返回缺失包对应的 NeedsPackages 提示")
     # 判据必须是静态文件检查，不能起容器进程
     ok("command -v node" not in launcher,
        "A5 不用 command -v 探测（避免每次冷启多一次 fork）")
@@ -155,16 +157,18 @@ def main():
     print("[C] bootstrap 标记语义")
     ok(re.search(r'"attempted:"', manager) is not None,
        "C0 失败路径写 attempted: 前缀")
-    ok(re.search(r'attemptedOnly', manager) is not None,
+    ok('val attemptedOnly = marker.startsWith("attempted:")' in manager,
        "C1 区分 attempted 与成功标记")
-    ok(re.search(r'attemptedOnly\s*\)\s*return|if\s*\(!attemptedOnly\)\s*return', manager) is not None,
-       "C2 成功标记仍无条件早退（不代用户恢复被删文件）")
-    ok(re.search(r"stillMissing", manager) is not None,
+    ok("retryMissingBase: Boolean = false" in manager and
+       "if (!attemptedOnly && !(retryMissingBase && stillMissing)) return" in manager,
+       "C2 成功标记默认早退，显式修复时才补齐被删文件")
+    ok("val stillMissing = BOOTSTRAP_PROBE_FILES.any { !File(root, it).isFile }" in manager,
        "C3 attempted 时用 stillMissing 决定是否重试")
-    # 关键反向守卫：不能写成「attempted 也直接 return」
-    ok(re.search(r'attemptedOnly\)\s*\{?\s*\n?\s*val\s+stillMissing', manager) is not None or
-       re.search(r"if\s*\(!attemptedOnly\)\s*return", manager) is not None,
-       "C4 attempted 不直接早退")
+    probe = manager.partition("val attemptedOnly =")[2].partition("val flavorMissing =")[0]
+    ok(probe.count("return") == 1
+       and "if (!attemptedOnly && !(retryMissingBase && stillMissing)) return" in probe
+       and "if (!stillMissing && flavorMissing.isEmpty()) return" in manager,
+       "C4 attempted 不直接早退，核对基础包和当前环境的扩展包")
 
     print("[D] 包清单与探测文件对齐")
     m = re.search(r"val BOOTSTRAP_PACKAGES\s*=\s*listOf\(([^)]*)\)", manager)

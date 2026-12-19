@@ -253,9 +253,8 @@ open class ThemedActivity : Activity() {
      * 才施加：分段列表、行高与内边距、图标底座、字级、顶栏字级，一次归一到
      * Material 3 Expressive 的同一套令牌（见 [SettingUi]）。
      *
-     * 必须**在 applySettingsBackground 之后**：背景图会把卡片压成半透明，
-     * 而分段列表会把外层分组卡换成透明容器、把每一行换成独立小卡 ——
-     * 顺序反了会先压暗外层卡、再把它透明掉，等于白做。
+     * 必须在 applySettingsBackground 之后：背景图会把卡片压成半透明，
+     * 而分段列表会把外层分组卡换成透明容器、把每一行换成独立小卡。
      */
     protected fun applySettingSkin() {
         if (!usesSettingsBackground) return
@@ -339,9 +338,6 @@ open class ThemedActivity : Activity() {
         eachView(root) { v ->
             // 必须 mutate() 后再改色：同一份 android:background 资源常被多个 View
             // 共享同一个 GradientDrawable 实例，直接 setColor 会连带压暗别的页面。
-            // 分段列表的行卡是 MaterialCardView：底色走 cardBackgroundColor，
-            // 不是 View.background 的 GradientDrawable。两种都要压，否则开了
-            // 「设置页背景图」时行卡全不透明，把图整个盖住（v1.9.0 回归点）。
             if (v is com.google.android.material.card.MaterialCardView) {
                 val current = v.cardBackgroundColor?.defaultColor ?: return@eachView
                 val original = originalCardColors.getOrPut(v) { current }

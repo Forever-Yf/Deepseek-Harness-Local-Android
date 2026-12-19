@@ -1506,6 +1506,10 @@ object EngineConfig {
             |    - id: android-ask-bridge
             |      name: ./android-plugins/ask-bridge.mjs
             |
+            |- insert:
+            |    - id: android-cli-approval
+            |      name: ./android-plugins/cli-approval.mjs
+            |
             |# Screen as a picture (v1.7.2). Until now the only way to look at the phone
             |# was `scr shot`, which prints the PNG as base64 TEXT: a few hundred KB of
             |# context that still does not show the model the picture, so it had to save
@@ -1581,15 +1585,17 @@ object EngineConfig {
             |# window.__dshResume so MainActivity.onResume can wake it after a freeze.
             |    - id: android-resume-reconnect
             |      name: ./android-plugins/resume-reconnect/index.js
-            |# Anchor fallback (issue #119): engine 0.2.2-rc.3 replaced
-            |# JS-measured popovers (useAnchoredPosition) with pure CSS anchor positioning
-            |# (anchor-name / position-anchor / anchor() / position-area /
-            |# position-try-fallbacks). That is Chrome 125+; Android WebViews are far
-            |# behind (the Huawei kernel in issue #107 is 114.0.5.302), so old kernels drop
-            |# every one of those declarations and the panel loses all trigger-relative
-            |# placement - the tap looks like it did nothing at all. This plugin activates
-            |# only when CSS.supports('position-anchor: --x') is false and places the dialog
-            |# from the trigger's boundingClientRect; on modern kernels it stays idle.
+            |# Turn rewind (2026-11-17): the authoritative backend for retracting one
+            |# message and for "output again". rc.2 ships no undo, and the human
+            |# transcript only reads append-surface events, so a retraction must not
+            |# hide or truncate the log: it forks the Session just before the target
+            |# message (session/fork atSeq) and restores the files that Turn changed
+            |# from this plugin's own snapshot store. The original branch is kept, so
+            |# the retraction stays auditable. Both clients call one contract:
+            |# turnRewind/list and turnRewind/rewind.
+            |    - id: android-turn-rewind
+            |      name: ./android-plugins/turn-rewind/index.js
+            |# Anchor fallback (issue #119): old Android WebViews lack CSS anchor positioning.
             |    - id: android-chat-anchor-fallback
             |      name: ./android-plugins/chat-anchor-fallback/index.js
             |# v1.4.24: the community dsh-web-mobile plugin was removed. It turned the
@@ -1626,6 +1632,7 @@ object EngineConfig {
                 "container-env.mjs",
                 "fast-mode.mjs",
                 "ask-bridge.mjs",
+                "cli-approval.mjs",
                 "device-tools.mjs",
                 "plugin-health.mjs",
                 "open-file.mjs",
@@ -1645,6 +1652,7 @@ object EngineConfig {
             listOf(
                 "chat-perf" to listOf("package.json", "index.js", "client.js"),
                 "resume-reconnect" to listOf("package.json", "index.js", "client.js"),
+                "turn-rewind" to listOf("package.json", "index.js", "client.js", "core.js"),
                 "chat-anchor-fallback" to listOf("package.json", "index.js", "client.js"),
             ).forEach { (pkg, files) ->
                 files.forEach { fileName ->
@@ -1664,20 +1672,7 @@ object EngineConfig {
         return f
     }
 
-    /**
-     * 官方 DeepSeek chat 导出包导入层（v1.6.0-beta.17）：写出 patch 文件并返回它，
-     * 开关关闭或运行时缺包时返回 null（引擎照常启动，只是没有这个能力）。
-     *
-     * 三种状态各自要做的卫生动作：
-     *  · 开关开 + 包在 → 写 `<engine>/chat-import-layer.yml` 并返回；
-     *  · 开关关      → **删掉**上次留下的层文件：留着不会被引用（argv 里没有它），
-     *                  但会误导手改配置的人以为这层还在生效；
-     *  · 开关开但包不在（老运行时）→ 同样删掉并记一行日志：给引擎一个解析不了的
-     *                  包名只会换来一行 warning，能力本身不存在。
-     *
-     * 文件落在 engineRoot 而不是 filesDir：容器模式 launcher 把 patch 路径映射成
-     * guest `/eng/<rel>`，只有在 engine 目录下的文件两种模式才都可达。
-     */
+    /** Write or withdraw the optional chat import overlay for the current runtime. */
     fun ensureChatImportLayer(ctx: android.content.Context): File? {
         val layer = File(engineRoot(ctx), ChatImportLayer.LAYER_FILE_NAME)
         fun withdraw(reason: String) {
@@ -2100,7 +2095,7 @@ object EngineConfig {
             // 漏掉了这两个，但种子仍在教 agent 使用 → agent 照着调用得到 command not found
             // （Agent 审计 N8 实测）。它们解决的是真问题：agent 常以 `bash -c '... pkill -f X'`
             // 形式执行，完整命令行含 pattern 会命中自己并自杀，必须按 comm 匹配。
-            listOf("_dsh_http.sh", "notify", "scr", "dev", "dev-sms", "dev-contacts", "dev-calendar", "dev-phone", "dev-sensors", "dev-location", "dev-packages", "dev-camera", "dev-linux", "dev-jobs", "dev-clip", "dev-nfc", "dev-geofence", "dev-record", "dev-dialog", "dev-verify", "say", "psx", "killx", "loop", "fast", "device-ping", "device-status", "device-control", "remind", "bt-radio", "wifi-radio", "media", "notify-reply", "hid", "mcp", "getperm", "grantperm", "revokeperm", "root", "shz", "vscreen", "report").forEach { name ->
+            listOf("_dsh_http.sh", "notify", "scr", "dev", "dev-sms", "dev-contacts", "dev-calendar", "dev-phone", "dev-sensors", "dev-location", "dev-packages", "dev-camera", "dev-linux", "dev-clip", "dev-nfc", "dev-geofence", "dev-record", "dev-dialog", "dev-verify", "say", "psx", "killx", "loop", "fast", "device-ping", "device-status", "device-control", "remind", "bt-radio", "wifi-radio", "media", "notify-reply", "hid", "mcp", "getperm", "grantperm", "revokeperm", "root", "shz", "vscreen", "report", "dev-jobs").forEach { name ->
                 val dst = File(bindir, name)
                 runCatching {
                     val text = ctx.assets.open("gates/$name").use { it.readBytes().toString(Charsets.UTF_8) }
@@ -2179,12 +2174,12 @@ object EngineConfig {
         }
     }.onFailure { Log.w(TAG, "tools deploy failed: ${it.message}") }
 
-            listOf("notify", "scr", "dev", "dev-sms", "dev-contacts", "dev-calendar", "dev-phone", "dev-sensors", "dev-location", "dev-packages", "dev-camera", "dev-linux", "dev-jobs", "dev-clip", "dev-nfc", "dev-geofence", "dev-record", "dev-dialog", "dev-verify", "say", "psx", "killx", "loop", "fast", "device-ping", "device-status", "device-control", "remind", "bt-radio", "wifi-radio", "media", "notify-reply", "hid", "mcp", "getperm", "grantperm", "revokeperm", "root", "shz", "vscreen", "report").forEach { File(bindir, it).setExecutable(true, false) }
+            listOf("notify", "scr", "dev", "dev-sms", "dev-contacts", "dev-calendar", "dev-phone", "dev-sensors", "dev-location", "dev-packages", "dev-camera", "dev-linux", "dev-clip", "dev-nfc", "dev-geofence", "dev-record", "dev-dialog", "dev-verify", "say", "psx", "killx", "loop", "fast", "device-ping", "device-status", "device-control", "remind", "bt-radio", "wifi-radio", "media", "notify-reply", "hid", "mcp", "getperm", "grantperm", "revokeperm", "root", "shz", "vscreen", "report", "dev-jobs").forEach { File(bindir, it).setExecutable(true, false) }
             File(bindir, "_dsh_http.sh").setReadable(true, false)
 
             // 部署后自检（v1.2.52）：逐个校验首行不含 \r 且指向存在的解释器。
             // 失败不静默——写进 engine.log 并给出明确原因，避免「看起来像文件丢了」的误判。
-            listOf("_dsh_http.sh", "notify", "scr", "dev", "dev-sms", "dev-contacts", "dev-calendar", "dev-phone", "dev-sensors", "dev-location", "dev-packages", "dev-camera", "dev-linux", "dev-jobs", "dev-clip", "dev-nfc", "dev-geofence", "dev-record", "dev-dialog", "dev-verify", "say", "psx", "killx", "loop", "fast", "device-ping", "device-status", "device-control", "remind", "bt-radio", "wifi-radio", "media", "notify-reply", "hid", "mcp", "getperm", "grantperm", "revokeperm", "root", "shz", "vscreen", "report").forEach { name ->
+            listOf("_dsh_http.sh", "notify", "scr", "dev", "dev-sms", "dev-contacts", "dev-calendar", "dev-phone", "dev-sensors", "dev-location", "dev-packages", "dev-camera", "dev-linux", "dev-clip", "dev-nfc", "dev-geofence", "dev-record", "dev-dialog", "dev-verify", "say", "psx", "killx", "loop", "fast", "device-ping", "device-status", "device-control", "remind", "bt-radio", "wifi-radio", "media", "notify-reply", "hid", "mcp", "getperm", "grantperm", "revokeperm", "root", "shz", "vscreen", "report", "dev-jobs").forEach { name ->
                 val f = File(bindir, name)
                 val head = runCatching {
                     f.inputStream().use { ins ->

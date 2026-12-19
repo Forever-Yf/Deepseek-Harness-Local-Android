@@ -67,7 +67,7 @@ layout = read(LAYOUT)
 # ── 1. 判重（不再弹两次） ────────────────────────────────────────────
 check(
     "holds a runtime setup dialog reference",
-    "private var runtimeSetupDialog: AlertDialog?" in main_src,
+    "private var runtimeSetupDialog: android.app.Dialog?" in main_src,
 )
 check(
     "bails out when the dialog is already showing",
@@ -84,18 +84,22 @@ check(
 )
 
 # ── 2. 不可取消、无负面出口 ─────────────────────────────────────────
-check("dialog is not cancelable", ".setCancelable(false)" in main_src)
+panel = code_only(main_src).partition("private fun showRuntimeSetupDialog")[2].partition("private fun ")[0]
+builder = code_only(read(os.path.join(os.path.dirname(MAIN), "ui/DshDialog.kt")))
+check("dialog is not cancelable",
+      "DshDialog(this)" in panel and ".cancelable(false)" in panel
+      and "cancelable = value" in builder and "dialog.setCancelable(cancelable)" in builder)
 check(
     "dialog ignores outside taps",
-    "setCanceledOnTouchOutside(false)" in main_src,
+    "dialog.setCanceledOnTouchOutside(cancelable)" in builder,
 )
 check(
     "dialog swallows the back key",
-    "KEYCODE_BACK" in main_src and "setOnKeyListener" in main_src,
+    "KEYCODE_BACK" in panel and "setOnKeyListener" in panel,
 )
 check(
     "no negative button in the runtime panel",
-    "setNegativeButton" not in main_src.split("private fun showRuntimeSetupDialog")[1].split("private fun ")[0],
+    "setNegativeButton" not in panel and ".negative(" not in panel,
 )
 # 「稍后」文案必须彻底删掉，否则后续很容易被再加回来
 for loc in ["values", "values-zh-rCN", "values-de", "values-pt-rBR", "values-th"]:
@@ -127,7 +131,7 @@ check("splash uses actual transfer fraction", "install.fraction" in ctrl_src)
 check("splash scales fraction to 10000", "progress * 10000" in ctrl_src and "setProgressCompat" in ctrl_src)
 
 # 代码里的 progress 写入口径必须都是 *10000（不能混 0..1 或 0..100）
-writes = re.findall(r"\.progress\s*=\s*([^\n]+)", main_src)
+writes = re.findall(r"\.progress\s*=(?!=)\s*([^\n]+)", code_only(main_src))
 check("there is at least one progress write", len(writes) > 0)
 bad = [w for w in writes if "10000" not in w]
 check("every progress write uses the 0..10000 scale", not bad)

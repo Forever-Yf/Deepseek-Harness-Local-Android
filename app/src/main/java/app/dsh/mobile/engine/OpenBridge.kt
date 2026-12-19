@@ -31,6 +31,14 @@ class OpenBridge(private val ctx: Context) {
     fun share(absolutePath: String?, mime: String?): Boolean =
         dispatch(Intent.ACTION_SEND, absolutePath, mime)
 
+    /**
+     * 自带内核（Gecko）宿主用：WebExtension 收到桥消息后走同一条分发逻辑。
+     * 不复制一份实现 —— 权限、FileProvider 子树、异常兜底三处规则必须与
+     * WebView 的 [open]/[share] 完全一致，复制两份必然漂移。
+     */
+    fun dispatchFromHost(action: String, absolutePath: String?, mime: String?): Boolean =
+        dispatch(action, absolutePath, mime)
+
     private fun dispatch(action: String, absolutePath: String?, mime: String?): Boolean {
         if (absolutePath.isNullOrBlank()) return false
         return try {
@@ -44,10 +52,12 @@ class OpenBridge(private val ctx: Context) {
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                         or Intent.FLAG_ACTIVITY_NEW_TASK,
                 )
+            intent.clipData = android.content.ClipData.newRawUri(file.name, uri)
             if (action == Intent.ACTION_SEND) intent.putExtra(Intent.EXTRA_STREAM, uri)
-            // 无默认程序时 VIEW 抛 ActivityNotFoundException → false（插件侧回落分享），
-            // SEND 用系统选择器，不会抛。
-            ctx.startActivity(intent)
+            val dispatch = if (action == Intent.ACTION_SEND) {
+                Intent.createChooser(intent, "Share file").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            } else intent
+            ctx.startActivity(dispatch)
             true
         } catch (_: ActivityNotFoundException) {
             false

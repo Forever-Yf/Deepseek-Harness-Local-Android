@@ -219,6 +219,20 @@ if command -v python3 >/dev/null 2>&1; then
   python3 "$SCRIPTS_DIR/patch-webview-syntax-floor.py" "$ROOT" \
     || echo "WARN: webview syntax floor patch failed (低版本 WebView 会白屏，需人工确认)"
   python3 "$SCRIPTS_DIR/patch-webview-polyfill.py" || echo "WARN: webview polyfill patch failed"
+  # 首页响应必须 no-store（反馈 80fd70d6a5c9 冷启白屏）。
+  #
+  # 首页是按请求**现场渲染**的 shell，里面的 bundle URL 带 rev（由文件元信息哈希
+  # 得出）。静态资源都有 no-cache + etag，唯独首页没有任何缓存指令 —— 一旦被缓存，
+  # 缓存的是一组会失效的 URL。这条与 polyfill 一样属于「漏打就必现故障」，所以是
+  # fail-fast（不是 WARN）：静默跳过的成本远高于构建失败。
+  python3 "$SCRIPTS_DIR/patch-frontend-static-no-store.py" \
+    || { echo "错误：首页 no-store 补丁失败（冷启白屏未修）" >&2; exit 1; }
+  # 白屏时唯一线索是「HTML did not preload」，它分不清「标签没渲染 / 被拦截 /
+  # 执行报错」三种原因（反馈 80fd70d6a5c9）。这条补丁把 script 标签、performance
+  # 条目与 SW 控制状态拼进同一条错误消息，属于可观测性改进；失败退化为原消息即可，
+  # 因此用 WARN 而不是 fail-fast —— 打不上也不会让故障更严重。
+  python3 "$SCRIPTS_DIR/patch-client-modules-diagnostics.py" \
+    || echo "WARN: client-modules 诊断补丁失败（白屏排障信息仍缺）"
 fi
 
 # [koffi] FFI 库：仅 glibc/x64 预编译。真实消费方只有 dsh-subprocess-local 的
@@ -399,6 +413,12 @@ python3 "$SCRIPTS_DIR/patch-llm-deepseek-transport.py" "$ROOT" || {
   exit 1
 }
 
+# [dsh-client-ui-chat] 上下文超限时的可操作提示（issue #108 第二项）。
+python3 "$SCRIPTS_DIR/patch-ui-chat-context-window-copy.py" || {
+  echo "错误：dsh-client-ui-chat 上下文超限文案补丁失败（上游形态已变？），中止构建" >&2
+  exit 1
+}
+
 # [steer] 插话在 Android 上失效（2026-11-26 私人反馈 82c93406）：
 #   ① 会话控制器的 steer 守卫只放行 next-turn，而 agent.steer() 写的正是 next-step
 #      —— 引擎自己的插话语义被这条守卫挡死；
@@ -454,6 +474,12 @@ python3 "$SCRIPTS_DIR/patch-agent-preset-fallback.py" "$ROOT" || {
 # 仍在同一行被拒。锚点在 0.3.0-rc.1 / rc.2 逐字相同。
 python3 "$SCRIPTS_DIR/patch-client-connection-trust.py" "$ROOT" || {
   echo "错误：client-connection 同源栅栏补丁失败（上游形态已变？），中止构建" >&2
+  exit 1
+}
+
+# [dsh-client-connection] WebView 误报 offline 后连接永久 park（issue #142）。
+python3 "$SCRIPTS_DIR/patch-client-connection-network-recover.py" || {
+  echo "错误：client-connection 网络恢复补丁失败" >&2
   exit 1
 }
 
@@ -676,41 +702,55 @@ if [ -f "$SHARED_FS" ]; then
 else
 node -e '
 const fs = require("fs");
-const p = process.argv[1];
-let s = fs.readFileSync(p, "utf8");
-const pat = /[ \t]*await linkFile\(tempPath, absolutePath\);/;
-if (!pat.test(s)) {
-  console.error("dsh-fs-local patch failed: linkFile call not found");
+const pathMod = require("path");
+const NM = process.argv[1];
+const LEGACY = pathMod.join(NM, "@deepseek-ai/dsh-fs-local/lib/index.js");
+const V03 = pathMod.join(NM, "@deepseek-ai/dsh-util-file-operations/lib/index.js");
+const ANDR_LEGACY = "\t\t\tif (process.platform === \"android\") {\n\t\t\t\t// Android SELinux forbids hard links (EACCES). Keep the\n\t\t\t\t// no-overwrite-create semantics with an lstat guard + atomic rename.\n\t\t\t\tlet existing;\n\t\t\t\ttry {\n\t\t\t\t\texisting = await inspectPublicationTarget(absolutePath);\n\t\t\t\t} catch (metadataError) {\n\t\t\t\t\tif (!isENOENT(metadataError) && !isENOTDIR(metadataError)) throw new FsError(`cannot write \"${createIfAbsent.displayPath}\": ${errorMessage(metadataError)}`, \"FS_IO_ERROR\", { cause: metadataError });\n\t\t\t\t}\n\t\t\t\tif (existing !== void 0) {\n\t\t\t\t\tif (!existing.isFile()) throw new FsError(`cannot write \"${createIfAbsent.displayPath}\": not a regular file`, \"FS_NOT_REGULAR_FILE\");\n\t\t\t\t\tthrow new FsError(`cannot overwrite existing \"${createIfAbsent.displayPath}\" without reading it first`, \"FS_NOT_OBSERVED\");\n\t\t\t\t}\n\t\t\t\tawait rename(tempPath, absolutePath);\n\t\t\t} else {\n\t\t\t\tawait linkFile(tempPath, absolutePath);\n\t\t\t}".split("\n").join("\n");
+const ANDR_V03 = "\t\t\t\tif (platform === \"android\") {\n\t\t\t\t\t// [dsh-android] Android SELinux forbids hard links (EACCES). Keep the\n\t\t\t\t\t// no-overwrite-create semantics with an lstat guard + atomic rename.\n\t\t\t\t\tlet existing;\n\t\t\t\t\ttry {\n\t\t\t\t\t\texisting = await (hooks.inspectPublicationTarget ?? ((target) => fs.lstat(target, { bigint: true })))(path);\n\t\t\t\t\t} catch (metadataError) {\n\t\t\t\t\t\tif (!absent(metadataError)) throw fail(\"FS_IO_ERROR\", `cannot write \"${display}\": ${messageOf(metadataError)}`, metadataError);\n\t\t\t\t\t}\n\t\t\t\t\tif (existing !== void 0 && existing !== null && !existing.isFile()) throw fail(\"FS_NOT_REGULAR_FILE\", `cannot write \"${display}\": not a regular file`);\n\t\t\t\t\tif (existing !== void 0 && existing !== null) throw fail(\"FS_NOT_OBSERVED\", `cannot overwrite existing \"${display}\" without reading it first`);\n\t\t\t\t\tawait fs.rename(tempPath, path);\n\t\t\t\t} else\n\t\t\t\t\tawait (hooks.linkFile ?? fs.link)(tempPath, path);".split("\n").join("\n");
+
+function patchLegacy() {
+  if (!fs.existsSync(LEGACY)) return false;
+  let s = fs.readFileSync(LEGACY, "utf8");
+  const pat = /[ \t]*await linkFile\(tempPath, absolutePath\);/;
+  if (!pat.test(s)) return false;
+  s = s.replace(pat, ANDR_LEGACY);
+  fs.writeFileSync(LEGACY, s);
+  return true;
+}
+
+function patchV03() {
+  if (!fs.existsSync(V03)) return false;
+  let s = fs.readFileSync(V03, "utf8");
+  const pat = /[ \t]*await \(hooks\.linkFile \?\? fs\.link\)\(tempPath, path\);/;
+  if (!pat.test(s)) return s.includes("await fs.rename(tempPath, path);");
+  s = s.replace(pat, ANDR_V03);
+  fs.writeFileSync(V03, s);
+  return true;
+}
+
+const didV03 = patchV03();
+const didLegacy = patchLegacy();
+if (!didV03 && !didLegacy) {
+  console.error("dsh-fs-local patch failed: createIfAbsent anchor not found in either generation");
   process.exit(1);
 }
-const andr = [
-"\t\t\tif (process.platform === \"android\") {",
-"\t\t\t\t// Android SELinux forbids hard links (EACCES). Keep the",
-"\t\t\t\t// no-overwrite-create semantics with an lstat guard + atomic rename.",
-"\t\t\t\tlet existing;",
-"\t\t\t\ttry {",
-"\t\t\t\t\texisting = await inspectPublicationTarget(absolutePath);",
-"\t\t\t\t} catch (metadataError) {",
-"\t\t\t\t\tif (!isENOENT(metadataError) && !isENOTDIR(metadataError)) throw new FsError(`cannot write \"${createIfAbsent.displayPath}\": ${errorMessage(metadataError)}`, \"FS_IO_ERROR\", { cause: metadataError });",
-"\t\t\t\t}",
-"\t\t\t\tif (existing !== void 0) {",
-"\t\t\t\t\tif (!existing.isFile()) throw new FsError(`cannot write \"${createIfAbsent.displayPath}\": not a regular file`, \"FS_NOT_REGULAR_FILE\");",
-"\t\t\t\t\tthrow new FsError(`cannot overwrite existing \"${createIfAbsent.displayPath}\" without reading it first`, \"FS_NOT_OBSERVED\");",
-"\t\t\t\t}",
-"\t\t\t\tawait rename(tempPath, absolutePath);",
-"\t\t\t} else {",
-"\t\t\t\tawait linkFile(tempPath, absolutePath);",
-"\t\t\t}",
-].join("\n");
-s = s.replace(pat, andr);
-fs.writeFileSync(p, s);
-const out = fs.readFileSync(p, "utf8");
-if (!out.includes("await rename(tempPath, absolutePath);")) {
-  console.error("dsh-fs-local patch failed: android branch not installed");
-  process.exit(1);
+if (didLegacy) {
+  const out = fs.readFileSync(LEGACY, "utf8");
+  if (!out.includes("await rename(tempPath, absolutePath);")) {
+    console.error("dsh-fs-local patch failed: android branch not installed");
+    process.exit(1);
+  }
 }
-console.log("dsh-fs-local patched ok: createIfAbsent -> lstat+rename");
-' "$FSL"
+if (didV03) {
+  const out = fs.readFileSync(V03, "utf8");
+  if (!out.includes("await fs.rename(tempPath, path);")) {
+    console.error("dsh-fs-local(v0.3) patch failed: android branch not installed");
+    process.exit(1);
+  }
+}
+console.log("dsh-fs-local patched ok: createIfAbsent -> lstat+rename (v0.3=" + didV03 + ", legacy=" + didLegacy + ")");
+' "$NM"
 fi
 
 # ---- 3.7 SONAME 别名副本（真机 m1.5 事故：bash 报 CANNOT LINK libreadline.so.8）----
@@ -806,93 +846,24 @@ else
 fi
 
 # curl：系统 /system/bin/curl 链接旧 OpenSSL（缺 EVP_MD_CTX_CREATE）不可用；
-# node fetch 垫片，sh 侧解析参数 + 环境变量传值（node 不接触原始 argv）。
-cat > "$ROOT/bin/curl" <<'SHEOF'
-#!/system/bin/sh
-# Android curl -> node fetch (system curl cannot link due to broken system OpenSSL).
-# http(s) only, first bare arg = URL. Options: -s/-sS silent, -o FILE,
-#   -X METHOD, -H "K: V" (repeatable), -d DATA, --max-time/-w accepted-and-ignored.
-URL="" METHOD="" OUT="" SILENT="" DATA=""
-HDRS=""
-TIMEOUT=""
-INCLUDE=""
-FAIL=""
-for word in "$@"; do
-  if [ -n "$nextval" ]; then
-    case "$nextval" in
-      -o|--output) OUT="$word" ;;
-      -X|--request) METHOD="$word" ;;
-      -H|--header) HDRS="$HDRS$word\n" ;;
-      -d|--data|--data-raw|--data-binary) DATA="$word" ;;
-      -m|--max-time|--connect-timeout) TIMEOUT="$word" ;;
-      -w|--write-out|--retry|--retry-delay|-A|--user-agent|-e|--referer|-b|--cookie|-u|--user|--proxy) : ;;
-    esac
-    nextval=""
-    continue
-  fi
-  case "$word" in
-    -o|--output|-X|--request|-H|--header|-d|--data|--data-raw|--data-binary) nextval="$word" ;;
-    -m|--max-time|--connect-timeout) nextval="$word" ;;
-    -w|--write-out|--retry|--retry-delay|-A|--user-agent|-e|--referer|-b|--cookie|-u|--user|--proxy) nextval="$word" ;;
-    -s|-sS|-S|--silent) SILENT=1 ;;
-    -i|--include) INCLUDE=1 ;;
-    -f|--fail) FAIL=1 ;;
-    -L|--location|-k|--insecure|--compressed|-g|--globoff) : ;;
-    -*) : ;;
-    *) if [ -z "$URL" ]; then URL="$word"; fi ;;
-  esac
-done
-export CURL_URL="$URL" CURL_METHOD="$METHOD" CURL_OUT="$OUT" \
-  CURL_SILENT="$SILENT" CURL_DATA="$DATA" CURL_HDRS="$HDRS" \
-  CURL_TIMEOUT="$TIMEOUT" CURL_INCLUDE="$INCLUDE" CURL_FAIL="$FAIL"
-PREFIX="$(cd "$(dirname "$0")/.." && pwd)"
-# node 是动态链接的 bionic 二进制：缺 LD_LIBRARY_PATH 时连 libz.so.1 都找不到
-# （v1.2.100 实测：独立调用 curl 时报 CANNOT LINK ... libz.so.1 not found）。
-# 引擎子进程本来就有这个变量，但闸门脚本/独立调用者不一定有 —— 这里自己补。
-export LD_LIBRARY_PATH="$PREFIX/lib:$PREFIX/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "$(dirname "$0")/node" -e '
-(async()=>{
-  try{
-    const url=process.env.CURL_URL.trim();
-    const h={};
-    // sh 双引号内 \n 是字面反斜杠+n，故 JS 侧也按字面 \\n 切分
-    (process.env.CURL_HDRS||"").split("\\n").filter(Boolean).forEach(l=>{const c=l.indexOf(":");if(c>0)h[l.slice(0,c).trim()]=l.slice(c+1).trim()});
-    const d=process.env.CURL_DATA||null;
-    const m=(d&&!process.env.CURL_METHOD)?"POST":(process.env.CURL_METHOD||"GET");
-    // 超时（v1.2.100）：-m / --connect-timeout 映射到这里（真 curl 默认无限等，
-    // 但 agent 常写 `-m 5` 防挂死，此前该参数被忽略 → 挂死时无法自保）
-    const tmo=parseInt(process.env.CURL_TIMEOUT||"",10);
-    const ac=new AbortController();
-    if(tmo>0)setTimeout(()=>ac.abort(),tmo*1000);
-    const r=await fetch(url,{method:m,headers:h,body:d||void 0,signal:ac.signal});
-    const buf=Buffer.from(await r.arrayBuffer());
-    // -i：响应头 + 空行 + 正文（与真 curl 形状一致，v1.2.100）
-    const body=process.env.CURL_INCLUDE
-      ? Buffer.concat([
-          Buffer.from("HTTP/"+r.status+" "+r.statusText+"\n"+
-            [...r.headers.entries()].map(([k,v])=>k+": "+v).join("\n")+"\n\n","utf8"),
-          buf,
-        ])
-      : buf;
-    // ⚠️ v1.2.100：`out` 是 **node 侧未定义变量**（其值在环境变量 CURL_OUT 里，
-    // 由外层 sh 解析后 export）。旧写法 `if(out)` 触发 ReferenceError → 被 catch
-    // → 恒 exit 2，即 `curl -o 文件 URL` 必然失败。独立审查发现 collect 版漏改
-    // （patch-curl-wrapper.py 里是正确的）——而 CI 只跑 collect，故此 bug 会随
-    // 每次发布流向用户。两处必须保持一致。
-    const outFile = process.env.CURL_OUT || "";
-    if(outFile){
-      require("fs").writeFileSync(outFile,body);
-    }else{
-      process.stdout.write(body);
-    }
-    // -f：HTTP >=400 以 22 退出（与 curl 一致）；不带 -f 时 >=400 退 1（保持原语义）
-    process.exit((process.env.CURL_FAIL&&!r.ok)?22:(r.ok?0:1));
-  }catch(e){if(!process.env.CURL_SILENT)console.error(e.message);process.exit(2)}
-})()
-'
-SHEOF
-chmod 0755 "$ROOT/bin/curl"
-echo "added bin/curl wrapper -> node fetch (env-passing)"
+# 这里装的是 node fetch 垫片。★内容不内联：唯一真源是 scripts/shims/curl。
+#
+# 为什么要挪出去（2026-11-28 用户反馈 657df09de6bf）：这段曾是内联 heredoc，
+# patch-curl-wrapper.py 里还有一份内容相同的副本。那次修 -w 与 @- 只改了副本，
+# 而 CI 只跑本脚本 —— 修好的垫片一版都没发出去，用户拿到的仍是坏的。
+# 现在两边都从同一个文件读：改一处，collect 与补丁器同时生效。
+SHIMS="$SCRIPT_DIR/shims"
+install_shim() {
+  local name="$1"
+  local dst="$ROOT/bin/$name"
+  local src="$SHIMS/$name"
+  [ -f "$src" ] || { echo "错误：缺少规范垫片 $src" >&2; exit 1; }
+  mkdir -p "$(dirname "$dst")"
+  cp "$src" "$dst"
+  chmod 0755 "$dst"
+}
+install_shim curl
+echo "added bin/curl wrapper -> node fetch (scripts/shims/curl, env-passing)"
 
 # ---- 3.9 engine/bin 里 Termux shim 的 shebang 归一（v1.2.52，Agent 审计 N6）----
 # Termux 在 bin/ 放了一批"清环境后 exec 系统命令"的 shim（pm/settings/getprop/logcat/

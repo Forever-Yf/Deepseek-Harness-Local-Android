@@ -20,8 +20,7 @@
 ## 判据
 
 顺序关系是唯一能表达"自愈必须先跑"的形态：
-`SelinuxContext.healTree` 的调用位置必须早于 `gateDeps.firstOrNull` /
-`nodeRel` 的静态存在性判断。
+`SelinuxContext.healTree` 的调用位置必须早于 `missingRuntimeDependency` 内的节点和依赖检查。
 
 只断言「代码里有 healTree」是无效的 —— 它本来就有，只是位置错了。
 """
@@ -61,36 +60,30 @@ def body_of(fn_sig, text):
     return ""
 
 
+from _kstrip import strip_comments
+src = strip_comments(src)
 body = body_of(r"fun readiness\s*\(", src)
 check("A1", body != "", "readiness() 函数体没找到 —— 被改名或重构了？")
 
 # ---- 三个关键位置的相对顺序 ----
 i_heal = body.find("SelinuxContext.healTree")
 i_sentinel = body.find("SelinuxContext.firstDrifted")
-i_gate = body.find("gateDeps.firstOrNull")            # gateDeps 的实际判据行
-i_gate_alt = body.find("val missing = gateDeps")
-i_node = body.find("val nodeRel")
+dependencies = body_of(r"fun missingRuntimeDependency\s*\(", src)
+node = body_of(r"fun hasNode\s*\(", src)
+i_deps = body.find("missingRuntimeDependency(option)")
+i_gate = dependencies.find("val missing = gateDeps.filter")
+i_node = dependencies.find("if (!hasNode(option))")
 
 check("A2", i_heal >= 0, "readiness() 里没有 SelinuxContext.healTree 调用")
 check("A3", i_sentinel >= 0, "readiness() 里没有 firstDrifted 探测 —— 会变成无条件全量 chcon")
+check("A4", i_deps >= 0 and i_gate >= 0, "没找到 missingRuntimeDependency 的 gateDeps 判据")
+check("A5", i_node >= 0 and "node.isFile && node.canExecute()" in node, "缺少 node 可执行性检查")
 
-gate_pos = min([p for p in (i_gate, i_gate_alt) if p >= 0], default=-1)
-check("A4", gate_pos >= 0, "没找到 gateDeps 的判据（bin/bash、usr/bin/curl 那组）")
-
-# ★核心断言：自愈位置必须早于两个静态检查
-if i_heal >= 0 and gate_pos >= 0:
-    check("B1", i_heal < gate_pos,
-          f"healTree(pos={i_heal}) 排在 gateDeps(pos={gate_pos}) 之后 —— "
-          "漂移时先判「缺 bash/curl」直接 return，自愈永远不执行")
-if i_heal >= 0 and i_node >= 0:
-    check("B2", i_heal < i_node,
-          f"healTree(pos={i_heal}) 排在 node 检查(pos={i_node}) 之后 —— "
-          "node 若漂移会先被判成缺 node")
-
-# ---- gateDeps 必须在 node 之后（既有语义，别被这次搬动带偏）----
-if gate_pos >= 0 and i_node >= 0:
-    check("B3", i_node < gate_pos,
-          "node 检查应仍在 gateDeps 之前（node 是硬前提，报错更具体）")
+# readiness 通过同一个函数检查 node 和基础包，漂移修复必须先于依赖检查。
+check("B1", 0 <= i_heal <= body.rfind("SelinuxContext.healTree") < i_deps,
+      "healTree 必须在依赖检查前执行")
+check("B2", "hasNode(option)" not in body[:i_deps], "node 不能先于漂移修复判缺失")
+check("B3", 0 <= i_node < i_gate, "node 检查应仍在 gateDeps 之前")
 
 # ---- 自愈还必须在 installCompatShims 之后：shim 自己也往 rootfs 写文件 ----
 i_shims = body.find("installCompatShimsPublic")
@@ -101,7 +94,7 @@ if i_shims >= 0 and i_heal >= 0:
           "shim 会往 rootfs 写文件，先自愈再写等于刚修好又被写脏")
 
 # ---- 变量声明顺序：rootfs 必须在自愈之前就有 ----
-i_option = body.find("val option = env.activeOption()")
+i_option = src.find("fun readiness(option: LinuxRootfsCatalog.Option = env.activeOption())")
 i_rootfs = body.find("val rootfs = env.rootfsDir(option)")
 check("C1", i_option >= 0 and i_rootfs >= 0,
       "readiness() 里找不到 option / rootfs 的声明")

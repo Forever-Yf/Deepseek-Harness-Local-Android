@@ -28,6 +28,14 @@
     <string name="btn_hide">Ausblenden</string>
     <string name="btn_back">← Startseite</string>
     <string name="status_preview">Vorschau · 127.0.0.1:%1$d</string>
+    <!-- 自带内核（-PwithGecko=true）网页宿主的少量文案 -->
+    <string name="low_browser_booting">Eingebauter Browser-Kern startet…</string>
+    <string name="low_browser_title">Eingebauter Browser</string>
+    <string name="low_browser_load_failed">Seite konnte nicht geladen werden</string>
+    <string name="low_browser_crashed">Die Seite ist abgestürzt. Tippen zum Wiederholen.</string>
+    <string name="low_browser_killed">Die Seite wurde vom System beendet. Tippen zum Wiederholen.</string>
+    <string name="low_browser_engine_failed">Engine-Fehler: %1$s</string>
+    <string name="low_browser_unavailable">Diese Version enthält keinen eingebauten Browser-Kern. Bitte die Standardversion installieren.</string>
     <string name="menu_title">Einstellungen</string>
     <string name="menu_landscape">Bildschirmausrichtung</string>
     <string name="menu_hide_toolbar">Symbolleiste ausblenden</string>
@@ -171,7 +179,9 @@
             <string name="setting_config_files">Konfigurationsdateien</string>
     <string name="setting_config_files_sub">AGENTS.md, Arbeitsbereichsregister oder Plugin-Profil öffnen</string>
     <string name="setting_chat_import">DeepSeek-Chats importieren</string>
-    <string name="setting_chat_import_sub">Ein aus der offiziellen DeepSeek-Chat-App exportiertes Archiv importieren</string>
+    <string name="setting_chat_import_sub">Nach dem Aktivieren und einem Neustart der Engine die DeepSeek-ZIP über das Upload-Symbol neben „Neue Sitzung“ auswählen.</string>
+    <string name="setting_chat_import_general">Nach dem Aktivieren und einem Neustart der Engine die DeepSeek-ZIP im Chat unter Einstellungen → Allgemein → Datenverwaltung importieren.</string>
+    <string name="setting_chat_import_update">Die Importfunktion fehlt. Hier tippen, die Laufzeitumgebung aktualisieren und dann zurückkehren.</string>
     <string name="setting_chat_import_restart_hint">Die Import-Schicht wird beim Engine-Start geladen. Engine jetzt neu starten?</string>
     <string name="config_files_none">Noch keine Konfigurationsdateien — starte zuerst den Motor</string>
     <string name="config_files_failed">Kann nicht geöffnet werden: %1$s</string>
@@ -211,6 +221,15 @@
     <string name="settings_section_network_sub">LAN-Zugriff</string>
     <string name="settings_section_maintenance">Wartung</string>
     <string name="settings_section_maintenance_sub">Diagnose, Protokolle und Neustart</string>
+    <string name="maint_group_diagnose">Diagnose</string>
+    <string name="maint_group_repair">Reparatur</string>
+    <string name="maint_group_danger">Gefahrenzone</string>
+    <string name="setting_row_unavailable">Nicht verfügbar</string>
+    <string name="action_go_grant">Erlauben</string>
+    <string name="appearance_group_theme">Design &amp; Layout</string>
+    <string name="appearance_group_screen">Bildschirm &amp; Ausrichtung</string>
+    <string name="appearance_group_web">Web-Oberfläche</string>
+    <string name="appearance_group_more">Mehr</string>
     <string name="settings_section_about">Info</string>
     <string name="settings_section_about_sub">Sprache und App-Informationen</string>
 <string name="setting_accent">Akzentfarbe</string>
@@ -291,6 +310,7 @@
     <string name="setting_touch_marks_sub">Zeigt einen Punkt, wo die KI tippt, und eine Linie, wo sie wischt. Ausschalten blendet nur die Markierung aus — die Gesten laufen weiter.</string>
     <string name="setting_ext_sub">Python, Git, JDK und weitere Umgebungen herunterladen — aktivierte fließen in die Engine ein</string>
     <string name="setting_ext_active_count">%1$d aktiviert</string>
+    <string name="setting_ext_count_pending">…</string>
     <string name="ext_title">Erweiterungs-Center</string>
     <string name="ext_subtitle">%1$s-Gerät · %2$d von %3$d aktiviert</string>
     <string name="ext_state_none">Nicht heruntergeladen</string>
@@ -684,6 +704,7 @@
     <string name="boot_trace_running">Ein Start läuft gerade.</string>
         <string name="error_auth_expired">Anmeldung oder API-Schlüssel ist abgelaufen, die Engine kann nicht starten. Bitte melde dich erneut an oder aktualisiere den API-Schlüssel in den Einstellungen. Automatische Neustarts helfen nicht.</string>
 <string name="error_runtime_arch_mismatch">Dieses Paket enthält eine Laufzeit für eine andere CPU-Architektur und kann auf diesem Gerät nicht laufen. Bitte installiere das richtige APK (arm64-v8a für Smartphones).</string>
+    <string name="error_runtime_asset_corrupt">Die mitgelieferte Laufzeit konnte nicht gelesen werden (Download oder Kopieren war unvollständig). Installiere die Laufzeit unter Einstellungen → Wartung neu oder installiere das APK erneut.</string>
     <string name="setting_recover_chats">Unterhaltungen wiederherstellen</string>
     <string name="setting_recover_chats_sub">Sitzungen auf dem Datenträger finden, die in der Liste fehlen, und wieder eintragen</string>
     <string name="recover_scanning">Wird durchsucht…</string>
@@ -732,24 +753,42 @@
     <string name="export_no_registry">Hinweis: Die Arbeitsbereichsliste (workspace.json) wurde nicht gefunden. Unterhaltungen erscheinen nach dem Wiederherstellen eventuell nicht in der Liste.</string>
     <!-- Native Terminal (an DSHA PTY-Terminal angelehnt) -->
     <string name="btn_terminal">Terminal</string>
-    <string name="terminal_title">Terminal</string>
-    <string name="terminal_new">Neu</string>
-    <string name="terminal_empty">Kein Terminal\nTippe „Neu“, um eines zu öffnen</string>
+    <string name="btn_native_chat">Native Chat</string>
+    <string name="terminal_empty">Kein Terminal offen\nTippe auf + (oder hier), um eines zu öffnen</string>
     <string name="terminal_number">Terminal %1$d</string>
     <string name="terminal_closing">Terminal %1$d · wird geschlossen…</string>
     <string name="terminal_switch_to">Zu Terminal %1$d wechseln</string>
     <string name="terminal_close">Terminal %1$d schließen</string>
-    <string name="terminal_font_smaller">A−</string>
-    <string name="terminal_font_larger">A+</string>
-    <string name="terminal_session_ended">Sitzung beendet (Exit %1$s)</string>
     <string name="terminal_copied">Kopiert</string>
     <string name="terminal_start_failed">Terminal konnte nicht gestartet werden: %1$s</string>
     <string name="terminal_linux_not_ready">Die Linux-Umgebung ist noch nicht bereit. Bitte zuerst das Root-Dateisystem bereitstellen.</string>
-    <string name="terminal_title_linux">Alpine · Container-Shell</string>
-    <string name="terminal_title_pty">DSH · PTY</string>
     <string name="terminal_number_linux">Container %1$d</string>
     <string name="terminal_close_failed">Schließen fehlgeschlagen, Sitzung bleibt: %1$s</string>
-    <string name="terminal_session_ended_hint">Sitzung ist beendet – tippe „Neu“</string>
+    <string name="terminal_session_ended_hint">Sitzung ist beendet – Enter schließt sie, oder tippe auf +</string>
+    <string name="terminal_new_desc">Neues Terminal</string>
+    <string name="terminal_more">Weitere Optionen</string>
+    <string name="terminal_tab_label">%1$d · %2$s</string>
+    <string name="terminal_tab_ended">%1$d · beendet (%2$s)</string>
+    <string name="terminal_keyboard_toggle">Tastatur ein- oder ausblenden</string>
+    <string name="terminal_menu_paste">Einfügen</string>
+    <string name="terminal_menu_quick">Schnellbefehle</string>
+    <string name="terminal_menu_font_larger">Schrift größer</string>
+    <string name="terminal_menu_font_smaller">Schrift kleiner</string>
+    <string name="terminal_menu_hide_keys">Zusatztasten ausblenden</string>
+    <string name="terminal_menu_show_keys">Zusatztasten einblenden</string>
+    <string name="terminal_menu_close">Diese Sitzung schließen</string>
+    <string name="terminal_font_size">Schriftgröße %1$d</string>
+    <string name="terminal_paste_empty">Zwischenablage ist leer</string>
+    <string name="terminal_exit_confirm">Erneut „Zurück“ drücken, um zu beenden und alle Sitzungen zu schließen</string>
+    <string name="terminal_quick_title">Schnellbefehle (lange drücken zum Entfernen)</string>
+    <string name="terminal_quick_add">Hinzufügen</string>
+    <string name="terminal_quick_add_title">Schnellbefehl hinzufügen</string>
+    <string name="terminal_quick_add_hint">Mit Leerzeichen enden = nur einfügen, nicht ausführen</string>
+    <string name="terminal_quick_empty">Noch keine Schnellbefehle. Tippe auf „Hinzufügen“.</string>
+    <string name="terminal_quick_remove">„%1$s“ entfernen?</string>
+    <string name="terminal_quick_remove_ok">Entfernen</string>
+    <string name="terminal_quick_reset">Standard wiederherstellen</string>
+    <string name="terminal_quick_reset_confirm">Schnellbefehle durch die Standardliste ersetzen?</string>
     <!-- Logbetrachter -->
     <string name="log_viewer_title">Logs</string>
     <string name="log_viewer_refresh">Aktualisieren</string>
@@ -1052,6 +1091,7 @@
     <string name="update_fail_too_old">Diese Version ist zu alt für den Kanal</string>
     <string name="update_fail_no_asset">Kein passendes Paket für dieses Gerät</string>
     <string name="update_fail_unknown">Update-Prüfung fehlgeschlagen</string>
+    <string name="update_fail_debug_not_published">Debug-Builds werden nicht mehr veröffentlicht. Installiere die release-signierte Version von der Releases-Seite, um weiterhin Updates zu erhalten.</string>
     <string name="about_update_install_failed">Installation fehlgeschlagen: %1$s</string>
     <string name="about_update_tap_hint">Lädt im Hintergrund · Fortschritt in der Benachrichtigung</string>
     <string name="about_runtime_bg_started">Runtime-Update läuft im Hintergrund – Fortschritt in den Benachrichtigungen</string>
@@ -1258,6 +1298,7 @@
     <string name="setting_bg_blur">Unschärfe</string>
     <string name="setting_bg_blur_sub">Vier Stufen — kontinuierliche Unschärfe ist zu rechenintensiv</string>
     <string name="setting_bg_blur_value">%d</string>
+    <string name="setting_bg_blur_hint">Unschärfe in Prozent (0-75)</string>
     <string name="setting_status_preview">Vorschau</string>
     <string name="ob_wizard_language_title">Sprache wählen</string>
     <string name="ob_wizard_language_desc">Kann später in den Einstellungen geändert werden.</string>
@@ -1315,7 +1356,7 @@
     <string name="ob_wizard_welcome_eyebrow">DEEPSEEK HARNESS · VOLLPORTIERUNG</string>
     <string name="ob_wizard_welcome_title">Das volle DeepSeek Harness\nwohnt jetzt in deinem Handy</string>
     <string name="ob_wizard_welcome_lede">Repos klonen, Projekte bauen, Tests laufen lassen, Code committen — und Bildschirm lesen, tippen, Text eingeben. Engine und Werkzeuge laufen auf dem Handy.</string>
-    <string name="ob_wizard_welcome_prereq">Die Laufzeit ist im Paket enthalten; Modell und API-Key stellst du in der App ein.</string>
+    <string name="ob_wizard_welcome_prereq">Die Laufzeit ist im Paket enthalten; ein Modell verbindest du gleich in einem Schritt.</string>
     <string name="ob_wizard_welcome_cover_label">Willkommen</string>
     <string name="ob_wizard_mode_title">Ausführungsmodus</string>
     <string name="ob_wizard_welcome_step_hint">Einrichtung in ca. 30 Sekunden; die Laufzeit entpackt im Hintergrund</string>
@@ -1373,6 +1414,42 @@
     <string name="ob_done_cta_failed">Rein und unter Wartung wiederholen</string>
     <string name="ob_done_cta_lite">App öffnen · später laden</string>
     <string name="ob_done_browse">Erst umsehen</string>
+    <!-- 引导 v3：权限 / 模型与 API / 选择界面 -->
+    <string name="ob_perm_title">Berechtigungen</string>
+    <string name="ob_perm_desc">Lege fest, wie tief die KI ins System greifen darf. Normal passt für die meisten; du kannst es jederzeit in den Einstellungen ändern.</string>
+    <string name="ob_perm_more">Einzelne Fähigkeiten schaltest du unter Einstellungen → Berechtigungen.</string>
+    <string name="ob_model_title">Modell verbinden</string>
+    <string name="ob_model_login">Bei DeepSeek anmelden</string>
+    <string name="ob_model_login_desc">Sobald die Engine bereit ist, öffnet sich die offizielle Anmeldeseite im Browser</string>
+    <string name="ob_model_key">DeepSeek-API-Schlüssel eingeben</string>
+    <string name="ob_model_key_desc">Wird beim ersten Start der Engine gespeichert – du kannst sofort chatten</string>
+    <string name="ob_model_other">Anderen Anbieter nutzen</string>
+    <string name="ob_model_other_desc">OpenAI-kompatible und andere Anbieter, unter Einstellungen → Modelle</string>
+    <string name="ob_key_hint">DeepSeek-API-Schlüssel</string>
+    <string name="ob_key_get">API-Schlüssel holen</string>
+    <string name="ob_key_invalid">Das sieht nicht wie ein API-Schlüssel aus</string>
+    <string name="ob_chip_model_login">Bei DeepSeek anmelden</string>
+    <string name="ob_chip_model_key">API-Schlüssel eingegeben</string>
+    <string name="ob_chip_model_other">Anderer Anbieter</string>
+    <string name="ob_other_provider_hint_title">Anbieter hinzufügen</string>
+    <string name="ob_other_provider_hint_web">Öffne auf dieser Seite Einstellungen → Modelle und füge dort Anbieter und API-Schlüssel hinzu.</string>
+    <string name="ob_got_it">Verstanden</string>
+    <string name="ob_signin_failed">DeepSeek-Anmeldung konnte nicht gestartet werden. Du kannst dich später in den Einstellungen anmelden.</string>
+
+    <string name="ob_signin_engine_not_ready">Die Engine startet noch. Die Anmeldung wird automatisch erneut versucht, sobald sie bereit ist.</string>
+    <string name="ob_model_desc">Wähle, wie du dich verbindest. Bis die Engine bereit ist, wird nichts gesendet.</string>
+    <string name="ob_model_later">Später einrichten</string>
+    <string name="ob_ui_title">Oberfläche wählen</string>
+    <string name="ob_ui_desc">Beide nutzen dieselbe Engine und dieselben Unterhaltungen; du wechselst mit einem Tipp.</string>
+    <string name="ob_ui_native">Native Oberfläche</string>
+    <string name="ob_ui_native_desc">Fürs Handy gebaut, flüssiger zu bedienen</string>
+    <string name="ob_ui_web">Web-Oberfläche</string>
+    <string name="ob_ui_web_desc">Die vollständige Desktop-WebUI mit allen Funktionen</string>
+    <string name="ob_ui_change_later">Du kannst das jederzeit unter Einstellungen → Personalisierung ändern.</string>
+    <string name="ob_badge_recommended">Empfohlen</string>
+    <string name="ob_chip_model_later">Modell später</string>
+    <string name="settings_prefer_native">Standardmäßig native Oberfläche öffnen</string>
+    <string name="settings_prefer_native_sub">Nach dem Start direkt den nativen Chat öffnen, sobald die Engine bereit ist</string>
     <string name="sensitive_kind_calendar">Kalender</string>
     <string name="sensitive_kind_contacts">Kontakte</string>
     <string name="sensitive_kind_sms">SMS</string>
@@ -1672,6 +1749,10 @@
     <string name="linux_diag_dns_log_tail">Ende des Proxy-Protokolls (engine/dns.log):</string>
     <string name="linux_diag_no_dns_log">&lt;keine Datei - der Proxy wurde nie gestartet&gt;</string>
     <string name="linux_diag_unreadable">&lt;nicht lesbar&gt;</string>
+    <string name="remote_hub_title">Remote Hub · Verbindungen und Kopplung</string>
+    <string name="remote_hub_guide">Aktiviere Remote Hub und warte auf den Neustart der Engine. Gib unter „Geräte verwalten“ die Adresse des anderen DSH ein.\n\nMelde dich auf diesem Gerät unter „Konto und Vertrauen“ als admin mit dem Anfangspasswort an. Ändere es und richte die Zwei-Faktor-Authentifizierung ein. Der Zugriff ist zunächst lokal. Aktiviere den LAN-Zugriff nur in einem vertrauenswürdigen Netzwerk.\n\nKopple den Computer zur Steuerung des Smartphones separat. Stelle deaktivierte Plugins zuerst wieder her.</string>
+    <string name="remote_hub_initial">Anfangspasswort anzeigen</string>
+    <string name="remote_hub_unavailable">Remote Hub ist noch nicht bereit. Prüfe den Status in den Verbindungseinstellungen.</string>
     <string name="setting_remote_access">Fernzugriff</string>
     <string name="setting_remote_access_sub">Ein PC im selben WLAN darf die Geraetefunktionen dieses Telefons nutzen</string>
     <string name="remote_access_consent">Beim Einschalten wird ein Port im lokalen Netz geoeffnet, damit ein anderes Geraet die Funktionen dieses Telefons nutzen kann: Bildschirm lesen, Tippen, Benachrichtigungen, Kamera, Standort, Sensoren, den Linux-Container und mehr. Nur gekoppelte Geraete werden akzeptiert. Der Kopplungscode ist einmalig gueltig und laeuft nach 5 Minuten ab.</string>
@@ -1844,6 +1925,8 @@
     <string name="linux_workbench_state_missing">Missing deps</string>
     <string name="linux_workbench_state_setup">Not deployed</string>
     <string name="linux_workbench_state_fault">Needs repair</string>
+    <string name="linux_workbench_state_loading">Wird geladen…</string>
+    <string name="linux_workbench_banner_loading">Systemabbild wird gelesen…</string>
     <string name="linux_workbench_metric_tools">Tools</string>
     <string name="linux_workbench_metric_disk">Disk usage</string>
     <string name="linux_workbench_value_unknown">—</string>
@@ -1870,7 +1953,8 @@
     <string name="linux_workbench_image_not_installed">Not installed</string>
     <string name="linux_workbench_image_unavailable">Unsupported on this device</string>
     <string name="linux_workbench_setup_title">First-run setup</string>
-    <string name="linux_workbench_setup_sub">3 steps to a working environment</string>
+    <string name="linux_workbench_setup_sub">Jeder Schritt geht von selbst weiter. Du kannst die Seite verlassen, der Fortschritt bleibt erhalten.</string>
+    <string name="linux_workbench_setup_remaining">Noch %1$d Schritte</string>
     <string name="linux_workbench_step_choose">Choose a system image</string>
     <string name="linux_workbench_step_choose_sub">The smallest image unpacks ready to use</string>
     <string name="linux_workbench_step_unpack">Unpack to private storage</string>
@@ -1881,6 +1965,7 @@
     <string name="linux_workbench_tools_title">Installed tools</string>
     <string name="linux_workbench_tools_count">%1$d</string>
     <string name="linux_workbench_tools_pending">Pending</string>
+    <string name="linux_workbench_tools_loading">Installierte Werkzeuge werden gelesen…</string>
     <string name="linux_workbench_tools_empty">bash, node, curl and other basics install automatically after setup</string>
     <string name="linux_workbench_tools_more">+%1$d</string>
     <string name="linux_workbench_tools_less">Collapse</string>
@@ -2050,4 +2135,8 @@ Nur der Entwickler kann ihn lesen. Nicht öffentlich, nicht indexiert, nach 30 T
     <!-- v1.10 Erweiterungszentrum: Chip-Filterzeile -->
     <string name="ext_filter_show_all">Alle anzeigen</string>
     <string name="ext_filter_title">Nach Kategorie filtern</string>
+    <string name="native_session_handoff_failed">Die Unterhaltung konnte nicht geöffnet werden. Wählen Sie sie in der Liste aus.</string>
+    <string name="file_editor_changed">Die Datei wurde auf dem Datenträger geändert. Laden Sie sie vor dem Speichern neu.</string>
+    <string name="import_preferences_done">%1$d App-Einstellungen wiederhergestellt. Öffnen Sie die App erneut, damit sie wirksam werden.</string>
+    <string name="share_draft_failed">Der geteilte Inhalt konnte nicht importiert werden. Wählen Sie bis zu 5 lesbare Dateien mit insgesamt höchstens 20 MiB.</string>
 </resources>

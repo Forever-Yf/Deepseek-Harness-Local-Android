@@ -95,37 +95,16 @@ check(
     writers.get("AppearanceActivity.kt", 0) >= 1,
     "ThemePref.set() not found",
 )
+# 引导 v3 去掉了主题页：主题跟随系统默认，只在外观设置里改，引导不再写这项偏好。
 check(
-    "writer: onboarding writes the preference",
-    writers.get("OnboardingActivity.kt", 0) >= 1,
-    "ThemePref.set() not found",
+    "writer: onboarding leaves the theme to its default",
+    writers.get("OnboardingActivity.kt", 0) == 0,
+    "onboarding still writes ThemePref",
 )
 
 # ---------------------------------------------------------------- onboarding
 onboarding = kt("OnboardingActivity.kt")
 check("onboarding: applies the theme (extends ThemedActivity)", "ThemedActivity()" in onboarding)
-# v1.5.x：引导页改成分步向导后，选项卡片由代码按列表生成（语言 5 种、配色 5 种写进
-# XML 就是 10 段重复结构，且切语言后文案要跟着变）。所以这里守卫的是**意图**：
-# 三种主题都提供、都绑定了点击、有选中态、选择能跨 recreate 保留 —— 而不是具体的
-# cardThemeDark/txtThemeDark 这类 id。
-for mode in ("DARK", "LIGHT", "SYSTEM"):
-    check(
-        "onboarding: theme option %s is offered" % mode,
-        ("ThemeMode." + mode) in onboarding,
-    )
-check(
-    "onboarding: theme options are bound to a click handler",
-    "ThemePref.set(this, mode)" in onboarding and "recreate()" in onboarding,
-)
-check(
-    "onboarding: selection survives recreate (onSaveInstanceState)",
-    "KEY_THEME" in onboarding and "putString(KEY_THEME" in onboarding,
-)
-check(
-    "onboarding: selected card is highlighted",
-    "refreshSelection" in onboarding and "setTextColor" in onboarding,
-)
-
 # ------------------------------------------------------------------ settings
 settings = kt("SettingsActivity.kt")
 check("settings: applies the theme (extends ThemedActivity)", "ThemedActivity()" in settings)
@@ -184,7 +163,13 @@ for name in ("activity_settings.xml", "activity_plugin_store.xml"):
 
 day = set(re.findall(r'<color name="([^"]+)"', read(os.path.join(RES, "values", "colors.xml"))))
 night = set(re.findall(r'<color name="([^"]+)"', read(os.path.join(RES, "values-night", "colors.xml"))))
-check("palette: values-night defines every day colour", not (day - night), "missing " + ", ".join(sorted(day - night)))
+# Terminal emulators use the same dark canvas in both themes. Limit the
+# exception to these shared tokens, so a new unpaired colour still fails.
+terminal = {"term_bg", "term_bar", "term_divider", "term_fg", "term_fg_dim",
+            "term_fg_muted", "term_key_bg", "term_key_pressed", "term_key_locked"}
+check("palette: fixed terminal colours are shared across modes", terminal <= day and not (terminal & night))
+missing = day - night - terminal
+check("palette: values-night defines every themeable colour", not missing, "missing " + ", ".join(sorted(missing)))
 check("palette: accent/text tokens exist in both", {"accent", "text_primary", "text_secondary", "divider", "bg"} <= (day & night))
 
 # ------------------------------------------------------------------- labels

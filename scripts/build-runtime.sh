@@ -16,6 +16,9 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 ABI=""
 OUT=""
 CHECK=""
+# 0.3.0-rc.1 起 engines 要求 node ^24.22.3 || >=26.13.1（0.2.x 只要 >=24.9.0）。
+# Termux 现役 nodejs-lts 24.23.0 满足；换更旧的 Termux 镜像前先核这一条，
+# 否则 npm install 会在 engines 处报错、或运行时行为不一致。
 DSH_VERSION="${DSH_VERSION:-0.3.0-rc.4}"
 
 usage() {
@@ -59,6 +62,10 @@ verify_zip() {
   done
   test -x "$tmp/bin/pnpm" || { echo "错误：缺少 bin/pnpm" >&2; return 1; }
   test -x "$tmp/bin/curl" || { echo "错误：缺少 bin/curl" >&2; return 1; }
+  # 垫片必须与唯一真源逐字节一致（2026-11-28 用户反馈 657df09de6bf：
+  # 内联副本漂移导致修好的 curl 一版都没发出去。只查存在性/关键字挡不住它）。
+  cmp -s "$tmp/bin/curl" "$SCRIPT_DIR/shims/curl" \
+    || { echo "错误：bin/curl 与 scripts/shims/curl 不一致" >&2; return 1; }
   test -e "$tmp/usr/bin/.keep" || { echo "错误：usr/bin 丢失" >&2; return 1; }
 
   local na
@@ -109,13 +116,111 @@ poly = text("lib/node_modules/@deepseek-ai/dsh-web-frontend/dist/index.html")
 # 现在只认稳定前缀 + 与版本无关的能力标记，并接受任意 vN。
 import re as _re
 m = _re.search(r"legacy-webview polyfill v(\d+)", poly)
-need = ["throwIfAborted", "AbortSignal.any", "Promise.withResolvers"]
-if m is None or any(n not in poly for n in need):
+# 断言**定义动作**而不是名字：polyfill 顶部的版本注释里也写着这些 API 名
+# （"v5: + URL.canParse …"），只判 in poly 会把「定义被删掉、注释还在」判成绿
+# —— 2026-12-07 的负向对照就是这么假绿过一次。
+core = [
+    "def(AbortSignal.prototype, 'throwIfAborted'",
+    "def(AbortSignal, 'any'",
+    "def(Promise, 'withResolvers'",
+]
+if m is None or any(n not in poly for n in core):
     raise SystemExit(
         "runtime lacks WebView polyfill"
         + (f" (found {m.group(0)!r} but missing capability markers)" if m else " (no polyfill marker at all)")
     )
+
+# [capability-coverage] 能力需求跟着**前端真实用到的 API** 走，而不是写死一份清单。
+#
+# 为什么：issue #129 的现场是「polyfill 补过 URL.canParse，但三个校验点只认
+# throwIfAborted / AbortSignal.any / Promise.withResolvers」——于是 polyfill
+# 退回到不含 canParse 的旧版时，构建**全绿**，产出的包在 WebView 114 上必崩。
+# 反过来把 canParse 无条件写进清单同样有害：x86_64 的滚动运行时前端从没用过
+# canParse（实测 0 处），v4 补丁配它是**正确产物**，无条件要求会把它判红。
+#
+# 所以判据是条件式：前端 dist/assets 里出现某个 API → 才要求 polyfill 覆盖它。
+_FE = "lib/node_modules/@deepseek-ai/dsh-web-frontend/dist/assets/"
+try:
+    _frontend_assets = [n for n in z.namelist() if n.startswith(_FE) and n.endswith(".js")]
+except Exception:
+    _frontend_assets = []
+frontendText = "".join(text(n) for n in _frontend_assets)
+
+# 只列「polyfill 真会按名字定义」的 API：左边是前端源码里的用法，右边是
+# polyfill 文本里必须出现的定义痕迹（def(...) / globalThis.X = ...）。
+# 每条都断言**定义动作**（def(...) / globalThis.X = ...），不是「名字出现过」：
+# polyfill 顶部的版本注释里也写着 URL.canParse，只判名字会把「定义被删、注释还在」判绿。
+CASES = [
+    ("URL.canParse", "def(URL, 'canParse'"),
+    ("URL.parse", "def(URL, 'parse'"),
+    ("Promise.withResolvers", "def(Promise, 'withResolvers'"),
+    ("AbortSignal.any", "def(AbortSignal, 'any'"),
+    ("AbortSignal.prototype.throwIfAborted", "def(AbortSignal.prototype, 'throwIfAborted'"),
+    ("structuredClone", "globalThis.structuredClone ="),
+    ("Object.hasOwn", "def(Object, 'hasOwn'"),
+    ("Object.groupBy", "def(Object, 'groupBy'"),
+    ("Array.fromAsync", "def(Array, 'fromAsync'"),
+    ("String.prototype.replaceAll", "def(String.prototype, 'replaceAll'"),
+    ("Array.prototype.at", "def(Array.prototype, 'at'"),
+    ("Array.prototype.findLast", "def(Array.prototype, 'findLast'"),
+]
+required = [api for api, _ in CASES if api in frontendText]
+missing = [api for api, mark in CASES if api in frontendText and mark not in poly]
+if missing:
+    raise SystemExit(
+        "runtime polyfill misses API(s) the frontend actually uses: "
+        + ", ".join(missing)
+        + f" ({m.group(0)}) - bump scripts/patch-webview-polyfill.py"
+    )
 print(f"verify: webview polyfill v{m.group(1)}")
+print("verify: [capability-coverage] frontend assets=%d, required APIs=%d, all covered"
+      % (len(_frontend_assets), len(required)))
+
+# 2026-12-07（反馈 80fd70d6a5c9 冷启白屏）两条补丁的产物断言。
+#
+# 为什么断言放在 verify 而不是只靠 collect 里那两行：collect 的补丁调用是
+# "跑一次脚本"，删掉那两行、或把它们挪出 python3 分支，构建仍会全绿，
+# 而静默退化的代价是「白屏没修」直接发出去。这里在**最终产物**里查标记，
+# 属于「补丁真的进了包」这一层。
+#
+# 只认稳定标记，不认具体写法：两个补丁的替换文本以后可能变，但标记是契约。
+fs = text("lib/node_modules/@deepseek-ai/dsh-host-frontend-static/lib/index.js")
+if "no-store" not in fs:
+    raise SystemExit(
+        "runtime lacks frontend-static no-store patch (冷启首屏白屏未修): "
+        "run scripts/patch-frontend-static-no-store.py against the runtime",
+    )
+cm = text("lib/node_modules/@deepseek-ai/dsh-client-modules/lib/index.js")
+if "[diagnostics: script tags: " not in cm:
+    raise SystemExit(
+        "runtime lacks client-modules diagnostics patch: "
+        "run scripts/patch-client-modules-diagnostics.py against the runtime",
+    )
+# 2026-12-14（issue #108 第二项）：上下文超限时的可操作提示。
+ui = text("lib/node_modules/@deepseek-ai/dsh-client-ui-chat/lib/client.js")
+if "message.failure.contextWindowExceeded" not in ui:
+    raise SystemExit(
+        "runtime lacks ui-chat context-window copy patch (issue #108 第二项未修): "
+        "run scripts/patch-ui-chat-context-window-copy.py against the runtime",
+    )
+if "CONTEXT_WINDOW_EXCEEDED" not in ui:
+    raise SystemExit(
+        "runtime lacks the CONTEXT_WINDOW_EXCEEDED branch in failureMessage: "
+        "run scripts/patch-ui-chat-context-window-copy.py against the runtime",
+    )
+# issue #142：WebView 误报 offline 后必须能自愈（pageshow/visibilitychange 对账 + park 超时）。
+cb = text("lib/node_modules/@deepseek-ai/dsh-client-connection/lib/client.browser.js")
+if "pageshow" not in cb or "netReconcile" not in cb:
+    raise SystemExit(
+        "runtime lacks client-connection network recover patch (issue #142): "
+        "run scripts/patch-client-connection-network-recover.py against the runtime",
+    )
+if "waitForAbort(retryDelay.signal)" in cb and "Promise.race" not in cb:
+    raise SystemExit(
+        "runtime lacks the park timeout (issue #142): "
+        "run scripts/patch-client-connection-network-recover.py against the runtime",
+    )
+print("verify: frontend-static no-store + client-modules diagnostics + ui-chat context copy + connection network recover")
 PY
 
   # [sharp] android-* 分支 break 之后走的是 require("@img/sharp-wasm32/sharp.node")。

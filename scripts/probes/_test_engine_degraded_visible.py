@@ -169,9 +169,10 @@ def main():
         ok("degraded.affected.size" in b and "degraded_plugins_body" in b
            and "missingServices.ifEmpty { failedEntries }" in sup,
            "[C5b] plugin-only failures do not report zero missing capabilities")
-        ok("MaintenanceActivity" in b,
+        ok(".positive(R.string.degraded_open_maintenance)" in b and
+           'startActivity(NativeChatActivity.settingsIntent(this, "diagnostics"))' in b,
            "[C6] offers a way to act on it (maintenance center)")
-        ok("AlertDialog" in b,
+        ok("DshDialog(this)" in b and ".message(" in b and "degraded_body" in b and ".show()" in b,
            "[C7] explains what is wrong, not just a status word")
     ok("lastDegradedKey" in main,
        "[C8] the dedup key is a field (survives recomposition)")

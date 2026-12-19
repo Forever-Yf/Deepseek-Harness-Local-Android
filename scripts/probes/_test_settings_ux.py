@@ -278,7 +278,13 @@ for name, text in (("activity_settings.xml", layout), ("activity_maintenance.xml
 
 day = set(re.findall(r'<color name="([^"]+)"', read(os.path.join(RES, "values", "colors.xml"))))
 night = set(re.findall(r'<color name="([^"]+)"', read(os.path.join(RES, "values-night", "colors.xml"))))
-check("palette: values-night defines every day colour", not (day - night), "missing " + ", ".join(sorted(day - night)))
+# Terminal emulators use the same dark canvas in both themes. Limit the
+# exception to these shared tokens, so a new unpaired colour still fails.
+terminal = {"term_bg", "term_bar", "term_divider", "term_fg", "term_fg_dim",
+            "term_fg_muted", "term_key_bg", "term_key_pressed", "term_key_locked"}
+check("palette: fixed terminal colours are shared across modes", terminal <= day and not (terminal & night))
+missing = day - night - terminal
+check("palette: values-night defines every themeable colour", not missing, "missing " + ", ".join(sorted(missing)))
 check("palette: soft status tokens in both", {"success_soft", "warning_soft", "danger_soft"} <= (day & night))
 
 # ------------------------------------------------------- 6. i18n

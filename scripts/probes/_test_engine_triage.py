@@ -216,7 +216,9 @@ def main():
     ok("REINSTALL_RUNTIME" in dialog and "failure_reinstall_hint" in dialog,
        "[E2] REINSTALL_RUNTIME shows a hint instead of pretending to run")
     # 凭据只跳转，绝不自己改文件
-    ok("OPEN_CREDENTIALS" in dialog and "SettingsActivity" in dialog,
+    credentials = dialog.partition("if (fix.kind == EngineTriage.Fix.Kind.OPEN_CREDENTIALS) {")[2].partition("return")[0]
+    ok("activity.startActivity(" in credentials and
+       'NativeChatActivity.settingsIntent(activity, "models")' in credentials,
        "[E3] OPEN_CREDENTIALS only navigates to settings")
     ok("writeText" not in dialog and "credentials.yaml" not in dialog,
        "[E4] dialog never writes credential files itself")

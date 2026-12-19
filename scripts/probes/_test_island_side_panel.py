@@ -111,7 +111,11 @@ check('panel: installed plugins come from PluginCenter.installedVersions',
 check('panel: empty state text when no plugins',
       'R.string.island_side_no_plugins' in panel)
 check('panel: plugin count footer', 'R.string.island_side_plugin_count' in panel)
-check('panel: extension center row', 'ExtensionStoreActivity::class.java' in panel)
+check('panel: extension center row opens the native extension page',
+      re.search(r'R\.string\.setting_ext\)\)\s*\{\s*act\.startActivity\('
+                r'NativeChatActivity\.settingsIntent\(act, "extensions"\)\)', panel)
+      and 'SettingsDestination.extensions => const ExtensionSettingsPage()' in
+      read('flutter_ui/lib/src/ui/settings/settings_home.dart'))
 check('panel: settings row', 'SettingsActivity::class.java' in panel)
 check('panel: scrollable when content exceeds 70% height',
       'ScrollView(act)' in panel)

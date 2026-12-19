@@ -95,7 +95,9 @@ def verify_bpf(program, numbers, audit):
         assert bpf_result(program, numbers['getpgrp'], audit) == TRAP
     for name in ('openat', 'newfstatat', 'unlinkat', 'statx'):
         assert bpf_result(program, numbers[name], audit, args=(-100, 0, 0, 0, 0, 0)) == TRAP, name
-        assert bpf_result(program, numbers[name], audit, args=(7, 0, 0, 0, 0, 0)) == ALLOW, name
+        # The new dirfd fast path runs inside the loader. Relative lookups
+        # must also enter its path translator, even for a non-default fd.
+        assert bpf_result(program, numbers[name], audit, args=(7, 0, 0, 0, 0, 0)) == TRAP, name
     for flags, child_stack, expected in ((0, 0, ALLOW), (0x100, 0, ALLOW),
                                          (0x4100, 0, TRAP), (0x4100, 4096, ALLOW),
                                          (0x4100, 1 << 32, ALLOW)):
@@ -158,16 +160,19 @@ def main():
             abi = 'arm64-v8a' if arch == 'aarch64' else arch
             binary = ROOT / 'app/src/main/jniLibs' / abi / 'libdsh_alpine.so'
             ok(encoded in binary.read_bytes(), arch + ' binary contains the exact encoded filter')
-            # Recreate the old JEQ without the JA trampoline, including C's u8 narrowing.
-            old = list(program[:5]) + list(program[6:])
-            old[4] = (0x15, (len(old) - 7) & 255, 0, 0x20)
-            detected = False
-            try:
-                verify_bpf(old, numbers, audit)
-            except AssertionError:
-                detected = True
-            ok(detected if arch == 'x86_64' else not detected,
-               arch + ' old jump reproduces the x86 overflow boundary')
+            # The current loader test is in the epilogue. Check both the live
+            # short jump and the historical long-jump boundary without deleting
+            # the first two search-tree instructions from the new layout.
+            assert program[-4:] == [(0x20, 0, 0, 12), (0x15, 1, 0, 0x20),
+                                    (0x06, 0, 0, TRAP), (0x06, 0, 0, ALLOW)]
+            assert program[3] == (0x20, 0, 0, 0)
+            distance = len(program) - 4
+            narrowed = struct.unpack('<B', struct.pack('<I', distance)[:1])[0]
+            ok((narrowed != distance) == (arch == 'x86_64'),
+               arch + ' historical conditional jump width boundary')
+            ok(all(bpf_result(program, numbers[name], audit) == TRAP
+                   for name in gen.DIRFD if name in numbers),
+               arch + ' every dirfd operation reaches the path translator')
         except (AssertionError, KeyError, ValueError, struct.error) as error:
             ok(False, arch + ' BPF validation: ' + str(error))
     cfg = (ENGINE / 'EngineConfig.kt').read_text(encoding='utf-8')

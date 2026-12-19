@@ -74,6 +74,8 @@ class BackupActivity : ThemedActivity() {
         findViewById<LinearLayout>(R.id.rowConfigFiles).setOnClickListener {
             showConfigFilePicker()
         }
+        // 还没有配置文件（引擎没启动过）：行先显示为不可用态，点了弹窗说明原因
+        SettingUi.setRowAvailable(findViewById(R.id.rowConfigFiles), configCandidates().isNotEmpty())
 
         // —— 官方 chat 导出包导入（v1.6.0-beta.17）：开关 + 重启提示 ——
         // 这个开关只决定引擎启动时是否多挂一层 patch（见 ChatImportLayer），
@@ -180,22 +182,31 @@ class BackupActivity : ThemedActivity() {
      * 保留这两个「结构文件」是因为它们出问题时正好需要手改，且改坏了不涉及
      * AI 行为约定（workspace.json 只是目录登记，package.json 是插件清单）。
      */
-    private fun showConfigFilePicker() {
+    /** 能打开的配置文件（引擎至少启动过一次才会生成）。 */
+    private fun configCandidates(): List<Triple<String, java.io.File, String>> {
         val home = app.dsh.mobile.engine.EngineConfig.dshHome(this)
-        val candidates: List<Triple<String, java.io.File, String>> = listOf(
+        return listOf(
             Triple("workspace.json", java.io.File(home, "storages/workspace.json"), "Workspace registry"),
             Triple("profile package.json", java.io.File(home, "profiles/web/package.json"), "Installed plugin list"),
         ).filter { it.second.isFile }
+    }
+
+    private fun showConfigFilePicker() {
+        val candidates = configCandidates()
 
         if (candidates.isEmpty()) {
-            android.widget.Toast.makeText(this, R.string.config_files_none, android.widget.Toast.LENGTH_SHORT).show()
+            app.dsh.mobile.ui.DshDialog(this)
+                .icon(R.drawable.ic_note)
+                .title(R.string.setting_config_files)
+                .message(R.string.config_files_none)
+                .positive(android.R.string.ok)
+                .show()
             return
         }
-        val labels = candidates.map { it.first + "\n" + it.third }.toTypedArray()
-        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.setting_config_files)
-            .setItems(labels) { d, which ->
-                d.dismiss()
+        val labels: List<CharSequence> = candidates.map { it.first + " · " + it.third }
+        app.dsh.mobile.ui.DshDialog(this)
+            .title(R.string.setting_config_files)
+            .choices(labels, -1) { which ->
                 val f = candidates[which].second
                 runCatching {
                     startActivity(
@@ -209,7 +220,7 @@ class BackupActivity : ThemedActivity() {
                     ).show()
                 }
             }
-            .setNegativeButton(android.R.string.cancel, null)
+            .negative(android.R.string.cancel)
             .show()
     }
 
@@ -259,17 +270,19 @@ class BackupActivity : ThemedActivity() {
                 importing = false
                 result.onSuccess { s ->
                     val restored = s.sessionFiles + s.workspaceFiles
-                    val skipped = if (s.skipped.isEmpty()) "" else
-                        "\n" + getString(R.string.import_skipped, s.skipped.size)
+                    val details = buildString {
+                        if (s.preferenceCount > 0) append("\n").append(getString(R.string.import_preferences_done, s.preferenceCount))
+                        if (s.skipped.isNotEmpty()) append("\n").append(getString(R.string.import_skipped, s.skipped.size))
+                    }
                     importSub?.text = getString(
                         R.string.import_done, s.sessionFiles, s.workspaceFiles, s.overwritten,
-                    ) + skipped
+                    ) + details
                     if (restored > 0 || s.registryChanged) {
                         val body = if (restored == 0) getString(R.string.import_registry_changed)
                             else getString(R.string.import_done_body, restored)
                         com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
                             .setTitle(R.string.import_done_title)
-                            .setMessage(body + skipped)
+                            .setMessage(body + details)
                             .setPositiveButton(R.string.import_done_restart) { _, _ ->
                                 (application as DshApp).supervisor.restart()
                             }

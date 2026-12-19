@@ -171,7 +171,8 @@ ok(
 )
 
 # ---------- D. flusher 排位：--require 必须在入口 JS 之前 ----------
-spawn_body = fn_body(proc, "fun spawn(")
+from _kstrip import strip_comments
+spawn_body = fn_body(strip_comments(proc), "fun spawn(", max_len=16000)
 ok(len(spawn_body) > 1000, "D1 spawn 函数体可定位（%d 字符）" % len(spawn_body))
 i_extra = spawn_body.find("addAll(extraFlags)")
 i_entry = spawn_body.find("add(entryJs.absolutePath)")
