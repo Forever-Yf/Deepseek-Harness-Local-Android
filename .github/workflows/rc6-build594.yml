@@ -1,0 +1,100 @@
+name: Publish rc.6 build 594
+on:
+  push:
+    branches: [release/rc6-build594]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-rc6-build594
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.event.head_commit.message == 'release: v1.7.0-rc.6 build 594'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      SOURCE: '7eaf099e9ca8097ad6b6d46cd88cff33793a126c'
+      TAG: v1.7.0-rc.6
+      BUILD_RUN: '50504029055'
+      TEST_RUN: '50506150475'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify tested source, branch checks and unchanged rc.6 tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          git diff --exit-code "$SOURCE" HEAD -- app flutter_ui scripts
+          test "$(gh api "$repo/git/ref/tags/$TAG" --jq .object.sha)" = 81b78ac3732f9e6266e1bcd7c1777f03b90f6db6
+          test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$SOURCE"
+          gh api "$repo/actions/runs/$BUILD_RUN" | jq -e --arg sha "$SOURCE" '
+            .head_sha==$sha and .event=="push" and .conclusion=="success"
+            and .head_branch=="integrate/rc6-build594" and .path==".github/workflows/android-build.yml"'
+          gh api -X GET "$repo/actions/runs" -f head_sha="$SOURCE" -f branch=integrate/rc6-build594 -f event=push | jq -e '
+            [.workflow_runs[] | select(.conclusion=="success") | .name] as $ok |
+            (["i18n-check","probe-assertions"] - $ok) == []'
+          gh api "$repo/actions/runs/$BUILD_RUN/jobs?per_page=100" | jq -e '
+            [.jobs[] | select(.conclusion=="success") | .name] as $ok |
+            (["verify-startup (fresh)", "verify-startup (upgrade)", "jvm-behaviour",
+              "build-apk (aarch64, arm64-v8a, full)", "build-apk (x86_64, x86_64, full)"] - $ok) == []'
+          test_sha=$(gh api "$repo/actions/runs/$TEST_RUN" | jq -er '
+            select(.head_branch=="test/rc6-594-restore" and .event=="push" and .conclusion=="success"
+              and .name=="Build 594 backup and upgrade") | .head_sha')
+          test_tree=$(gh api "$repo/git/commits/$test_sha" --jq .tree.sha)
+          gh api "$repo/git/trees/$test_tree" > qa-tree.json
+          for dir in app flutter_ui scripts; do
+            test "$(git rev-parse "$SOURCE:$dir")" = "$(jq -er --arg dir "$dir" '.tree[] | select(.path==$dir and .type=="tree") | .sha' qa-tree.json)"
+          done
+          gh api "$repo/actions/runs/$TEST_RUN/jobs?per_page=100" | jq -e '
+            [.jobs[] | select(.conclusion=="success") | .name] as $ok |
+            (["roundtrip (upgrade)", "roundtrip (messages)", "roundtrip (merge)"] - $ok) == []'
+      - name: Verify the tested ARM64 full installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/actions/runs/$BUILD_RUN/artifacts?per_page=100" | jq -e --arg sha "$SOURCE" --arg run "$BUILD_RUN" '
+            [.artifacts[] | select(.name=="dsh-android-apk-arm64-v8a-full" and .expired==false and
+              .workflow_run.head_sha==$sha and (.workflow_run.id|tostring)==$run)] |
+            select(length==1) | .[0]' > artifact.json
+          digest=$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$")) | sub("^sha256:";"")' artifact.json)
+          gh api "$repo/actions/artifacts/$(jq -er .id artifact.json)/zip" > candidate.zip
+          echo "$digest  candidate.zip" | sha256sum -c -
+          mkdir apk
+          file="apk/dsh-android-$TAG-build594-arm64-v8a-release.apk"
+          unzip -p candidate.zip '*-arm64-v8a-v1.7.0-rc.6-release.apk' > "$file"
+          unzip -p candidate.zip 'meta-arm64-v8a-full.json' > apk/meta-arm64-v8a-full.json
+          tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
+          "$tools/apksigner" verify --print-certs "$file" > cert.txt
+          grep -F 'certificate SHA-256 digest: 0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443' cert.txt
+          "$tools/aapt" dump badging "$file" > info.txt
+          grep -F "package: name='app.dsh.mobile' versionCode='594' versionName='1.7.0-rc.6'" info.txt
+          python3 scripts/verify-apk-assets.py "$file" --expect-abi arm64-v8a --expect-package full
+          sha=12e44bce58d4d50f9164354a4d52941cfc485562c6ff3628db4d7c689f498a10
+          test "$(unzip -p "$file" assets/runtime.zip | sha256sum | cut -d' ' -f1)" = "$sha"
+          jq -e --arg sha "$sha" '.versionCode==594 and .abi=="arm64-v8a" and .package=="full" and
+            .runtimeSha256==$sha and .runtimeVersion=="2026.12.19-35df6e69"' apk/meta-arm64-v8a-full.json
+          sha256sum "$file"
+      - name: Sign and verify the new APK index with the existing release key
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+        run: |
+          bash scripts/publish-update-index.sh --channel stable --tag "$TAG" \
+            --apk-dir apk --out-dir release --notes-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
+      - name: Publish build 594 while retaining previous builds and signed indexes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/publish-rc6-build594.py
