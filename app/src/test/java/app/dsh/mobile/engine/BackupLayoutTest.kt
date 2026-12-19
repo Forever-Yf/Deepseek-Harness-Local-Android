@@ -8,6 +8,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -41,6 +42,29 @@ class BackupLayoutTest {
 
     private fun export(dirs: BackupLayout): File = tmp.newFile().also { file ->
         file.outputStream().use { DataExport.exportTo(dirs, it, "test", "test") }
+    }
+
+    @Test fun registryReplacedAfterScanIsExportedAsACompleteFile() {
+        val dirs = layout()
+        val initial = """{"global":{"workspaceIds":[]},"tables":{"workspaces":{}}}"""
+        val updated = """{"global":{"workspaceIds":[],"initialized":true},"tables":{"workspaces":{}}}"""
+        val file = dirs.registry.put(initial)
+        val zip = tmp.newFile()
+        zip.outputStream().use {
+            DataExport.exportTo(dirs, it, "test", "test", onProgress = { done, _ ->
+                if (done == 0) {
+                    val next = file.resolveSibling("new.json").put(updated)
+                    Files.move(next.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING)
+                }
+            })
+        }
+        ZipFile(zip).use { z ->
+            val stored = z.getInputStream(z.getEntry(BackupLayout.REGISTRY)).bufferedReader().use { it.readText() }
+            assertEquals(updated, stored)
+        }
+        assertTrue(file.delete())
+        assertTrue(DataExport.importFrom(dirs, zip).registryChanged)
     }
 
     @Test fun externalRootsRoundTripWithoutOverwritingLocalFiles() {

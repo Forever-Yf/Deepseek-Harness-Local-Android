@@ -236,6 +236,12 @@ class BackupActivity : ThemedActivity() {
         if (resultCode == RESULT_OK && uri != null) runExport(uri)
     }
 
+    // One attachment may occupy several files in the engine's content store.
+    private fun extraFileCounts(attachmentFiles: Int, titleFiles: Int) = buildString {
+        if (attachmentFiles > 0) append("\n").append(getString(R.string.backup_attachment_files, attachmentFiles))
+        if (titleFiles > 0) append("\n").append(getString(R.string.backup_title_files, titleFiles))
+    }
+
     /**
      * 后台导入（v1.4.29，issue #31）。合并式：不覆盖现有文件，只补缺失的。
      *
@@ -269,8 +275,9 @@ class BackupActivity : ThemedActivity() {
             runOnUiThread {
                 importing = false
                 result.onSuccess { s ->
-                    val restored = s.sessionFiles + s.workspaceFiles
+                    val restored = s.sessionFiles + s.workspaceFiles + s.attachmentFiles + s.titleFiles
                     val details = buildString {
+                        append(extraFileCounts(s.attachmentFiles, s.titleFiles))
                         if (s.preferenceCount > 0) append("\n").append(getString(R.string.import_preferences_done, s.preferenceCount))
                         if (s.skipped.isNotEmpty()) append("\n").append(getString(R.string.import_skipped, s.skipped.size))
                     }
@@ -312,16 +319,12 @@ class BackupActivity : ThemedActivity() {
         Thread({
             var lastShown = 0L
             val result = runCatching {
-                val out = contentResolver.openOutputStream(uri)
-                    ?: throw java.io.IOException("cannot open $uri")
-                out.use { stream ->
-                    app.dsh.mobile.engine.DataExport.export(this, stream) { done, total ->
-                        // 节流：最多每 200ms 刷新一次文字，最后一个文件必刷
-                        val now = System.currentTimeMillis()
-                        if (done == total || now - lastShown >= 200) {
-                            lastShown = now
-                            runOnUiThread { exportSub?.text = getString(R.string.export_progress, done, total) }
-                        }
+                app.dsh.mobile.engine.DataExport.exportDocument(this, uri) { done, total ->
+                    // 节流：最多每 200ms 刷新一次文字，最后一个文件必刷
+                    val now = System.currentTimeMillis()
+                    if (done == total || now - lastShown >= 200) {
+                        lastShown = now
+                        runOnUiThread { exportSub?.text = getString(R.string.export_progress, done, total) }
                     }
                 }
             }
@@ -331,7 +334,8 @@ class BackupActivity : ThemedActivity() {
             runOnUiThread {
                 exporting = false
                 result.onSuccess { s ->
-                    val done = getString(R.string.export_done, s.sessionFiles, s.workspaceFiles)
+                    val done = getString(R.string.export_done, s.sessionFiles, s.workspaceFiles) +
+                        extraFileCounts(s.attachmentFiles, s.titleFiles)
                     exportSub?.text = done
                     val msg = buildString {
                         append(done).append("\n\n").append(getString(R.string.export_no_creds))
