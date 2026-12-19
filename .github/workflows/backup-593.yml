@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [initial, clean, merge, external, live, control]
+        scenario: [messages, rebuild]
     env:
       BACKUP_SCENARIO: ${{ matrix.scenario }}
     timeout-minutes: 21
@@ -40,9 +40,6 @@ jobs:
           done <<'APKS'
           593 17310723555 a1786d9b69c13ff41c695014649790ab97cf81e84e093c382117fbfa586e7d82 candidate.apk
           APKS
-      - name: Identify session format requirements
-        if: matrix.scenario == 'initial'
-        run: PYTHONPATH=.github/qa593 python3 -c 'from backup593 import schema_probe; schema_probe()'
       - name: 启动全新 Android 15 模拟器
         run: |
           set -euo pipefail

@@ -8,7 +8,7 @@ from shlex import quote as q
 import re
 import subprocess as sp
 SCENARIO = os.environ['BACKUP_SCENARIO']
-MERGE = SCENARIO in ('merge','live')
+MERGE = SCENARIO in ('merge','live','rebuild')
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -165,7 +165,7 @@ def stage(root):
     print('Session root',session_dir)
     if SCENARIO=='external':
         assert session_dir==EXTERNAL+'/sessions', 'Expected the app to make the managed link itself'
-    expected=seed593.build(root,HOME,WS,template=None if SCENARIO=='before' else real_template())
+    expected=seed593.build(root,HOME,WS,omit_second_title=SCENARIO=='rebuild',template=None if SCENARIO=='before' else real_template())
     stage_private(root,uid)
     pref = ET.fromstring(read(PREF)) if exists(PREF) else ET.Element('map')
     for node in list(pref):
@@ -245,6 +245,35 @@ def verify_titles_ui(expected):
     assert any('多帧日志' in label(n) for n in ns), ('archive session missing',screen(ns))
     print('PASS restored multi-frame title in Flutter archive view')
 
+
+def verify_messages():
+    # Start on the archive tab. Opening a log can append new events, so this
+    # deliberately follows the byte-for-byte checks with both logs still closed.
+    def open_and_check(row, words):
+        ns=nodes()
+        btn=find(ns,lambda n: row in label(n))
+        assert btn is not None,('missing row',row,screen(ns))
+        hit(btn)
+        for _ in range(6):
+            ns=nodes()
+            text=' '.join(label(n) for n in ns)
+            if all(w in text for w in words):
+                print('PASS Flutter rendered user text and expected attachment labels for',row)
+                return ns
+        print('Testing synthetic fixtures only', screen(ns))
+        raise AssertionError(('unrendered chat elements',row,[w for w in words if w not in text]))
+    ns=open_and_check('多帧日志',['593-B','保留中文'])
+    btn=find(ns,lambda n: 'open session drawer' in label(n).lower() or '打开会话抽屉' in label(n))
+    if btn is not None:
+        hit(btn)
+    else:
+        adb('shell','input','swipe',1,700,540,700,340)
+    ns=nodes()
+    if not any('图文附件' in label(n) for n in ns):
+        print('Reopened drawer',screen(ns))
+        toggle=find(ns,lambda n: any(x in label(n) for x in ('返回会话','返回列表','查看全部','未归档','返回','全部会话','所有会话','当前会话','显示会话','活跃','取消归档视图')))
+        if toggle is not None:hit(toggle)
+    open_and_check('图文附件',['正文一','593-A','图593.png','记录 593.txt'])
 
 def check_damaged(backup, raw, expected):
     from io import BytesIO
@@ -460,6 +489,9 @@ def main():
         assert manifest['schemaVersion']==2
         assert len(set(z.namelist()))==len(z.namelist())
         seed593.verify(expected, z.read, archive=True)
+        if SCENARIO=='rebuild':
+            assert expected['sessions'][1]['cache'] not in z.namelist()
+            print('PASS intentionally absent archive cache in ZIP')
         assert z.read('workspaces/deepseek-harness/default-workspace/QA593/notes 593.txt')==WORKDATA
         assert z.read('workspaces/deepseek-harness/default-workspace/QA593/nested/sample.bin')==BIN
         assert json.loads(z.read('app-preferences.json'))['native_chat_ui']['mode']=='dark'
@@ -492,6 +524,10 @@ def main():
         active_import(backup,expected)
     else:
         import_zip(backup)
+    if SCENARIO=='rebuild':
+        for _ in range(10):
+            if exists(HOME+'/'+expected['sessions'][1]['cache']): break
+            time.sleep(1)
     verify_disk(expected, WORKDATA)
     print('PASS restore',SCENARIO)
     local='本地新增内容，不允许被覆盖'.encode()
@@ -508,6 +544,7 @@ def main():
     verify_titles_ui(expected)
     verify_disk(expected,local)
     print('PASS cold engine startup, workspace registry and all samples still present')
+    if SCENARIO=='messages': verify_messages()
     print('ALL BACKUP 593 CHECKS PASSED')
 
 if __name__=='__main__':
