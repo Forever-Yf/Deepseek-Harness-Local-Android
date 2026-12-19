@@ -82,7 +82,7 @@ def build(root: Path, home: str, workspace: str, *, omit_second_title=False, tem
                 event.update(seq=pos,time=created+pos+1)
         endseq=lines[-1]['seq']
         prompt=next(line['time'] for line in lines if line['type']=='user/message')
-        raw = b"".join(frame(encode(x)) for x in lines) if i else frame(b"".join(map(encode,lines)))
+        raw = b"".join(frame(encode(x)) for x in lines) if i else frame(encode(lines[0])) + frame(b"".join(map(encode,lines[1:])))
         log = f"sessions/{key(cwd)}/{sid}/session.v4.jsonl.zstd"
         put(log, raw)
         cache = f"storages/session_projcache/sessions/{sid}.json"

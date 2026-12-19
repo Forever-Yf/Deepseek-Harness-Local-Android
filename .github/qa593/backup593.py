@@ -225,7 +225,14 @@ def verify_titles_ui(expected):
         text=' '.join(label(n) for n in ns)
         if '图文附件' in text: break
         if i==3: print('Restored drawer',screen(ns))
-    assert '图文附件' in text, ('pinned session missing in drawer',screen(ns))
+    state('in drawer')
+    if '图文附件' not in text:
+        print('No pinned title',screen(ns))
+        toggle=find(ns,lambda n: '归档' in label(n))
+        if toggle is not None:
+            hit(toggle)
+            print('Archive status',screen(nodes()))
+        raise AssertionError('pinned session missing in drawer')
     print('PASS restored pinned title in Flutter drawer')
     toggle=find(ns,lambda n: re.search(r'归档\s*1\b',label(n)) is not None)
     if toggle is None:
@@ -312,6 +319,7 @@ def active_import(backup,expected):
     else:
         raise AssertionError('no healthy restart')
     time.sleep(4)
+    state('hot restart')
     verify_disk(expected,WORKDATA)
     print('PASS workspace membership, titles and files survived live restore + Restart now')
 
@@ -332,8 +340,10 @@ def describe_original():
     print('Original registry',read(HOME+'/storages/workspace.json').decode('utf8','replace')[:860])
     names=shell("find "+HOME+"/sessions/ -type f -name 'session.v4.jsonl.zstd' | head -1", False)
     if not names.startswith(HOME):return
+    print('Original storage path',names)
     body=read(names)
     proc=sp.run(['zstd','-dcq'],input=body,capture_output=True)
+    print('Engine frames', body.count(bytes.fromhex('28b52ffd')), 'rows',len(proc.stdout.splitlines()))
     for line in proc.stdout.splitlines()[:5]:
         obj=json.loads(line)
         if obj.get('type')=='session':
@@ -368,6 +378,12 @@ def control():
     idle()
     startup.launch((),first=True)
     startup.verify_native_chat()
+    doc=state('app-created session after restart')
+    wsid=original['global']['defaultWorkspaceId']
+    ids=original['tables']['workspaces'][wsid]['sessionIds']
+    assert wsid==doc['global']['defaultWorkspaceId'] and ids and all(doc['tables']['workspaces'][wsid]['sessionIds'].count(sid)==1 for sid in ids)
+    for path,data in logs.items(): assert read(HOME+'/'+path).startswith(data)
+    print('PASS unmodified app-created session membership and original log prefix after restart')
     assert read(WORKFILE)==WORKDATA
     print('PASS unmodified app-created data after restart')
 
@@ -383,7 +399,7 @@ def schema_probe():
             if name not in ['dsh-session-persistence-jsonl','dsh-session-format','dsh-workspace','dsh-session-format-v4','dsh-session-core','dsh-session-storage','dsh-session','dsh-session-registry']: continue
             t=rt.read(k).decode('utf8')
             print('Schema',name)
-            for term in ['agentPreset','pinnedSessionIds','session/title','user/message','inheritedEventCount','filterMissing','sessionIds.filter','invalid session','corrupt session']:
+            for term in ['header frame','first frame','one line','header line','first line','independent frame','candidateMatches(','corrupt session','frame boundary']:
                 matches=list(re.finditer(re.escape(term),t,re.I))
                 print(term,len(matches),[t[max(0,m.start()-80):m.end()+105] for m in matches[:2]] if matches else [])
 
