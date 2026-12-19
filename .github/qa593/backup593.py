@@ -273,11 +273,15 @@ def verify_messages():
     ns=nodes()
     back=find(ns, lambda n: label(n)=='返回会话')
     if back is not None:hit(back)
+    words.append('测试回复完整保留')
     btn=wait_row(row)
     hit(btn)
-    for _ in range(7):
+    for attempt in range(18):
         ns=nodes()
         text=' '.join(label(n) for n in ns)
+        if 'DshRpcException' in text:
+            print('Synthetic conversation error',next(label(n)[:850] for n in ns if 'DshRpcException' in label(n)))
+        if attempt in (1,5,10):print('Synthetic view',[(rid(n),label(n)[:160]) for n in ns if label(n)][:32])
         if all(w in text for w in words):
             print('PASS Flutter rendered user text and all expected labels for',row,words)
             return

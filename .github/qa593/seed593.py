@@ -66,20 +66,31 @@ def build(root: Path, home: str, workspace: str, *, omit_second_title=False, tem
         title = ["置顶 593 · 图文附件", "归档 593 · 多帧日志"][i]
         msg = ["请保留图片和文件，正文一。\n换行 593-A", "归档后的第二条消息 593-B，保留中文和 😊。"][i]
         head = dict(type="session", version=4, id=sid, createdAt=created, cwd=cwd, isSeeded=False, delegationDepth=0)
-        lines = [head,
-            dict(type="turn/start",seq=0,time=created+1,data=dict(turn=1)),
-            dict(type="user/message",seq=1,time=created+2,surfaceOp="append",data=dict(
-                id=f"m593-{i}",role="user",source=dict(kind="user"),
-                content=[dict(type="text",text=msg)] + (refs if i == 0 else []))),
-            dict(type="turn/end",seq=2,time=created+3,data=dict(turn=1,reason=None)),
-            dict(type="session/title",seq=3,time=created+4,data=dict(title=title,messageSeqs=[],source=dict(kind="user")))]
-        if template:
-            real=dict(template[0])
-            real.update(head)
-            metadata=[dict(x) for x in template[1:] if x['type'] in ('permission/preset','sandbox/mode','approval/policy')]
-            lines=[real]+metadata+lines[1:]
-            for pos,event in enumerate(lines[1:]):
-                event.update(seq=pos,time=created+pos+1)
+        # Follow the v4 event order in DSH's synthetic-history benchmark.
+        # A completed turn always carries a structured completion reason.
+        lines = [head] + [dict(x) for x in (template or [])[1:]
+                           if x['type'] in ('permission/preset','sandbox/mode','approval/policy')]
+        if template: lines[0]={**template[0],**head}
+        def append(kind,data,surface=False):
+            seq=len(lines)-1
+            event=dict(type=kind,seq=seq,time=created+1+seq,data=data)
+            if surface: event['surfaceOp']='append'
+            lines.append(event)
+            return seq
+        def mid(n):
+            return f'593fd4c5-af16-47b4-b7dc-6c24dd4e56{i}{n}'
+        step=dict(turn=1,step=1)
+        append('turn/start',dict(turn=1))
+        append('step/start',step)
+        append('system/message',dict(**step,message=dict(id=mid(0),role='system',content=[],source=dict(kind='system-prompt'))),True)
+        user=append('user/message',dict(id=mid(1),role="user",source=dict(kind="user"),
+                    content=[dict(type="text",text=msg)] + (refs if i==0 else [])),True)
+        append('session/title',dict(title=title,messageSeqs=[user],source=dict(kind='fallback')))
+        answer=dict(id=mid(2),role='assistant',source=dict(kind='model',provider='deepseek-official',model='deepseek-v4-flash'),
+                    content=[dict(type='text',text='测试回复完整保留')])
+        append('assistant/message',dict(**step,stream=[],message=answer,usage=dict(inputTokens=31,outputTokens=7)),True)
+        append('step/end',step)
+        append('turn/end',dict(turn=1,reason=dict(kind='completed')))
         endseq=lines[-1]['seq']
         prompt=next(line['time'] for line in lines if line['type']=='user/message')
         raw = b"".join(frame(encode(x)) for x in lines) if i else frame(encode(lines[0])) + frame(b"".join(map(encode,lines[1:])))
