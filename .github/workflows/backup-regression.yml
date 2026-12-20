@@ -1,0 +1,94 @@
+name: Backup regression
+on:
+  push:
+    branches: ['test/backup-regression-18d807ed']
+permissions:
+  contents: read
+jobs:
+  test:
+    name: Backup tests (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: baseline
+            sha: 18d807ed387000d7e5b094f94bdab437be3ac4e3
+          - variant: selection
+            sha: be37a6318a9e2803637673eb264388a820e4b418
+          - variant: limits
+            sha: 1d6939553ac163a9626ee8a043b65b87cb2711df
+          - variant: reliability
+            sha: 276b64518e11cfe6f4cecf109c45523742eeebb7
+          - variant: combined
+            sha: 276b64518e11cfe6f4cecf109c45523742eeebb7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check input commit and assemble combined tree
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          if [ "${{ matrix.variant }}" = combined ]; then
+            git config user.name 'Backup regression'
+            git config user.email 'noreply@localhost'
+            git merge --no-edit be37a6318a9e2803637673eb264388a820e4b418
+            git merge --no-edit 1d6939553ac163a9626ee8a043b65b87cb2711df
+            test "$(git rev-parse HEAD^{tree})" = 6653131a9980f7eb62ae424a8408c00f8ea2995b
+          fi
+          git rev-parse HEAD^{tree}
+          python3 scripts/check-i18n.py
+          python3 scripts/probes/_test_data_import.py
+          python3 scripts/probes/_test_workspace_registry_dedupe.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.24.0"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.0"
+          channel: stable
+          cache: true
+      - name: Prepare Android wrapper
+        working-directory: flutter_ui
+        run: |
+          node --version
+          if [ ! -f .android/include_flutter.groovy ]; then
+            flutter create --template module --project-name dsh_native_chat "$RUNNER_TEMP/module"
+            cp -a "$RUNNER_TEMP/module/.android" .android
+          fi
+          flutter pub get
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.5.0"
+      - name: Flutter maintenance and backup widget tests
+        working-directory: flutter_ui
+        run: flutter test --no-pub --reporter expanded test/maintenance_settings_test.dart
+      - name: All debug unit tests without APK asset packaging
+        if: success() || failure()
+        run: gradle -p . :app:testDebugUnitTest -x :app:prepareRuntimeAssets -Pabi=arm64-v8a -Ppackage=noruntime --stacktrace
+      - name: Summarize JUnit results
+        if: always()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          results = list(Path("app/build/test-results/testDebugUnitTest").glob("TEST*.xml"))
+          assert results, 'No Gradle test results'
+          totals = dict(tests=0,failures=0,errors=0,skipped=0)
+          for file in sorted(results):
+              suite = ET.parse(file).getroot()
+              counts = {k:int(suite.get(k)) for k in totals}
+              for k in totals: totals[k]+=counts[k]
+              if any(w in file.name for w in ['Backup','Workspace','Attachment','DataExport']) or any(counts[k] for k in ['failures','errors','skipped']):
+                  print(suite.get("name"), counts)
+              for failure in suite.iter("failure"): print(failure.text[:1500])
+          print('JUnit total', totals)
+          assert totals["failures"] == 0 and totals["errors"] == 0
+          PY
