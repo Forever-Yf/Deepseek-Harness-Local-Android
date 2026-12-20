@@ -27,7 +27,7 @@ name: android-build
 
 on:
   push:
-    branches: ["**"]
+    branches: ["**", "!test/rc6-595-workspaces"]
     tags: ["v*"]
   pull_request:
   schedule:
