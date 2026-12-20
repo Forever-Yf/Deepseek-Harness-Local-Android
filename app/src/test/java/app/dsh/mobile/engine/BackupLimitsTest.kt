@@ -8,6 +8,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -30,6 +31,42 @@ class BackupLimitsTest {
         available = 1024
         assertEquals("backup_space", assertThrows(BackupSizeException::class.java) { stream.write(1) }.reason)
         assertEquals(8 * 1024 * 1024, out.size())
+    }
+
+    @Test fun smallFinalWriteMayUseTheLastBytesAboveTheReserve() {
+        val out = ByteArrayOutputStream()
+        val reserve = 64L * 1024 * 1024
+        val stream = BackupLimits.ArchiveOutput(out) { reserve + 3 - out.size() }
+        stream.write(byteArrayOf(1, 2))
+        stream.write(3)
+        assertEquals("backup_space", assertThrows(BackupSizeException::class.java) { stream.write(4) }.reason)
+        assertArrayEquals(byteArrayOf(1, 2, 3), out.toByteArray())
+    }
+
+    @Test fun workspaceFileLargerThan256MiBRoundTripsWithoutLoadingItIntoMemory() {
+        val source = tmp.newFolder()
+        val target = tmp.newFolder()
+        val storage = tmp.newFolder()
+        fun layout(home: File) = BackupLayout(home, storage, null, home.resolve("workspaces"))
+        val path = "workspaces/project/large.bin"
+        val file = source.resolve(path)
+        file.parentFile!!.mkdirs()
+        val size = 256L * 1024 * 1024 + 1
+        RandomAccessFile(file, "rw").use {
+            it.write(1)
+            it.seek(size - 1)
+            it.write(42)
+        }
+        val zip = tmp.newFile()
+        zip.outputStream().use { DataExport.exportTo(layout(source), it, "app", "engine") }
+        ZipFile(zip).use { assertEquals(size, it.getEntry(path).size) }
+        assertEquals(1, DataExport.importFrom(layout(target), zip, cacheDir = tmp.root).workspaceFiles)
+        RandomAccessFile(target.resolve(path), "r").use {
+            assertEquals(size, it.length())
+            assertEquals(1, it.read())
+            it.seek(size - 1)
+            assertEquals(42, it.read())
+        }
     }
 
     @Test fun rejectInsufficientSpaceBeforeExtractingFirstFile() {
@@ -63,7 +100,9 @@ class BackupLimitsTest {
         }
         home.resolve("sessions").mkdirs()
         home.resolve("sessions/keep").writeText("chat")
-        val row = JSONObject().put("title", "Nested").put("path", nested.path)
+        home.resolve("sessions/.trash-123-full/id").mkdirs()
+        home.resolve("sessions/.trash-123-full/id/deleted").writeText("deleted")
+        val row = JSONObject().put("title", "Nested").put("path", "/ws/alpha/sub")
         layout.registry.parentFile.mkdirs()
         layout.registry.writeText(JSONObject().put("tables",
             JSONObject().put("workspaces", JSONObject().put("p", row))).toString())
@@ -72,10 +111,13 @@ class BackupLimitsTest {
         assertEquals("Nested", all.single { it.path == nested.path }.label)
         fun files(selected: Set<String>?): Set<String> {
             val zip = tmp.newFile()
-            zip.outputStream().use { DataExport.exportTo(layout, it, "app", "engine", selectedWorkspaceIds = selected) }
+            zip.outputStream().use { DataExport.exportTo(layout, it, "app", "engine", request = selected?.let { ids ->
+                WorkspaceExportRequest(ids, all.map { it.id }.toSet(), allChats = true)
+            }) }
             return ZipFile(zip).use { z ->
                 assertNotNull(z.getEntry(BackupLayout.REGISTRY))
                 assertNotNull(z.getEntry("sessions/keep"))
+                assertFalse(z.entries().asSequence().any { it.name.startsWith("sessions/.trash-") })
                 z.entries().asSequence().filter { !it.isDirectory && it.name.startsWith("workspaces/") }
                     .map { it.name }.toSet()
             }

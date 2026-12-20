@@ -15,6 +15,7 @@ import app.dsh.mobile.engine.DataExport
 import app.dsh.mobile.engine.EngineConfig
 import app.dsh.mobile.engine.OpenBridge
 import app.dsh.mobile.engine.RepoConfig
+import app.dsh.mobile.engine.WorkspaceExportRequest
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
@@ -37,7 +38,7 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
     private data class PendingPick(
         val action: String,
         val result: MethodChannel.Result,
-        val selected: Set<String>? = null,
+        val selected: WorkspaceExportRequest? = null,
     )
     private var picker: PendingPick? = null
     private var recovery: List<ChatRecovery.Orphan>? = null
@@ -246,7 +247,7 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
         }
         checkNotNull(action)
         picker = PendingPick(action, result)
-        fun launch(selected: Set<String>?) {
+        fun launch(selected: WorkspaceExportRequest?) {
             val intent = Intent(if (action == "export") Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("application/zip")
@@ -297,7 +298,7 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
         return true
     }
 
-    private fun export(uri: Uri, selected: Set<String>): Map<String, Any> = try {
+    private fun export(uri: Uri, selected: WorkspaceExportRequest): Map<String, Any> = try {
         val summary = DataExport.exportDocument(activity, uri, selected, ::updateProgress)
         mapOf("status" to "done", "sessions" to summary.sessionFiles, "workspaces" to summary.workspaceFiles,
             "attachmentFiles" to summary.attachmentFiles, "titleFiles" to summary.titleFiles,

@@ -32,6 +32,7 @@ internal class BackupLayout(
     )
     val sessions = managedRoot("sessions")
     val workspaces = managedRoot("workspaces")
+    val activeWorkspaces = if (activeWorkspaceRoot == File(storage, DOWNLOAD)) storageRoot.resolve(DOWNLOAD) else workspaces
     val projects = WorkspaceBackup(this.home, storageRoot, workspaces, grants.valid, publicAvailable)
 
     // WebView downloads also live in DSH MOBILE. Only the default project belongs in the ZIP.

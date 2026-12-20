@@ -9,8 +9,10 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.ListView
+import android.widget.Toast
 import app.dsh.mobile.engine.DataExport
 import app.dsh.mobile.engine.WorkspaceChoice
+import app.dsh.mobile.engine.WorkspaceExportRequest
 import app.dsh.mobile.ui.DshDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.checkbox.MaterialCheckBox
@@ -26,7 +28,7 @@ internal class WorkspaceExportPicker(private val host: Activity) {
     fun show(
         onFailure: (Throwable) -> Unit,
         onCancel: () -> Unit = {},
-        onConfirm: (Set<String>) -> Unit,
+        onConfirm: (WorkspaceExportRequest) -> Unit,
     ) {
         if (busy || closed) return
         busy = true
@@ -35,15 +37,27 @@ internal class WorkspaceExportPicker(private val host: Activity) {
             host.runOnUiThread {
                 if (closed || host.isFinishing || host.isDestroyed) return@runOnUiThread
                 choices.mapCatching { rows ->
-                    // The selection belongs to this dialog only. An empty set is a valid export.
-                    val selected = rows.mapTo(linkedSetOf()) { it.id }
+                    val candidates = rows.map { it.id }.toSet()
+                    val selected = candidates.toMutableSet()
+                    val allChats = MaterialCheckBox(host).apply {
+                        setText(R.string.backup_choose_all_chats)
+                        setSingleLine(false)
+                        isChecked = true
+                        isEnabled = false
+                    }
                     var confirmed = false
                     DshDialog(host)
                         .title(R.string.backup_choose_title)
-                        .body(choiceList(rows, selected))
-                        .positive(R.string.ob_dialog_continue) {
+                        .body(choiceList(rows, selected, allChats))
+                        .positive(host.getString(R.string.ob_dialog_continue), dismiss = false) {
+                            if (closed || confirmed) return@positive
+                            if (selected.isEmpty() && !allChats.isChecked) {
+                                Toast.makeText(host, R.string.backup_choose_required, Toast.LENGTH_SHORT).show()
+                                return@positive
+                            }
                             confirmed = true
-                            onConfirm(selected.toSet())
+                            dialog?.dismiss()
+                            onConfirm(WorkspaceExportRequest(selected.toSet(), candidates, allChats.isChecked))
                         }
                         .negative(R.string.action_cancel)
                         .onDismiss {
@@ -66,7 +80,11 @@ internal class WorkspaceExportPicker(private val host: Activity) {
         dialog = null
     }
 
-    private fun choiceList(rows: List<WorkspaceChoice>, selected: MutableSet<String>): View {
+    private fun choiceList(
+        rows: List<WorkspaceChoice>,
+        selected: MutableSet<String>,
+        allChats: MaterialCheckBox,
+    ): View {
         // Keep the explanation scrollable too, so the action buttons stay reachable.
         val list = object : ListView(host) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -83,7 +101,18 @@ internal class WorkspaceExportPicker(private val host: Activity) {
             isAllCaps = false
         }
         fun updateToggle() {
-            toggle.setText(if (selected.size == rows.size) R.string.backup_choose_none else R.string.wipe_chats_select_all)
+            val full = selected.size == rows.size
+            val action = if (full) R.string.backup_choose_none else R.string.wipe_chats_select_all
+            toggle.text = host.getString(R.string.backup_choose_count, selected.size, rows.size, host.getString(action))
+            // Never carry an implicit full backup into a partial selection.
+            // Preserve an explicit opt-in while the user changes that selection.
+            if (full) {
+                allChats.isChecked = true
+                allChats.isEnabled = false
+            } else if (!allChats.isEnabled) {
+                allChats.isChecked = false
+                allChats.isEnabled = true
+            }
         }
         val items = object : BaseAdapter() {
             override fun getCount() = rows.size
@@ -117,6 +146,7 @@ internal class WorkspaceExportPicker(private val host: Activity) {
                 items.notifyDataSetChanged()
                 updateToggle()
             }
+            list.addHeaderView(allChats, null, true)
             list.addHeaderView(toggle, null, true)
         }
         list.adapter = items

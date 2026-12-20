@@ -12,6 +12,7 @@ import app.dsh.mobile.engine.BackupSizeException
 import app.dsh.mobile.engine.ChatImportLayer
 import app.dsh.mobile.engine.ChatRecovery
 import app.dsh.mobile.engine.EngineConfig
+import app.dsh.mobile.engine.WorkspaceExportRequest
 import com.google.android.material.materialswitch.MaterialSwitch
 
 /**
@@ -34,10 +35,14 @@ class BackupActivity : ThemedActivity() {
     @Volatile private var importing = false
     @Volatile private var exporting = false
     private val workspacePicker = WorkspaceExportPicker(this)
-    private var pendingWorkspaces: Set<String>? = null
+    private var pendingWorkspaces: WorkspaceExportRequest? = null
 
     override fun onSaveInstanceState(outState: Bundle) {
-        pendingWorkspaces?.let { outState.putStringArrayList(PENDING_WORKSPACES, ArrayList(it)) }
+        pendingWorkspaces?.let { request ->
+            outState.putStringArrayList(PENDING_WORKSPACES, ArrayList(request.selected))
+            outState.putStringArrayList(PENDING_EXCLUDED, ArrayList(request.candidates - request.selected))
+            outState.putBoolean(PENDING_ALL_CHATS, request.allChats)
+        }
         super.onSaveInstanceState(outState)
     }
 
@@ -57,7 +62,12 @@ class BackupActivity : ThemedActivity() {
 
         findViewById<com.google.android.material.appbar.MaterialToolbar>(R.id.toolbar).setNavigationOnClickListener { finish() }
 
-        pendingWorkspaces = savedInstanceState?.getStringArrayList(PENDING_WORKSPACES)?.toSet()
+        pendingWorkspaces = savedInstanceState?.let { state ->
+            val selected = state.getStringArrayList(PENDING_WORKSPACES)?.toSet() ?: return@let null
+            val excluded = state.getStringArrayList(PENDING_EXCLUDED) ?: return@let null
+            if (!state.containsKey(PENDING_ALL_CHATS)) return@let null
+            WorkspaceExportRequest(selected, selected + excluded, state.getBoolean(PENDING_ALL_CHATS))
+        }
         exportSub = findViewById(R.id.txtExportSub)
         findViewById<LinearLayout>(R.id.rowExportData).setOnClickListener {
             if (exporting || importing || pendingWorkspaces != null || workspacePicker.busy) return@setOnClickListener
@@ -357,7 +367,7 @@ class BackupActivity : ThemedActivity() {
      * 后台导出到 [uri]。失败时删掉已创建的半成品文件，避免用户误以为备份可用。
      * 详细过程与失败原因见 engine.log 的 `[export]` 行（DataExport 负责写）。
      */
-    private fun runExport(uri: Uri, selected: Set<String>) {
+    private fun runExport(uri: Uri, selected: WorkspaceExportRequest) {
         exporting = true
         exportSub?.text = getString(R.string.export_preparing)
         Thread({
@@ -410,6 +420,8 @@ class BackupActivity : ThemedActivity() {
 
     private companion object {
         const val PENDING_WORKSPACES = "backup.pendingWorkspaces"
+        const val PENDING_EXCLUDED = "backup.pendingExcluded"
+        const val PENDING_ALL_CHATS = "backup.pendingAllChats"
         const val REQ_EXPORT = 4204
         const val REQ_IMPORT = 4205
     }

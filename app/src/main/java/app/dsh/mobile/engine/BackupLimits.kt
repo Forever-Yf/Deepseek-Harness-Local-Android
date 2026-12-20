@@ -50,8 +50,10 @@ internal object BackupLimits {
 
         private fun reserve(size: Int) {
             if (available != null && size > checkedRemaining) {
-                checkedRemaining = maxOf(8 * MIB, size.toLong())
-                checkSpace(checkedRemaining, available())
+                val free = available()
+                checkSpace(size.toLong(), free)
+                // This is a sampling interval, not extra required free space.
+                checkedRemaining = minOf(free - HEADROOM, maxOf(8 * MIB, size.toLong()))
             }
             checkedRemaining -= size
         }

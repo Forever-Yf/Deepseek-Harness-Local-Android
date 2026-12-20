@@ -187,8 +187,11 @@
     <string name="import_err_not_zip">Это не корректная резервная копия .zip. Поддерживаются только архивы .zip.</string>
     <string name="import_err_encrypted">Зашифрованные архивы не поддерживаются. Распакуйте копию и упакуйте заново без пароля.</string>
     <string name="backup_choose_title">Выбор рабочих пространств</string>
-    <string name="backup_choose_hint">В копию войдут файлы только из выбранных пространств. Все чаты, вложения и записи о пространствах сохранятся даже без выбора.</string>
-    <string name="backup_choose_empty">Нет доступных пространств. Все чаты, вложения и записи о пространствах будут сохранены.</string>
+    <string name="backup_choose_hint">В копию входят файлы, чаты и вложения выбранных пространств. Часть настроек приложения сохраняется всегда.</string>
+    <string name="backup_choose_empty">Нет доступных пространств. Сохранятся все чаты, вложения, записи о пространствах и часть настроек приложения.</string>
+    <string name="backup_choose_all_chats">Включить все чаты, вложения и записи о пространствах</string>
+    <string name="backup_choose_required">Выберите пространство или включите все чаты.</string>
+    <string name="backup_choose_count">Выбрано %1$d из %2$d · %3$s</string>
     <string name="backup_choose_none">Снять все отметки</string>
     <string name="backup_memory">Недостаточно памяти для индекса копии. Экспортируйте меньше рабочих пространств за раз.</string>
     <string name="backup_space">Недостаточно места. Освободите место или выберите другую папку для экспорта и повторите попытку.</string>
