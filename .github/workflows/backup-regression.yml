@@ -1,94 +1,103 @@
-name: Backup regression
+name: Workspace picker Android 15
 on:
   push:
-    branches: ['test/backup-regression-18d807ed']
+    branches: [test/backup-regression-18d807ed]
 permissions:
   contents: read
+  actions: read
 jobs:
-  test:
-    name: Backup tests (${{ matrix.variant }})
+  compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: baseline
-            sha: 18d807ed387000d7e5b094f94bdab437be3ac4e3
-          - variant: selection
-            sha: be37a6318a9e2803637673eb264388a820e4b418
-          - variant: limits
-            sha: 1d6939553ac163a9626ee8a043b65b87cb2711df
-          - variant: reliability
-            sha: 276b64518e11cfe6f4cecf109c45523742eeebb7
-          - variant: combined
-            sha: 276b64518e11cfe6f4cecf109c45523742eeebb7
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Check input commit and assemble combined tree
+      - name: Check UI and APK sources against reviewed commits
         run: |
-          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
-          if [ "${{ matrix.variant }}" = combined ]; then
-            git config user.name 'Backup regression'
-            git config user.email 'noreply@localhost'
-            git merge --no-edit be37a6318a9e2803637673eb264388a820e4b418
-            git merge --no-edit 1d6939553ac163a9626ee8a043b65b87cb2711df
-            test "$(git rev-parse HEAD^{tree})" = 6653131a9980f7eb62ae424a8408c00f8ea2995b
-          fi
-          git rev-parse HEAD^{tree}
-          python3 scripts/check-i18n.py
-          python3 scripts/probes/_test_data_import.py
-          python3 scripts/probes/_test_workspace_registry_dedupe.py
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24.24.0"
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: "3.50.0"
-          channel: stable
-          cache: true
-      - name: Prepare Android wrapper
-        working-directory: flutter_ui
+          git diff --exit-code 18d807ed387000d7e5b094f94bdab437be3ac4e3 276b64518e11cfe6f4cecf109c45523742eeebb7 -- app/src/main/java/app/dsh/mobile/BackupActivity.kt app/src/main/res
+          git diff --exit-code 24730685b64c22d91d6a1beba5af2b753ab6b751 ebdc6a1a2087e1d18cdfdb63978996bce2e919eb -- app scripts flutter_ui
+          git diff --exit-code be37a6318a9e2803637673eb264388a820e4b418 ebdc6a1a2087e1d18cdfdb63978996bce2e919eb -- . ':!docs/GETTING_STARTED.md'
+          git diff --check 18d807ed387000d7e5b094f94bdab437be3ac4e3 ebdc6a1a2087e1d18cdfdb63978996bce2e919eb
+      - name: Get the two x86_64 debug packages and check their hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          node --version
-          if [ ! -f .android/include_flutter.groovy ]; then
-            flutter create --template module --project-name dsh_native_chat "$RUNNER_TEMP/module"
-            cp -a "$RUNNER_TEMP/module/.android" .android
+          set -euo pipefail
+          for attempt in {1..22}; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/50588279329/artifacts" --jq '.artifacts[] | select(.name=="dsh-android-apk-x86_64-noruntime" and .workflow_run.head_sha=="24730685b64c22d91d6a1beba5af2b753ab6b751") | [.id, .digest] | @tsv' > pick.tsv
+            if [[ -s pick.tsv ]]; then break; fi
+            sleep 12
+          done
+          read -r next digest < pick.tsv
+          while read -r id sum mode; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > package.zip
+            echo "${sum#sha256:}  package.zip" | sha256sum -c -
+            unzip -p package.zip '*-debug-noruntime.apk' > "$mode.apk"
+            sha256sum "$mode.apk"
+          done <<APKS
+          17350124791 sha256:9ec62bbc3b0732da7d03e36eaf1aba9edbf7e1b15e919f81e834bcaf9f73dba9 before
+          $next $digest after
+          APKS
+      - name: 启动全新 Android 15 模拟器
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          if ! test -w /dev/kvm; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
           fi
-          flutter pub get
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "9.5.0"
-      - name: Flutter maintenance and backup widget tests
-        working-directory: flutter_ui
-        run: flutter test --no-pub --reporter expanded test/maintenance_settings_test.dart
-      - name: All debug unit tests without APK asset packaging
-        if: success() || failure()
-        run: gradle -p . :app:testDebugUnitTest -x :app:prepareRuntimeAssets -Pabi=arm64-v8a -Ppackage=noruntime --stacktrace
-      - name: Summarize JUnit results
+          image="system-images;android-35;google_apis;x86_64"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          for n in 1 2 3; do
+            if sdkmanager --install emulator platform-tools "$image" > "$RUNNER_TEMP/sdk.log" 2>&1; then break; fi
+            tail -c 480 "$RUNNER_TEMP/sdk.log"
+            sleep 5
+          done
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME/dsh.avd"
+          printf 'avd.ini.encoding=UTF-8\npath=%s/dsh.avd\ntarget=android-35\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/dsh.ini"
+          cat > "$ANDROID_AVD_HOME/dsh.avd/config.ini" <<'AVD'
+          AvdId=dsh
+          abi.type=x86_64
+          hw.cpu.arch=x86_64
+          image.sysdir.1=system-images/android-35/google_apis/x86_64/
+          tag.id=google_apis
+          hw.lcd.width=720
+          hw.lcd.height=1600
+          hw.lcd.density=320
+          hw.ramSize=3072
+          disk.dataPartition.size=6G
+          hw.gpu.enabled=yes
+          hw.gpu.mode=swiftshader_indirect
+          hw.keyboard=yes
+          showDeviceFrame=no
+          AVD
+          test -f "$ANDROID_HOME/system-images/android-35/google_apis/x86_64/system.img"
+          emulator -list-avds | grep -x dsh
+          adb start-server
+          nohup emulator @dsh -accel on -no-window -no-boot-anim -no-snapshot -no-audio -no-metrics -gpu swiftshader_indirect -memory 3072 -cores 2 > "$RUNNER_TEMP/emu.log" 2>&1 </dev/null &
+          emulator_pid=$!
+          for i in {1..85}; do
+            kill -0 "$emulator_pid" 2>/dev/null || { tail -25 "$RUNNER_TEMP/emu.log"; exit 1; }
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
+            sleep 3
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 || { tail -20 "$RUNNER_TEMP/emu.log"; exit 1; }
+          adb shell wm size 720x1600
+          adb shell wm density 320
+          adb shell wm dismiss-keyguard
+          adb shell svc power stayon true
+          for k in transition_animation_scale window_animation_scale animator_duration_scale; do adb shell settings put global "$k" 0; done
+          adb shell dumpsys webviewupdate | grep 'Current WebView package'
+      - name: Export one of two synthetic workspaces
+        run: python3 -u .github/qa-picker/test.py
+      - uses: actions/upload-artifact@v4
         if: always()
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import xml.etree.ElementTree as ET
-          results = list(Path("app/build/test-results/testDebugUnitTest").glob("TEST*.xml"))
-          assert results, 'No Gradle test results'
-          totals = dict(tests=0,failures=0,errors=0,skipped=0)
-          for file in sorted(results):
-              suite = ET.parse(file).getroot()
-              counts = {k:int(suite.get(k)) for k in totals}
-              for k in totals: totals[k]+=counts[k]
-              if any(w in file.name for w in ['Backup','Workspace','Attachment','DataExport']) or any(counts[k] for k in ['failures','errors','skipped']):
-                  print(suite.get("name"), counts)
-              for failure in suite.iter("failure"): print(failure.text[:1500])
-          print('JUnit total', totals)
-          assert totals["failures"] == 0 and totals["errors"] == 0
-          PY
+        with:
+          name: Android15-workspace-picker-screens
+          path: screens/*.png
+          retention-days: 30
+          if-no-files-found: warn
