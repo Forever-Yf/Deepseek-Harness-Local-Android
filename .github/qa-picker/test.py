@@ -85,13 +85,17 @@ def documents():
         if save is not None and any('documentsui' in n.get('package','') for n in ns): return save
     raise AssertionError(screen(ns))
 for mode in ('before','after'):
-    assert 'Success' in adb('install','-r',mode+'.apk')
+    # Separate CI jobs use independent debug certificates. Compare fresh installs
+    # in the disposable AVD with the same two synthetic workspaces.
+    if mode=='after':
+        assert 'Success' in adb('uninstall',PKG)
+    assert 'Success' in adb('install',mode+'.apk')
     grant()
-    if mode=='before':
-        for name in ('Alpha','Bravo'):
-            sub='files/dsh-home/workspaces/'+name
-            shell('run-as '+PKG+' mkdir -p '+sub)
-            shell('run-as '+PKG+' sh -c '+q('echo '+name+' > '+sub+'/note.txt'))
+    for name in ('Alpha','Bravo'):
+        sub='files/dsh-home/workspaces/'+name
+        shell('run-as '+PKG+' mkdir -p '+sub)
+        shell('run-as '+PKG+' sh -c '+q('echo '+name+' > '+sub+'/note.txt'))
+        assert shell('run-as '+PKG+' cat '+sub+'/note.txt')==name
     for width in (320,412):
         print(mode,width)
         idle()
