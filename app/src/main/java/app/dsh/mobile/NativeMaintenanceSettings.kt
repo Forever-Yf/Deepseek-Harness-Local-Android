@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.os.SystemClock
+import app.dsh.mobile.engine.BackupLimits
 import app.dsh.mobile.engine.BackupSizeException
 import app.dsh.mobile.engine.ChatImportLayer
 import app.dsh.mobile.engine.ChatRecovery
@@ -310,7 +311,7 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
         val temp = File.createTempFile("restore-", ".zip", activity.cacheDir)
         try {
             checkNotNull(activity.contentResolver.openInputStream(uri)).use { input ->
-                app.dsh.mobile.engine.BackupLimits.cache(input, temp)
+                BackupLimits.cache(input, temp)
             }
             val summary = withEngineStopped { DataExport.import(activity, temp, ::updateProgress) }
             return mapOf("status" to "done", "sessions" to summary.sessionFiles, "workspaces" to summary.workspaceFiles,

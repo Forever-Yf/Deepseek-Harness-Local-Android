@@ -7,6 +7,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import app.dsh.mobile.engine.BackupLimits
 import app.dsh.mobile.engine.BackupSizeException
 import app.dsh.mobile.engine.ChatImportLayer
 import app.dsh.mobile.engine.ChatRecovery
@@ -292,7 +293,7 @@ class BackupActivity : ThemedActivity() {
                 val cache = java.io.File(cacheDir, "restore-${System.currentTimeMillis()}.zip")
                 try {
                     contentResolver.openInputStream(uri)?.use { ins ->
-                        app.dsh.mobile.engine.BackupLimits.cache(ins, cache)
+                        BackupLimits.cache(ins, cache)
                     } ?: throw java.io.IOException("cannot open $uri")
                     var lastShown = 0L
                     app.dsh.mobile.engine.DataExport.import(this, cache) { done, total ->
