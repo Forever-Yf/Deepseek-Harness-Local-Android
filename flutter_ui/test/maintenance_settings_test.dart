@@ -97,6 +97,7 @@ void main() {
       });
       await tester.pumpWidget(const MaterialApp(home: BackupSettingsPage()));
       await tester.pumpAndSettle();
+      final isImport = error.key == 'backup_space';
       await tester.tap(find.text(isImport ? '导入备份' : '导出备份'));
       await tester.pumpAndSettle();
       expect(find.textContaining(error.value), findsOneWidget);
