@@ -71,7 +71,73 @@ def tap(node):
     adb("shell", "input", "tap", (a + c) // 2, (b + d) // 2)
 
 
+def view_bounds(node):
+    if node is None:
+        return None
+    match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
+    if match:
+        left, top, right, bottom = map(int, match.groups())
+        if right > left and bottom > top:
+            return left, top, right, bottom
+    return None
+
+
+def tap_onboarding(page_id, target_id, *, timeout=30, scroll=False, selected_id=None):
+    deadline = time.monotonic() + timeout
+    state = {}
+    while time.monotonic() < deadline:
+        raw = adb("exec-out", "uiautomator", "dump", "/dev/tty", check=False)
+        xml = re.search(r"<hierarchy\b.*?</hierarchy>", raw, re.S)
+        nodes = {}
+        if xml:
+            try:
+                nodes = {n.get("resource-id"): n for n in ET.fromstring(xml[0]).iter("node")}
+            except ET.ParseError:
+                pass
+
+        page = nodes.get(f"{PACKAGE}:id/{page_id}")
+        target = nodes.get(f"{PACKAGE}:id/{target_id}")
+        selected = nodes.get(f"{PACKAGE}:id/{selected_id}")
+        verified = selected_id is None or (selected is not None and selected.get("selected") == "true")
+        enabled = target is not None and target.get("enabled") == "true"
+        state = {"page_visible": page is not None, "target_enabled": enabled, "selection_ok": verified}
+        if page is not None:
+            bounds = view_bounds(target)
+            if bounds and verified and enabled:
+                left, top, right, bottom = bounds
+                adb("shell", "input", "tap", (left + right) // 2, (top + bottom) // 2)
+                return
+            if target is None and scroll and page.get("scrollable") == "true":
+                bounds = view_bounds(page)
+                if bounds:
+                    left, top, right, bottom = bounds
+                    x, span = (left + right) // 2, bottom - top
+                    adb("shell", "input", "swipe", x, top + span * 4 // 5, top + span // 4, 350)
+        time.sleep(1)
+    raise AssertionError(f"Onboarding did not reach enabled control {page_id}/{target_id}: {state}")
+
+
 def onboard():
+    # A WebUI document load alone does not prove the web client was selected or initialized.
+    tap_onboarding("pageWelcome", "btnNext")
+    tap_onboarding("pagePermissions", "btnNext")
+    tap_onboarding("pageModel", "obModelLater", scroll=True)
+    tap_onboarding("pageInterface", "obUiWeb", scroll=True)
+    tap_onboarding("pageInterface", "btnNext", selected_id="obUiWeb")
+    tap_onboarding("obDoneOverlay", "obDoneEnter", timeout=270)
+    for _ in range(25):
+        top = adb("shell", "dumpsys", "activity", "activities")
+        resumed = (line for line in top.splitlines()
+                   if "mResumedActivity:" in line or "topResumedActivity=" in line)
+        if any(f"{PACKAGE}/.MainActivity " in line for line in resumed):
+            print("Completed web onboarding without model sign-in", flush=True)
+            return
+        time.sleep(1)
+    raise AssertionError("MainActivity did not take the foreground after web onboarding")
+
+
+def onboard_legacy():
+    # Previously shipped APKs lack obModelLater and obUiWeb IDs.
     # On a fresh emulator skip provider sign-in and select Web before the
     # Flutter handoff. Older releases leave the wizard automatically.
     for i in range(22):
@@ -140,12 +206,15 @@ def assert_previous(occupied):
         assert get(port) == (200, b"existing listener"), f"listener {port} was displaced"
 
 
-def launch(occupied, first=False):
+def launch(occupied, first=False, legacy=False):
     print(f"Cold start, occupied ports {occupied}", flush=True)
     adb("logcat", "-c")
     adb("shell", "am", "start", "-W", "-n", PACKAGE + "/.MainActivity")
     if first:
-        onboard()
+        if legacy:
+            onboard_legacy()
+        else:
+            onboard()
     for _ in range(100 if first else 55):
         logs = adb("logcat", "-d", "-s", "EngineSupervisor", "AgentBridge", "DshWebView", "AndroidRuntime")
         ports = re.search(r"local ports: web=(\d+) bridge=(\d+)", logs)
@@ -189,7 +258,7 @@ def main():
     adb("shell", "appops", "set", PACKAGE, "MANAGE_EXTERNAL_STORAGE", "allow")
     adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS", check=False)
     if previous:
-        launch((), first=True)
+        launch((), first=True, legacy=True)
         for _ in range(30):
             if adb("shell", f"test -d '{workspace}' && echo ready", check=False) == "ready":
                 break
@@ -217,7 +286,7 @@ def main():
                         adb("reverse", "--no-rebind", f"tcp:{port}", f"tcp:{httpd.server_port}")
                         listeners.callback(adb, "reverse", "--remove", f"tcp:{port}", check=False)
                     assert_previous(occupied)
-                    selected = launch(occupied, first=(i == 0))
+                    selected = launch(occupied, first=(i == 0 and not previous))
                     if i == 0:
                         # The web client itself must call initializeDefault, beyond a 401 probe.
                         directory = f"'{workspace}'"

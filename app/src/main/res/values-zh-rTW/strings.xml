@@ -225,4 +225,5 @@
     <string name="wipe_chats_select_all">全選</string>
     <string name="backup_memory">記憶體不足，無法處理備份索引。請減少勾選的工作區，分批匯出。</string>
     <string name="backup_space">可用儲存空間不足。請清出空間或改用其他匯出位置後再試。</string>
+    <string name="import_err_session_format">工作階段記錄格式不相容，未匯入任何資料。請保留原備份，使用支援 Zstd 的版本重新匯出（.jsonl.zstd）。</string>
 </resources>

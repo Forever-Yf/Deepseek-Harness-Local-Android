@@ -696,7 +696,9 @@ android {
         // v1.6.0-beta.217 (2026-12-15 18:36 JST): Add a direct model price comparison and verification partner link.
         // Build 581 added the workspace, attachment and session title fixes from PR #149.
         // Build 594 checks the session log format before restoring a backup.
-        versionCode = 595
+        // Build 595 added selective exports. Build 596 retains upstream beta.219 onboarding
+        // and validates both workspace registries before merging.
+        versionCode = 596
         // v1.5.0 起进入 1.5 系列：设备能力（蓝牙报文/WiFi 底层/定时提醒）+ AI 开关 UI。
         // versionName 允许带后缀（Android 不校验格式）。v1.5.0 起 CI 支持两种 tag 形态
         // （见 android-build.yml:68-86）：v1.5.0（正式版，prerelease: false）与
