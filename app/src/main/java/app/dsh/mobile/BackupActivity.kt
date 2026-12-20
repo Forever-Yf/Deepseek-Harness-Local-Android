@@ -7,6 +7,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import app.dsh.mobile.engine.BackupSizeException
 import app.dsh.mobile.engine.ChatImportLayer
 import app.dsh.mobile.engine.ChatRecovery
 import app.dsh.mobile.engine.EngineConfig
@@ -31,6 +32,18 @@ class BackupActivity : ThemedActivity() {
     private var importSub: TextView? = null
     @Volatile private var importing = false
     @Volatile private var exporting = false
+    private val workspacePicker = WorkspaceExportPicker(this)
+    private var pendingWorkspaces: Set<String>? = null
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        pendingWorkspaces?.let { outState.putStringArrayList(PENDING_WORKSPACES, ArrayList(it)) }
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onDestroy() {
+        workspacePicker.close()
+        super.onDestroy()
+    }
 
     override fun attachBaseContext(newBase: android.content.Context) {
         super.attachBaseContext(LocaleHelper.wrap(newBase))
@@ -43,25 +56,30 @@ class BackupActivity : ThemedActivity() {
 
         findViewById<com.google.android.material.appbar.MaterialToolbar>(R.id.toolbar).setNavigationOnClickListener { finish() }
 
-        // —— 数据导出（issue #31 第一步）：系统文件选择器选保存位置 ——
+        pendingWorkspaces = savedInstanceState?.getStringArrayList(PENDING_WORKSPACES)?.toSet()
         exportSub = findViewById(R.id.txtExportSub)
         findViewById<LinearLayout>(R.id.rowExportData).setOnClickListener {
-            if (exporting) return@setOnClickListener
-            val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
-                .format(java.util.Date())
-            val pick = Intent(Intent.ACTION_CREATE_DOCUMENT)
-                .addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("application/zip")
-                .putExtra(Intent.EXTRA_TITLE, "dsh-backup-$stamp.zip")
-            runCatching { startActivityForResult(pick, REQ_EXPORT) }.onFailure {
-                exportSub?.text = getString(R.string.export_failed, it.message ?: it.javaClass.simpleName)
+            if (exporting || importing || pendingWorkspaces != null || workspacePicker.busy) return@setOnClickListener
+            fun failed(error: Throwable) {
+                pendingWorkspaces = null
+                exportSub?.text = getString(R.string.export_failed, sizeError(error) ?: error.message ?: error.javaClass.simpleName)
+            }
+            workspacePicker.show(onFailure = ::failed) { selected ->
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                    .format(java.util.Date())
+                val pick = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("application/zip")
+                    .putExtra(Intent.EXTRA_TITLE, "dsh-backup-$stamp.zip")
+                pendingWorkspaces = selected
+                runCatching { startActivityForResult(pick, REQ_EXPORT) }.onFailure(::failed)
             }
         }
 
         // —— 数据导入（v1.4.29，issue #31 第二步）：合并式恢复，不覆盖现有数据 ——
         importSub = findViewById(R.id.txtImportSub)
         findViewById<LinearLayout>(R.id.rowImportData).setOnClickListener {
-            if (importing) return@setOnClickListener
+            if (importing || exporting || pendingWorkspaces != null || workspacePicker.busy) return@setOnClickListener
             val pick = Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("application/zip")
@@ -248,7 +266,10 @@ class BackupActivity : ThemedActivity() {
         }
         if (requestCode != REQ_EXPORT) return
         val uri = data?.data
-        if (resultCode == RESULT_OK && uri != null) runExport(uri)
+        // Never fall back to all files if the pending selection was lost during recreation.
+        val selected = pendingWorkspaces
+        pendingWorkspaces = null
+        if (resultCode == RESULT_OK && uri != null && selected != null) runExport(uri, selected)
     }
 
     // One attachment may occupy several files in the engine's content store.
@@ -271,7 +292,7 @@ class BackupActivity : ThemedActivity() {
                 val cache = java.io.File(cacheDir, "restore-${System.currentTimeMillis()}.zip")
                 try {
                     contentResolver.openInputStream(uri)?.use { ins ->
-                        cache.outputStream().use { outs -> ins.copyTo(outs, 128 * 1024) }
+                        app.dsh.mobile.engine.BackupLimits.cache(ins, cache)
                     } ?: throw java.io.IOException("cannot open $uri")
                     var lastShown = 0L
                     app.dsh.mobile.engine.DataExport.import(this, cache) { done, total ->
@@ -313,7 +334,7 @@ class BackupActivity : ThemedActivity() {
                     }
                 }.onFailure { e ->
                     val msg = e.message.orEmpty()
-                    val text = when (msg) {
+                    val text = sizeError(e) ?: when (msg) {
                         "not_a_zip" -> getString(R.string.import_err_not_zip)
                         "encrypted_zip" -> getString(R.string.import_err_encrypted)
                         app.dsh.mobile.engine.BackupSessionFormat.ERROR -> getString(R.string.import_err_session_format)
@@ -325,17 +346,23 @@ class BackupActivity : ThemedActivity() {
         }, "data-import").apply { isDaemon = true }.start()
     }
 
+    private fun sizeError(error: Throwable): String? = when ((error as? BackupSizeException)?.reason) {
+        "backup_memory" -> getString(R.string.backup_memory)
+        "backup_space" -> getString(R.string.backup_space)
+        else -> null
+    }
+
     /**
      * 后台导出到 [uri]。失败时删掉已创建的半成品文件，避免用户误以为备份可用。
      * 详细过程与失败原因见 engine.log 的 `[export]` 行（DataExport 负责写）。
      */
-    private fun runExport(uri: Uri) {
+    private fun runExport(uri: Uri, selected: Set<String>) {
         exporting = true
         exportSub?.text = getString(R.string.export_preparing)
         Thread({
             var lastShown = 0L
             val result = runCatching {
-                app.dsh.mobile.engine.DataExport.exportDocument(this, uri) { done, total ->
+                app.dsh.mobile.engine.DataExport.exportDocument(this, uri, selected) { done, total ->
                     // 节流：最多每 200ms 刷新一次文字，最后一个文件必刷
                     val now = System.currentTimeMillis()
                     if (done == total || now - lastShown >= 200) {
@@ -365,7 +392,7 @@ class BackupActivity : ThemedActivity() {
                             .show()
                     }
                 }.onFailure { e ->
-                    val failed = getString(R.string.export_failed, e.message ?: e.javaClass.simpleName)
+                    val failed = getString(R.string.export_failed, sizeError(e) ?: e.message ?: e.javaClass.simpleName)
                     exportSub?.text = failed
                     // 失败也弹窗：只改行内小字很容易看漏（真机实测反馈）
                     if (!isFinishing && !isDestroyed) {
@@ -381,6 +408,7 @@ class BackupActivity : ThemedActivity() {
     }
 
     private companion object {
+        const val PENDING_WORKSPACES = "backup.pendingWorkspaces"
         const val REQ_EXPORT = 4204
         const val REQ_IMPORT = 4205
     }

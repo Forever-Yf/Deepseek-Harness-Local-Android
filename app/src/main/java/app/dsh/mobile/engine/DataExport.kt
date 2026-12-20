@@ -75,8 +75,18 @@ object DataExport {
 
     class ExportException(message: String) : IOException(message)
 
+    internal fun workspaceChoices(ctx: Context) = workspaceChoices(layout(ctx))
+
+    internal fun workspaceChoices(layout: BackupLayout): List<WorkspaceChoice> {
+        val text = readRegistry(layout, ::ExportException)
+        val roots = layout.exportRoots(text, emptySet())
+        return WorkspaceSelection(layout, roots, text, null).choices
+    }
+
     /** The system picker creates the document before the scan, possibly in a selected project. */
-    internal fun exportDocument(ctx: Context, uri: Uri, onProgress: (Int, Int) -> Unit): Summary {
+    internal fun exportDocument(
+        ctx: Context, uri: Uri, selectedWorkspaceIds: Set<String>?, onProgress: (Int, Int) -> Unit,
+    ): Summary {
         // Only use a known provider's local document ID for exclusion. Never open that path.
         val output = when (uri.authority) {
             "com.android.externalstorage.documents" -> runCatching {
@@ -91,7 +101,7 @@ object DataExport {
             else -> null
         }
         val out = ctx.contentResolver.openOutputStream(uri) ?: throw IOException("cannot open $uri")
-        return out.use { export(ctx, it, output, onProgress) }
+        return out.use { export(ctx, it, output, selectedWorkspaceIds, onProgress) }
     }
 
     /**
@@ -104,6 +114,7 @@ object DataExport {
         ctx: Context,
         out: OutputStream,
         outputFile: File?,
+        selectedWorkspaceIds: Set<String>? = null,
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): Summary {
         return try {
@@ -112,6 +123,7 @@ object DataExport {
                 readPreferences = { ctx.getSharedPreferences(it, Context.MODE_PRIVATE).all },
                 onProgress = onProgress,
                 outputFile = outputFile,
+                selectedWorkspaceIds = selectedWorkspaceIds,
                 trace = { log(ctx, it) },
             )
         } catch (e: Throwable) {
@@ -128,6 +140,7 @@ object DataExport {
         readPreferences: (String) -> Map<String, *> = { emptyMap<String, Any>() },
         onProgress: (Int, Int) -> Unit = { _, _ -> },
         outputFile: File? = null,
+        selectedWorkspaceIds: Set<String>? = null,
         trace: (String) -> Unit = {},
     ): Summary {
         // 1) 先列清单：总数驱动进度，计数写进 manifest。目录项以 "/" 结尾（保留空目录）。
@@ -137,25 +150,32 @@ object DataExport {
         val destination = outputFile?.canonicalFile
         var skippedLinks = 0
         val registryText = readRegistry(layout, ::ExportException)
-        val roots = layout.exportRoots(registryText)
+        val roots = layout.exportRoots(registryText, selectedWorkspaceIds)
+        val selection = selectedWorkspaceIds?.let { WorkspaceSelection(layout, roots, registryText, it) }
         for ((prefix, root) in roots) {
             val isProject = prefix.startsWith(WorkspaceBackup.PREFIX)
             val dir = if (isProject) "workspaces" else prefix.substringBefore('/')
             val attachment = dir == "attachments"
+            val filter = selection.takeIf { dir == "workspaces" }
+            if (filter != null && !filter.traverse(root)) continue
             // walkNoFollow 对列不出内容的目录是静默跳过的；导出不能接受「看似成功、其实缺数据」，
             // 所以悬空软链 / 读不了的目录在这里显式报错。
             if (EngineConfig.isSymbolicLink(root) && !root.exists()) {
                 throw ExportException("$dir/ points to a missing location")
             }
             if (root.exists() && root.list() == null) throw ExportException("cannot list $dir/")
-            if (isProject || (prefix == "workspaces/${BackupLayout.DEFAULT}" && root.isDirectory)) {
+            if ((isProject || (prefix == "workspaces/${BackupLayout.DEFAULT}" && root.isDirectory)) &&
+                filter?.include(root) != false) {
                 entries += Entry("$prefix/", root)
             }
             var n = 0
             val complete = EngineConfig.walkNoFollow(
                 root,
-                skipDir = { it.name == "node_modules" },
+                maxEntries = Int.MAX_VALUE,
+                skipDir = { it.name == "node_modules" || filter?.traverse(it) == false },
             ) { f, link ->
+                if (!link && filter?.include(f) == false) return@walkNoFollow
+                if (entries.size % 1024 == 0) BackupLimits.checkIndex(entries.size)
                 val rel = "$prefix/" + f.relativeTo(root).invariantSeparatorsPath
                 when {
                     link -> skippedLinks++
@@ -185,7 +205,7 @@ object DataExport {
         }
         val extra = titles.size + (if (preferenceCount > 0) 1 else 0) + (if (registryText != null) 1 else 0)
         val total = entries.count { !it.name.endsWith("/") } + extra
-        if (entries.size + extra + 1 > MAX_ENTRIES) throw ExportException("too many entries in backup")
+        BackupLimits.checkIndex(entries.size + extra + 1)
 
         val manifest = JSONObject()
             .put("schemaVersion", SCHEMA_VERSION)
@@ -203,35 +223,46 @@ object DataExport {
                     .put("appPreferences", preferenceCount),
             )
             .put("skippedSymlinks", skippedLinks)
+            .put("workspaceFilesFiltered", selection != null && selection.choices.size != selectedWorkspaceIds?.size)
             .put(
                 "excluded",
                 JSONArray(listOf("profiles/", "engine/extensions/", "node_modules/", "symlinks")),
             )
 
+        // The estimate is for diagnostics. Only the actual compressed stream consumes
+        // space at the destination. Count again at open time in case a file grew.
+        val manifestBytes = manifest.toString(2).toByteArray(Charsets.UTF_8)
+        val preferenceBytes = if (preferenceCount > 0) preferences.toString().toByteArray() else null
+        var estimate = manifestBytes.size.toLong()
+        if (preferenceBytes != null) estimate = BackupLimits.add(estimate, preferenceBytes.size.toLong())
+        for (content in titles.values) estimate = BackupLimits.add(estimate, content.size.toLong())
+        for ((name, file) in entries) {
+            if (!name.endsWith("/")) estimate = BackupLimits.add(estimate, file.length())
+        }
+        if (registryText != null) estimate = BackupLimits.add(estimate, registryText.toByteArray().size.toLong())
+        trace("preflight: unpacked=$estimate entries=${entries.size + extra + 1}")
+
         // 2) 写包。会话文件本身已是 zstd 压缩，用最快档位即可。
         var done = 0
-        var bytes = 0L
-        val zip = ZipOutputStream(out.buffered())
+        var bytes = manifestBytes.size.toLong()
+        // Only local documents have an observable destination. Remote providers report
+        // their own quota errors. Do not demand space for an uncompressed copy on export.
+        val directory = destination?.parentFile?.takeIf { it.isDirectory && it.canRead() }
+        val available: (() -> Long)? = directory?.let { dir -> { dir.usableSpace } }
+        val zip = ZipOutputStream(BackupLimits.ArchiveOutput(out, available).buffered(128 * 1024))
         zip.setLevel(Deflater.BEST_SPEED)
-        val manifestBytes = manifest.toString(2).toByteArray(Charsets.UTF_8)
         zip.putNextEntry(ZipEntry("manifest.json"))
         zip.write(manifestBytes)
         zip.closeEntry()
         onProgress(0, total)
-        fun reserve(size: Long) {
-            if (size > MAX_ENTRY_BYTES || bytes + size + manifestBytes.size > MAX_TOTAL_BYTES) {
-                throw ExportException("backup exceeds restore size limit")
-            }
-            bytes += size
-        }
         fun writeJson(name: String, content: ByteArray) {
-            reserve(content.size.toLong())
+            bytes = BackupLimits.add(bytes, content.size.toLong())
             zip.putNextEntry(ZipEntry(name))
             zip.write(content)
             zip.closeEntry()
             onProgress(++done, total)
         }
-        if (preferenceCount > 0) writeJson(BackupPreferences.ENTRY, preferences.toString().toByteArray())
+        if (preferenceBytes != null) writeJson(BackupPreferences.ENTRY, preferenceBytes)
         for ((name, content) in titles) writeJson(name, content)
         val buffer = ByteArray(64 * 1024)
         for ((name, f) in entries) {
@@ -244,7 +275,7 @@ object DataExport {
                     f.inputStream().use { input ->
                         // 防止追着位于工作区中的输出 ZIP 无限读取。
                         var left = input.channel.size()
-                        reserve(left)
+                        bytes = BackupLimits.add(bytes, left)
                         val digest = BackupAttachments.digest(name)
                         if (digest != null) {
                             BackupAttachments.verify(input, left, digest, buffer, zip)
@@ -257,6 +288,8 @@ object DataExport {
                             left -= n
                         }
                     }
+                } catch (e: BackupSizeException) {
+                    throw e
                 } catch (e: IOException) {
                     throw ExportException("cannot read $name: ${e.message}")
                 }
@@ -266,7 +299,7 @@ object DataExport {
         }
         // 登记表由引擎原子替换。允许会话列表变化，但不能让新项目只进登记表、不进备份。
         val latest = readRegistry(layout, ::ExportException)
-        if ((latest == null) != (registryText == null) || (latest != registryText && layout.exportRoots(latest) != roots)) {
+        if ((latest == null) != (registryText == null) || (latest != registryText && layout.exportRoots(latest, selectedWorkspaceIds) != roots)) {
             throw ExportException("workspace selection changed during export; retry")
         }
         if (latest != null) writeJson(REGISTRY, latest.toByteArray())
@@ -281,7 +314,7 @@ object DataExport {
             titleFiles = titles.size,
             preferenceCount = preferenceCount,
             skippedLinks = skippedLinks,
-            bytes = bytes,
+            bytes = bytes - manifestBytes.size,
         )
         trace("done: $summary")
         return summary
@@ -342,7 +375,7 @@ object DataExport {
      *  · **路径白名单**：仅恢复会话、列表摘要、附件、工作区、注册表和单独解析的应用偏好。
      *    其余（尤其 `profiles/`、`engine/`）即使出现在包里也跳过 —— 备份包里本不该有，
      *    出现了说明是构造的包，不能让它写进敏感位置；
-     *  · **先全量校验再写入**：条目数 / 单条目 / 总量都有上限，超限直接失败，
+     *  · **先全量校验再写入**：检查索引内存、大小溢出和实际可用空间，失败时直接退出，
      *    不会先写一半再报错。
      *
      * 同步执行，调用方放后台线程。
@@ -391,10 +424,10 @@ object DataExport {
         val skipped = mutableListOf<String>()
 
         ZipFile(zip).use { zf ->
-            if (zf.size() > MAX_ENTRIES) {
-                throw ImportException("archive has ${zf.size()} entries (limit $MAX_ENTRIES)")
-            }
-            val entries = zf.entries().asSequence().toList()
+            BackupLimits.checkIndex(zf.size())
+            val entries = zf.entries().asSequence().onEachIndexed { index, _ ->
+                if (index % 1024 == 0) BackupLimits.checkIndex(zf.size())
+            }.toList()
             val publicDefault = entries.none { it.name.startsWith(WorkspaceBackup.PUBLIC) } &&
                 layout.usePublicDefault(entries.asSequence().filterNot { it.isDirectory }.map { it.name })
 
@@ -402,13 +435,10 @@ object DataExport {
             var totalUnpacked = 0L
             val seen = hashSetOf<String>()
             for (e in entries) {
-                if (e.size !in 0..MAX_ENTRY_BYTES || !seen.add(e.name)) {
+                if (e.size < 0 || !seen.add(e.name)) {
                     throw ImportException("invalid size or duplicate entry: ${e.name}")
                 }
-                totalUnpacked += e.size
-                if (totalUnpacked > MAX_TOTAL_BYTES) {
-                    throw ImportException("archive too large when unpacked (limit ${MAX_TOTAL_BYTES / 1048576}MB)")
-                }
+                totalUnpacked = BackupLimits.add(totalUnpacked, e.size)
             }
             val preferences = zf.getEntry(BackupPreferences.ENTRY)?.let { readPreferences(zf, it) }.orEmpty()
             val incoming = zf.getEntry(REGISTRY)?.let { entry ->
@@ -467,6 +497,17 @@ object DataExport {
                 }
             }
 
+            // The cached ZIP is already on disk. Only charge missing files, including
+            // filesystem block rounding. Existing files will not be overwritten.
+            if (cacheDir != null) {
+                var missing = 0L
+                for ((entry, dest) in plan) {
+                    if (entry.isDirectory || dest.exists()) continue
+                    val rounded = BackupLimits.add(entry.size, 4095) / 4096 * 4096
+                    missing = BackupLimits.add(missing, rounded)
+                }
+                BackupLimits.checkSpace(missing, cacheDir.usableSpace)
+            }
             val patches = SessionHeaderMove.prepare(zf, moves, node, cacheDir)
             // ② 写入（合并式，不覆盖已存在的本地文件）。落盘前再次检查路径。
             val logs = mutableMapOf<String, File>()
@@ -594,7 +635,4 @@ object DataExport {
     }
 
     private const val MAX_REGISTRY_BYTES = 16L * 1024 * 1024
-    private const val MAX_ENTRIES = 200_000
-    private const val MAX_ENTRY_BYTES = 256L * 1024 * 1024
-    private const val MAX_TOTAL_BYTES = 2L * 1024 * 1024 * 1024
 }
