@@ -51,7 +51,10 @@ class EngineSession {
           (raw['sessionId'] as String).isEmpty) {
         throw const FormatException('Invalid DSH session identity');
       }
-      if (raw['origin'] == 'subagent' || raw['parentSessionId'] != null) {
+      final origin = raw['origin'];
+      if (origin == 'subagent' ||
+          origin == 'side' ||
+          (raw['parentSessionId'] != null && origin != 'rewind')) {
         continue;
       }
       rows.add(

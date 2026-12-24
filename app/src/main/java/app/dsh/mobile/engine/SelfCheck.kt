@@ -324,8 +324,12 @@ object SelfCheck {
      * 但这里**只报告**：「重启引擎」时才真正改写 —— 体检不应在用户不知情时
      * 改动数据文件。
      */
-    internal fun checkWorkspaceRegistry(ctx: Context): List<Item> {
-        val f = File(EngineConfig.dshHome(ctx), "storages/workspace.json")
+    internal fun checkWorkspaceRegistry(ctx: Context): List<Item> =
+        checkWorkspaceRegistry(File(EngineConfig.dshHome(ctx), "storages/workspace.json")) {
+            EngineConfig.registryGuestPath(ctx, it)
+        }
+
+    internal fun checkWorkspaceRegistry(f: File, mapGuest: (String) -> String?): List<Item> {
         if (!f.isFile) {
             return listOf(Item("registry", "Workspace registry", Item.Status.OK, "not created yet"))
         }
@@ -335,21 +339,25 @@ object SelfCheck {
                 ?: return@runCatching listOf(
                     Item("registry", "Workspace registry", Item.Status.WARN, "no workspaces table")
                 )
+            WorkspaceRegistrySchema.validate(root)
+            val legacy = WorkspaceRegistrySchema.version(root) == 2
             var total = 0
             var broken = 0
             val paths = mutableSetOf<String>()
             var duplicates = 0
-            for (id in tables.keys().asSequence().toList()) {
-                total++
-                val p = tables.optJSONObject(id)?.optString("path").orEmpty()
-                val mapped = if (GuestPaths.isGuest(p)) EngineConfig.registryGuestPath(ctx, p) else null
-                val local = File(mapped ?: p)
-                if (p.isBlank() || !local.isAbsolute || !local.isDirectory) broken++
-                if (p.isNotBlank() && !paths.add(WorkspaceDedupe.normPath(mapped ?: p))) duplicates++
+            for (id in tables.keys()) {
+                for (p in WorkspaceRegistrySchema.paths(root, tables.getJSONObject(id))) {
+                    total++
+                    val mapped = if (GuestPaths.isGuest(p)) mapGuest(p) else null
+                    val local = File(mapped ?: p)
+                    if (!local.isAbsolute || !local.isDirectory) broken++
+                    // DSH 0.4 allows different workspaces to share any directory.
+                    if (legacy && !paths.add(WorkspaceDedupe.normPath(mapped ?: p))) duplicates++
+                }
             }
             listOf(
                 if (broken == 0 && duplicates == 0) {
-                    Item("registry", "Workspace registry", Item.Status.OK, "$total workspace(s)")
+                    Item("registry", "Workspace registry", Item.Status.OK, "${tables.length()} workspace(s)")
                 } else {
                     // ⚠️ v1.4.6（审查）：这里并**没有**真正修复任何东西，不能报 FIXED。
                     // 旧实现报 FIXED 会让设置页显示「发现 0 个问题，已修复 1 个」，

@@ -1,0 +1,113 @@
+package app.dsh.mobile.engine
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class ChatRecoveryTest {
+    @get:Rule val temp = TemporaryFolder()
+    private val home get() = temp.root
+
+    private fun orphan(id: String, cwd: String, environmentId: String? = null) =
+        ChatRecovery.Orphan(id, cwd, 1, File(home, id), environmentId)
+
+    private fun add(root: JSONObject, id: String, path: String): JSONObject {
+        val now = "2026-12-13T00:00:00Z"
+        val row = JSONObject().put("title", "shared").put("sessionIds", JSONArray())
+            .put("createdAt", now).put("updatedAt", now)
+        WorkspaceRegistrySchema.addDirectory(root, row, path)
+        root.getJSONObject("global").getJSONArray("workspaceIds").put(id)
+        root.getJSONObject("tables").getJSONObject("workspaces").put(id, row)
+        return row
+    }
+
+    @Test fun projectionScanReadsV7AndSkipsStandaloneArchivedAndTrashedSessions() {
+        fun write(id: String, json: String, slug: String = "slug") {
+            home.resolve("sessions/$slug/$id/session.v4.jsonl.zstd").apply {
+                parentFile!!.mkdirs()
+                writeText("untouched")
+            }
+            home.resolve("storages/session_projcache/sessions/$id.json").apply {
+                parentFile!!.mkdirs()
+                writeText(json)
+            }
+        }
+        val json = """{"version":7,"record":{
+            "identity":{"formatVersion":4,"createdAt":123,"cwd":"/old"},
+            "rows":{"title":{"ver":1,"seq":3,"val":"A Title"},"environment":{"ver":1,"seq":3,"val":{"id":"env-b"}}}
+        }}"""
+        write("owned", json)
+        write("home", json.replace("""{"id":"env-b"}""", "null"))
+        write("trashed", json, ".trash-old")
+        write("archived", json)
+        write("legacy", """{"name":"Earlier","cwd":"/legacy"}""")
+        val root = ChatRecovery.newRegistry()
+        root.getJSONObject("global").getJSONArray("archivedSessionIds").put("archived")
+        home.resolve("storages/workspace.json").writeText(root.toString())
+        val scan = ChatRecovery.scan(home)
+        assertEquals(setOf("owned", "legacy"), scan.orphans.map { it.sessionId }.toSet())
+        val owned = scan.orphans.single { it.sessionId == "owned" }
+        assertEquals("/old", owned.cwd)
+        assertEquals("env-b", owned.environmentId)
+        assertEquals(123L, owned.createdAt)
+        val cache = home.resolve("storages/session_projcache/sessions")
+        assertEquals("A Title", ChatProjectionMetadata.read(cache, "owned")?.title)
+        assertEquals("Earlier", ChatProjectionMetadata.read(cache, "legacy")?.title)
+    }
+
+    @Test fun recoveryUsesEnvironmentOverCwdAndNeverGuessesBetweenSharedPaths() {
+        val root = ChatRecovery.newRegistry()
+        val a = add(root, "a", "/shared")
+        val b = add(root, "b", "/shared")
+        val environment = b.getString("defaultEnvironmentId")
+        a.getJSONArray("sessionIds").put("already")
+        val input = listOf(orphan("old-path", "/old", environment), orphan("ambiguous", "/shared"),
+            orphan("already", "/old", environment), orphan("removed", "/shared", "gone"))
+        assertEquals(1, ChatRecovery.attachOrphans(root, input) { null })
+        assertEquals(0, ChatRecovery.attachOrphans(root, input) { null })
+        assertEquals(listOf("already"), WorkspaceRegistrySchema.ids(a, "sessionIds"))
+        assertEquals(listOf("old-path"), WorkspaceRegistrySchema.ids(b, "sessionIds"))
+        assertEquals(2, root.getJSONObject("tables").getJSONObject("environments").length())
+    }
+
+    @Test fun recoveryAddsDirectoriesInTheExistingRegistryFormat() {
+        for (version in listOf(2, 3)) {
+            val root = ChatRecovery.newRegistry()
+            root.getJSONObject("unit").put("version", version)
+            if (version == 2) root.getJSONObject("tables").remove("environments")
+            val input = listOf(orphan("first", "/ws"), orphan("second", home.path), orphan("bad", "/ws/../root"))
+            assertEquals(2, ChatRecovery.attachOrphans(root, input) { if (it == "/ws") home.path else null })
+            val id = WorkspaceRegistrySchema.ids(root.getJSONObject("global"), "workspaceIds").single()
+            val row = root.getJSONObject("tables").getJSONObject("workspaces").getJSONObject(id)
+            assertEquals(version == 2, row.has("path"))
+            assertEquals(version == 3, row.has("defaultEnvironmentId"))
+            assertEquals(listOf(home.path), WorkspaceRegistrySchema.paths(root, row))
+            assertEquals(listOf("second", "first"), WorkspaceRegistrySchema.ids(row, "sessionIds"))
+        }
+    }
+
+    @Test fun selfCheckInspectsEveryDirectoryAndAllowsSharedV3Paths() {
+        val root = ChatRecovery.newRegistry()
+        add(root, "a", home.path)
+        val b = add(root, "b", home.path)
+        val registry = home.resolve("workspace.json")
+        registry.writeText(root.toString())
+        fun check() = SelfCheck.checkWorkspaceRegistry(registry) { null }.single()
+        assertEquals(SelfCheck.Item.Status.OK, check().status)
+        val env = root.getJSONObject("tables").getJSONObject("environments")
+            .getJSONObject(b.getString("defaultEnvironmentId"))
+        env.getJSONArray("resources").put(JSONObject().put("kind", "dir").put("path", home.resolve("missing").path))
+        registry.writeText(root.toString())
+        val result = check()
+        assertEquals(SelfCheck.Item.Status.WARN, result.status)
+        assertTrue(result.detail.contains("1 of 3"))
+        assertFalse(result.detail.contains("1 duplicate"))
+        assertEquals(root.toString(), registry.readText())
+    }
+}

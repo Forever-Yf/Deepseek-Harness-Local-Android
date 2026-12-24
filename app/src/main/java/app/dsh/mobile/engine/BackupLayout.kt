@@ -46,10 +46,14 @@ internal class BackupLayout(
 
     fun exportRoots(registryText: String?, selected: Set<String>? = null): Map<String, File> = buildMap {
         if (registryText != null && grants.expired.isNotEmpty()) {
-            val rows = JSONObject(registryText).optJSONObject("tables")?.optJSONObject("workspaces")
+            val doc = JSONObject(registryText)
+            val rows = doc.optJSONObject("tables")?.optJSONObject("workspaces")
             if (rows != null) for (id in rows.keys()) {
-                val path = rows.getJSONObject(id).optString("path")
-                if (path in grants.expired && (selected == null || path in selected)) throw IOException("Select this workspace again to grant access: $path")
+                val row = rows.getJSONObject(id)
+                val paths = WorkspaceRegistrySchema.paths(doc, row)
+                val expired = paths.firstOrNull { it in grants.expired } ?: continue
+                val choice = if (WorkspaceRegistrySchema.version(doc) == 3) WorkspaceChoice.environment(id, row, paths) else expired
+                if (selected == null || choice in selected) throw IOException("Select this workspace again to grant access: $expired")
             }
         }
         put("sessions", sessions)

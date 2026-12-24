@@ -504,7 +504,7 @@ object DataExport {
                 text
             }
             val merged = merge(mapped)
-            val sessions = BackupSessionPaths(mapped.sessionMoves).apply { index(seen) }
+            val sessions = BackupSessionPaths(mapped.sessionMoves, mapped.environments).apply { index(seen) }
             val moves = mutableMapOf<String, SessionHeaderMove.Move>()
             fun resolve(name: String): File? = when {
                 name.startsWith(WorkspaceBackup.PREFIX) -> mapped.resolve(name)
@@ -617,7 +617,7 @@ object DataExport {
                 if (needsWrite) writeRegistry(layout.registry, text)
                 needsWrite
             } else false
-            val titleFiles = SessionListCache.restore(layout.home, zf, logs, newlyRestored, mapped.sessionMoves, rebuild)
+            val titleFiles = SessionListCache.restore(layout.home, zf, logs, newlyRestored, sessions.moves, rebuild)
             val preferenceCount = if (preferences.isEmpty()) 0 else restorePreferences(preferences)
             return ImportSummary(
                 sessionFiles, workspaceFiles, incoming != null, overwritten, skipped, changed, preferenceCount,
@@ -653,7 +653,12 @@ object DataExport {
         if (input.read() != -1) throw failure("invalid workspace registry size")
         // Android JSONObject silently replaces duplicate keys, including whole session lists.
         return try {
-            bytes.decodeToString(throwOnInvalidSequence = true).also(validateRegistry)
+            bytes.decodeToString(throwOnInvalidSequence = true).also(validateRegistry).also { text ->
+                // Validate before filtering. A projection could otherwise hide a dangling
+                // environment, duplicate session membership or invalid workspace order.
+                val doc = JSONObject(text)
+                if (WorkspaceRegistrySchema.version(doc) == 3) WorkspaceRegistrySchema.validate(doc)
+            }
         } catch (_: Exception) {
             throw failure("invalid workspace registry JSON")
         }

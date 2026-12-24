@@ -67,6 +67,23 @@ class EngineWorkspaceCatalog {
       case 'upsert':
         final row = EngineWorkspace.fromWire(frame['workspace']);
         _rows[row.id] = row;
+      case 'environment':
+        // DSH 0.4 delivers this before the corresponding workspace upsert.
+        // Only WorkspaceView.path confirms the main directory for the picker.
+        // Other resources never select a workspace or authorize a new path.
+        final environment = frame['environment'];
+        if (environment is! Map ||
+            !_validId(environment['environmentId']) ||
+            environment['resources'] is! List ||
+            (environment['resources'] as List).isEmpty) {
+          throw const FormatException('Invalid DSH Workspace environment');
+        }
+      case 'environmentRemoved':
+        // A filtered stream can remove an environment we never received.
+        // Workspace membership is changed by remove/replace, keyed by id.
+        if (!_validId(frame['environmentId'])) {
+          throw const FormatException('Invalid DSH environment id');
+        }
       case 'order':
         _order = _ids(frame['workspaceIds']);
       case 'remove':
@@ -84,8 +101,10 @@ class EngineWorkspaceCatalog {
   }
 }
 
+bool _validId(Object? value) => value is String && value.isNotEmpty;
+
 List<String> _ids(Object? value) {
-  if (value is! List || value.any((id) => id is! String || id.isEmpty)) {
+  if (value is! List || value.any((id) => !_validId(id))) {
     throw const FormatException('Invalid DSH identity list');
   }
   return List.unmodifiable(value.cast<String>());

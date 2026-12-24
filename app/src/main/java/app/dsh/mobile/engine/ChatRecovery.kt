@@ -27,18 +27,9 @@ import java.util.Locale
  * 用户看到的就是「对话没了」。实际上文件都在，只是**没登记**。
  *
  * ## 本类做什么
- * 1. [scan] —— 遍历 `sessions/` 下所有 `session.v4.jsonl.zstd`，读出每个会话的
- *    header（id / cwd / createdAt），与 `workspace.json` 的登记情况比对，
- *    找出「磁盘上有、但任何工作区都没登记」的会话。
- * 2. [recover] —— 把这些会话登记进**其 cwd 对应的工作区**（没有对应工作区时，
- *    按 cwd 新建一个）。只增不删，绝不移动或改写会话文件本身。
- *
- * ## 安全边界
- * · 只读取会话文件的**第一行**（header），不解析整份日志 —— 快且不会因大文件卡住；
- * · 已有登记的一律跳过，不会重复添加、不会改动顺序；
- * · 找不到 cwd 对应工作区时按路径建一个新的，标题用目录名；
- * · 任何一步失败都只记录、不抛给 UI 之外，最坏情况是「一个都没恢复」，
- *   绝不会让已有数据变得更糟。
+ * [scan] 读取会话投影缓存，与注册表中的会话及归档记录比对。
+ * [recover] 只补登记，不移动或改写日志。0.4 的工作区可以同名、同目录，
+ * 有环境记录时按环境归位。旧会话只在主目录对应唯一工作区时才按路径归位。
  */
 object ChatRecovery {
 
@@ -52,6 +43,7 @@ object ChatRecovery {
         val cwd: String,
         val createdAt: Long,
         val file: File,
+        val environmentId: String? = null,
     )
 
     /** 扫描结果。 */
@@ -68,41 +60,46 @@ object ChatRecovery {
      * 全部在调用线程同步执行，调用方负责放到后台线程（UI 侧用 Thread）。
      */
     fun scan(ctx: Context): ScanResult {
-        val home = EngineConfig.dshHome(ctx)
+        val result = scan(EngineConfig.dshHome(ctx))
+        Log.i(TAG, "scan: onDisk=${result.totalOnDisk} registered=${result.registeredCount} orphans=${result.orphans.size}")
+        return result
+    }
+
+    internal fun scan(home: File): ScanResult {
         val registered = registeredSessionIds(home)
         val sessionsRoot = File(home, "sessions")
+        val cache = File(home, "storages/session_projcache/sessions")
         val orphans = mutableListOf<Orphan>()
         var total = 0
+
+        fun inspect(id: String, file: File) {
+            total++
+            if (id in registered) return
+            val meta = ChatProjectionMetadata.read(cache, id) ?: return
+            // An explicit null environment is normal for a standalone 0.4 session.
+            if (meta.standalone || GuestPaths.absolute(meta.cwd) == null) return
+            orphans += Orphan(id, meta.cwd, meta.createdAt ?: file.lastModified(), file, meta.environmentId)
+        }
 
         // 布局一：sessions/<slug>/<session-id>/session.v4.jsonl.zstd（当前版本）
         // 布局二：sessions/<session-id>.jsonl（极早期版本，也一并认）
         sessionsRoot.listFiles()?.forEach { top ->
             if (!top.isDirectory) {
                 if (top.isFile && top.name.endsWith(".jsonl")) {
-                    total++
-                    val id = top.name.removeSuffix(".jsonl")
-                    if (id !in registered) headerOf(top)?.let { (cwd, at) ->
-                        orphans += Orphan(id, cwd, at, top)
-                    }
+                    inspect(top.name.removeSuffix(".jsonl"), top)
                 }
                 return@forEach
             }
+            if (top.name.startsWith(SessionTrash.LEGACY_PREFIX)) return@forEach
             val nested = top.listFiles()?.filter { it.isDirectory } ?: emptyList()
             if (nested.isEmpty()) return@forEach
             for (dir in nested) {
                 val f = File(dir, SESSION_FILE)
                 if (!f.isFile) continue
-                total++
-                val id = dir.name
-                if (id in registered) continue
-                headerOf(f)?.let { (cwd, at) -> orphans += Orphan(id, cwd, at, f) }
+                inspect(dir.name, f)
             }
         }
 
-        Log.i(
-            TAG,
-            "scan: onDisk=$total registered=${registered.size} orphans=${orphans.size}",
-        )
         return ScanResult(orphans.sortedByDescending { it.createdAt }, registered.size, total)
     }
 
@@ -123,87 +120,16 @@ object ChatRecovery {
             }
         } else {
             // 注册表不存在：按引擎的最小结构新建
-            root = JSONObject().apply {
-                put("unit", JSONObject().apply { put("name", "workspace"); put("version", 2) })
-                put("global", JSONObject().apply {
-                    put("initialized", true); put("workspaceIds", JSONArray())
-                    put("archivedSessionIds", JSONArray()); put("pinnedSessionIds", JSONArray())
-                })
-                put("tables", JSONObject().apply { put("workspaces", JSONObject()) })
-            }
+            root = newRegistry()
             File(home, "storages").mkdirs()
         }
 
-        val tables = root.optJSONObject("tables")?.optJSONObject("workspaces")
-            ?: JSONObject().also { t ->
-                root.optJSONObject("tables")?.put("workspaces", t)
-            }
-        val global = root.optJSONObject("global") ?: JSONObject().also { root.put("global", it) }
-        val ids = global.optJSONArray("workspaceIds") ?: JSONArray().also { global.put("workspaceIds", it) }
-        // ⚠️ v1.4.6（审查 P0）：引擎的 WorkspaceRegistry.validateStoredState 会校验
-        // 「tables 里的每个工作区都必须出现在 workspaceIds 顺序表里」，缺失直接
-        // 抛 `workspace 'X' is absent from registry order` → **引擎起不来**。
-        // 旧实现新建空数组就往下写，一旦 tables 有记录而 order 为空，就把引擎弄挂。
-        // 这里先把现有 tables 的 id 全部补进 order（保留已有顺序，新 id 追加）。
-        runCatching {
-            val known = (0 until ids.length()).mapNotNull { ids.optString(it).takeIf(String::isNotBlank) }.toMutableSet()
-            for (wid in tables.keys().asSequence().toList()) {
-                if (known.add(wid)) ids.put(wid)
-            }
+        val added = runCatching {
+            attachOrphans(root, orphans) { EngineConfig.guestToHost(ctx, it) }
+        }.getOrElse {
+            Log.e(TAG, "Refusing to modify invalid workspace registry", it)
+            return 0
         }
-
-        // cwd（规整后）→ 工作区 id
-        val byCwd = HashMap<String, String>()
-        for (wid in tables.keys().asSequence().toList()) {
-            val ws = tables.optJSONObject(wid) ?: continue
-            val p = ws.optString("path").takeIf { it.isNotBlank() } ?: continue
-            byCwd[norm(p)] = wid
-        }
-
-        val nowIso = isoNow()
-        var added = 0
-        val touched = HashSet<String>()
-
-        for (o in orphans) {
-            // cwd 必然非空（headerOf 里拿不到就返回 null，不会进 orphans）
-            //
-            // ★v1.7.6：会话头里的 cwd 可能是**容器视角**拼写（Linux 模式下引擎
-            //   DSH_HOME=/dsh，会话 cwd 记成 /dsh/workspaces）。原样登记回注册表
-            //   等于把 healWorkspaceRegistry 刚修好的条目又写坏 —— 下次启动依然
-            //   ensure project directory 失败。所以登记前统一翻成宿主拼写。
-            val cwd = EngineConfig.guestToHost(ctx, o.cwd) ?: o.cwd
-            val key = norm(cwd)
-            var wid = byCwd[key]
-            if (wid == null) {
-                // 没有匹配的工作区：按 cwd 新建一个（只登记，不创建/移动目录）
-                if (cwd.isBlank()) continue   // 无 cwd 且无任何工作区可归：跳过，不造垃圾
-                wid = java.util.UUID.randomUUID().toString()
-                val title = File(cwd).name.ifBlank { cwd }
-                tables.put(wid, JSONObject().apply {
-                    put("path", cwd)
-                    put("title", title)
-                    put("sessionIds", JSONArray())
-                    put("createdAt", nowIso)
-                    put("updatedAt", nowIso)
-                })
-                ids.put(wid)
-                byCwd[key] = wid
-                Log.i(TAG, "created workspace '$title' for $cwd")
-            }
-            val ws = tables.optJSONObject(wid) ?: continue
-            val list = ws.optJSONArray("sessionIds") ?: JSONArray().also { ws.put("sessionIds", it) }
-            val existing = (0 until list.length()).mapNotNull { list.optString(it).takeIf(String::isNotBlank) }
-            if (o.sessionId in existing) continue
-            // 新会话放最前（引擎列表按数组顺序展示，最近的更可能被先看）
-            val next = JSONArray()
-            next.put(o.sessionId)
-            existing.forEach(next::put)
-            ws.put("sessionIds", next)
-            ws.put("updatedAt", nowIso)
-            touched += wid.toString()
-            added++
-        }
-
         if (added == 0) return 0
 
         // ⚠️ v1.4.7（用户实测反馈，关键）：**引擎把 workspace.json 当独占文件**。
@@ -235,7 +161,7 @@ object ChatRecovery {
                 tmp.copyTo(registryFile, overwrite = true)
                 tmp.delete()
             }
-            Log.i(TAG, "recovered $added session(s) into ${touched.size} workspace(s)")
+            Log.i(TAG, "recovered $added session(s)")
             // 记下写入后的状态，供 verifyNotOverwritten() 在重启前确认引擎没抢写
             runCatching {
                 File(registryFile.parentFile, ".workspace.json.recover-stamp")
@@ -270,65 +196,78 @@ object ChatRecovery {
 
     // ── 内部 ────────────────────────────────────────────────────────────────
 
-    /**
-     * 推导会话的 cwd 与 createdAt。
-     *
-     * ## 为什么不去解压会话文件读 header
-     * `.zstd` 会话要起 Node 子进程解压（`ZstdTail.read`），每个会话一次进程 ——
-     * 磁盘上几百个会话时这会是几十秒的扫描，用户点一下「对话恢复」要等到超时。
-     *
-     * 而**恢复其实不需要精确 cwd**：只要把会话 id 登记进某一个工作区的
-     * `sessionIds`，它就会出现在该工作区的列表里。会话文件里的 cwd 只影响
-     * 「归到哪个工作区」这一件事，而用户真正要的是「能重新打开这个对话」。
-     *
-     * 所以策略是：**归到唯一/首个工作区**，并保留文件修改时间用于排序。
-     * 若后续要做精确归位，再在后台解压 header（不阻塞恢复本身）。
-     */
-    private fun headerOf(file: File): Pair<String, Long>? {
-        // ⚠️ v1.4.6（审查 P0）：这里必须拿到**真实 cwd**，不能留空。
-        //
-        // 原因：引擎的 dsh-workspace 在读取 sessionIds 时会用 candidateMatches
-        // 按「会话 header 的 cwd」过滤 —— 登记到 A 工作区、但 cwd 属于 B 的会话
-        // 会被**静默过滤掉**。旧实现返回空 cwd，于是所有会话被塞进第一个工作区，
-        // 用户看到「已恢复 N 个」，重启后一个都没有；更糟的是这些 id 已写进
-        // registry，下次扫描认为「已登记」，永久无法自愈。
-        //
-        // 取 cwd 的成本：会话文件是 zstd，要解压第一行。为避免每个会话起一个
-        // node 进程（几百个会话会等到超时），这里读引擎自己维护的投影缓存
-        // `storages/session_projcache/sessions/<id>.json`（明文 JSON，含 cwd）。
-        val created = file.lastModified()
-        val id = file.parentFile?.name ?: return null
-        val cwd = cwdFromProjectionCache(file, id) ?: return null  // 拿不到就不恢复（宁可少恢复，不可错归）
-        return cwd to created
+    internal fun newRegistry() = JSONObject().apply {
+        put("unit", JSONObject().put("name", "workspace").put("version", 3))
+        put("global", JSONObject().put("initialized", true).put("workspaceIds", JSONArray())
+            .put("archivedSessionIds", JSONArray()).put("pinnedSessionIds", JSONArray()))
+        put("tables", JSONObject().put("workspaces", JSONObject()).put("environments", JSONObject()))
     }
 
-    /**
-     * 从引擎的投影缓存里读会话 cwd。
-     *
-     * 引擎在 `storages/session_projcache/sessions/<session-id>.json` 里缓存每个
-     * 会话的元数据（明文 JSON）。这里只读 `cwd` 字段 —— 解析失败返回 null，
-     * 由调用方跳过该会话（不做猜测）。
-     *
-     * @param sessionFile 会话文件本身（用于定位同级的 dsh-home）
-     * @param sessionId 会话 id（目录名）
-     * @returns 绝对 cwd，或 null
-     */
-    private fun cwdFromProjectionCache(sessionFile: File, sessionId: String): String? {
-        // sessionFile = .../dsh-home/sessions/<slug>/<id>/session.v4.jsonl.zstd
-        // 向上找到 dsh-home（含 storages 子目录的那一层）
-        var dir: File? = sessionFile.parentFile
-        repeat(4) {
-            val cur = dir ?: return null
-            val cache = File(cur, "storages/session_projcache/sessions/$sessionId.json")
-            if (cache.isFile) {
-                val cwd = runCatching {
-                    JSONObject(cache.readText()).optString("cwd").takeIf(String::isNotBlank)
-                }.getOrNull()
-                if (cwd != null) return cwd
-            }
-            dir = cur.parentFile
+    // Only the stopped engine's latest registry can establish whether a scanned
+    // session is still unowned. An in-progress mutation belongs to the engine.
+    internal fun attachOrphans(
+        root: JSONObject,
+        orphans: List<Orphan>,
+        mapGuest: (String) -> String?,
+    ): Int {
+        WorkspaceRegistrySchema.validate(root)
+        val legacy = WorkspaceRegistrySchema.version(root) == 2
+        val global = root.getJSONObject("global")
+        if (global.has("pendingMutation") || (!legacy && !global.getBoolean("initialized"))) return 0
+        val tables = root.getJSONObject("tables")
+        val rows = tables.optJSONObject("workspaces") ?: JSONObject().also { tables.put("workspaces", it) }
+        val ids = global.optJSONArray("workspaceIds") ?: JSONArray().also { global.put("workspaceIds", it) }
+        if (legacy) {
+            // Older Android restores could omit the order, which the Host requires.
+            val known = (0 until ids.length()).map { ids.optString(it) }.toMutableSet()
+            for (id in rows.keys()) if (known.add(id)) ids.put(id)
         }
-        return null
+        val registered = registeredSessionIds(root).toMutableSet()
+        val byEnvironment = mutableMapOf<String, String>()
+        val byCwd = mutableMapOf<String, MutableList<String>>()
+        for (id in rows.keys()) {
+            val row = rows.getJSONObject(id)
+            val path = WorkspaceRegistrySchema.paths(root, row).first()
+            byCwd.getOrPut(norm(mapGuest(path) ?: path)) { mutableListOf() }.add(id)
+            (row.opt("defaultEnvironmentId") as? String)?.let { byEnvironment[it] = id }
+        }
+
+        val now = isoNow()
+        var added = 0
+        for (orphan in orphans) {
+            if (orphan.sessionId.isBlank() || orphan.sessionId in registered) continue
+            val cwd = mapGuest(orphan.cwd) ?: orphan.cwd
+            if (GuestPaths.absolute(cwd) == null) continue
+            val key = norm(cwd)
+            val environmentId = orphan.environmentId
+            val id = if (environmentId != null) {
+                // A moved workspace retains its id. Do not reassign a removed
+                // environment's session to a different owner at the old path.
+                byEnvironment[environmentId] ?: continue
+            } else {
+                val candidates = byCwd[key]
+                if (candidates != null) candidates.singleOrNull() ?: continue
+                else {
+                    val newId = java.util.UUID.randomUUID().toString()
+                    val row = JSONObject().put("title", File(cwd).name.ifBlank { cwd })
+                        .put("sessionIds", JSONArray()).put("createdAt", now).put("updatedAt", now)
+                    WorkspaceRegistrySchema.addDirectory(root, row, cwd)
+                    rows.put(newId, row)
+                    ids.put(newId)
+                    byCwd[key] = mutableListOf(newId)
+                    newId
+                }
+            }
+            val row = rows.getJSONObject(id)
+            val current = row.getJSONArray("sessionIds")
+            val updated = JSONArray().put(orphan.sessionId)
+            for (i in 0 until current.length()) updated.put(current.getString(i))
+            row.put("sessionIds", updated).put("updatedAt", now)
+            registered.add(orphan.sessionId)
+            added++
+        }
+        WorkspaceRegistrySchema.validate(root)
+        return added
     }
 
     /** 注册表里已登记的所有 session id（含归档的）。 */
@@ -336,6 +275,10 @@ object ChatRecovery {
         val f = File(home, REGISTRY)
         if (!f.isFile) return emptySet()
         val root = runCatching { JSONObject(f.readText()) }.getOrNull() ?: return emptySet()
+        return registeredSessionIds(root)
+    }
+
+    private fun registeredSessionIds(root: JSONObject): Set<String> {
         val out = HashSet<String>()
         val tables = root.optJSONObject("tables")?.optJSONObject("workspaces") ?: return out
         for (wid in tables.keys().asSequence().toList()) {

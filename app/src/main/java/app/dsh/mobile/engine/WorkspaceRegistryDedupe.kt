@@ -66,21 +66,20 @@ internal object WorkspaceRegistryDedupe {
     }
 
     internal fun healPaths(root: JSONObject, mapGuest: (String) -> String?): Int {
+        WorkspaceRegistrySchema.validate(root)
         var changed = 0
-        val tables = root.getJSONObject("tables").getJSONObject("workspaces")
-        for (id in tables.keys()) {
-            val ws = tables.getJSONObject(id)
-            val path = ws.opt("path")
-            check(id.isNotBlank() && path is String && path.isNotBlank() && '\u0000' !in path) {
-                "Invalid workspace id or path"
+        val rows = root.getJSONObject("tables").optJSONObject("workspaces") ?: return 0
+        for (id in rows.keys()) {
+            for (ws in WorkspaceRegistrySchema.resources(root, rows.getJSONObject(id))) {
+                val path = ws.getString("path")
+                val bound = if (GuestPaths.isGuest(path)) mapGuest(path) else null
+                val mapped = bound?.takeIf { File(it).isDirectory }
+                    ?: migratedDefault(path, bound, mapGuest)
+                    ?: continue
+                if (mapped == path) continue
+                ws.put("path", mapped)
+                changed++
             }
-            val bound = if (GuestPaths.isGuest(path)) mapGuest(path) else null
-            val mapped = bound?.takeIf { File(it).isDirectory }
-                ?: migratedDefault(path, bound, mapGuest)
-                ?: continue
-            if (mapped == path) continue
-            ws.put("path", mapped)
-            changed++
         }
         // /ws/X、/dsh/workspaces/X 和宿主路径可能在映射后才相同。
         return changed + apply(root)
@@ -106,7 +105,7 @@ internal object WorkspaceRegistryDedupe {
     }
 
     /**
-     * 把「同一个 path 被多个 workspace 认领」的表合并掉。
+     * 仅 v2 合并同一路径的旧登记。v3 中同一目录可以属于多个不同的工作区。
      *
      * 只改内存里的 [root]，不写文件 —— 写与备份由调用方统一做（它已经
      * 有一次原子写，不要写两遍）。返回改动条数（0 = 本来干净）。
@@ -115,18 +114,17 @@ internal object WorkspaceRegistryDedupe {
      * 不能把读不出来的会话当成空数组再删掉原记录。
      */
     fun apply(root: JSONObject): Int {
-        val tables = root.getJSONObject("tables").getJSONObject("workspaces")
-        fun ids(obj: JSONObject, key: String): List<String> {
-            val arr = obj.getJSONArray(key)
-            return List(arr.length()) { i ->
-                val value = arr.get(i)
-                check(value is String && value.isNotBlank()) { "Invalid $key entry at $i" }
-                value
-            }
+        // v3 also accepts v2 records during an interrupted rewrite. DSH migrates each
+        // independently; reducing them by path here could drop an intentional workspace.
+        if (WorkspaceRegistrySchema.version(root) == 3) {
+            WorkspaceRegistrySchema.validate(root)
+            return 0
         }
-
+        val tables = root.getJSONObject("tables").getJSONObject("workspaces")
         val global = root.getJSONObject("global")
-        val order = ids(global, "workspaceIds")
+        // Leave the two-write transaction for the engine to finish; never publish a pending row.
+        if (global.has("pendingMutation")) return 0
+        val order = WorkspaceRegistrySchema.ids(global, "workspaceIds")
         check(order.all { tables.has(it) }) { "Workspace order references a missing record" }
         val records = ArrayList<WorkspaceDedupe.Record>(tables.length())
         for (id in tables.keys()) {
@@ -139,7 +137,7 @@ internal object WorkspaceRegistryDedupe {
                 id = id,
                 path = ws.getString("path"),
                 title = field("title"),
-                sessionIds = ids(ws, "sessionIds"),
+                sessionIds = WorkspaceRegistrySchema.ids(ws, "sessionIds"),
                 createdAt = field("createdAt"),
                 updatedAt = field("updatedAt"),
             )

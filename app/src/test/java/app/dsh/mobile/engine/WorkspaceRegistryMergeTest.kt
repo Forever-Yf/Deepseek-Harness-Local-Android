@@ -118,12 +118,127 @@ class WorkspaceRegistryMergeTest {
     @Test fun malformedOrIncompatibleInputIsRejectedInsteadOfReplacingTheRegistry() {
         val good = registry("project" to listOf("current")).toString()
         val foreign = registry().also { it.getJSONObject("unit").put("name", "other") }
-        val future = registry().also { it.getJSONObject("unit").put("version", 3) }
+        val future = registry().also { it.getJSONObject("unit").put("version", 4) }
         val broken = registry("old" to listOf("a")).also { it.rows.getJSONObject("old").remove("path") }
         val dangling = registry().also { it.global.put("workspaceIds", JSONArray(listOf("missing"))) }
         for (invalid in listOf(foreign.toString(), future.toString(), broken.toString(), dangling.toString(), "{")) {
             assertThrows(Exception::class.java) { WorkspaceRegistryMerge.merge(good, invalid) }
             assertThrows(Exception::class.java) { WorkspaceRegistryMerge.merge(invalid, good) }
+        }
+    }
+
+    private val JSONObject.environments get() = getJSONObject("tables").getJSONObject("environments")
+
+    private fun JSONObject.environment(id: String, key: String, vararg paths: String): JSONObject {
+        getJSONObject("unit").put("version", 3)
+        val tables = getJSONObject("tables")
+        if (!tables.has("environments")) tables.put("environments", JSONObject())
+        rows.getJSONObject(id).remove("path")
+        rows.getJSONObject(id).put("defaultEnvironmentId", key)
+        val dirs = JSONArray()
+        for (path in paths) dirs.put(JSONObject().put("kind", "dir").put("path", path))
+        environments.put(key, JSONObject().put("resources", dirs).put("createdAt", "c").put("updatedAt", "u"))
+        return this
+    }
+
+    @Test fun v3KeepsSharedDirectoriesWithIndependentOwnersOnEveryRestore() {
+        val local = registry("a" to listOf("recent"), "b" to listOf("moved"))
+            .environment("a", "ea", "/main", "/a").environment("b", "eb", "/main", "/a")
+        val backup = registry("a" to listOf("old"), "c" to listOf("third", "moved"))
+            .environment("a", "ea", "/old").environment("c", "ec", "/main", "/c")
+        backup.global.put("defaultWorkspaceId", "c").put("pinnedSessionIds", JSONArray().put("third"))
+        val result = WorkspaceRegistryMerge.merge(local.toString(), backup.toString())
+        for (doc in listOf(result, WorkspaceRegistryMerge.merge(result.toString(), backup.toString()))) {
+            assertEquals(3, doc.getJSONObject("unit").getInt("version"))
+            assertEquals(listOf("a", "b", "c"), doc.global.ids("workspaceIds"))
+            assertEquals("c", doc.global.getString("defaultWorkspaceId"))
+            assertEquals(listOf("third"), doc.global.ids("pinnedSessionIds"))
+            assertEquals(listOf("recent", "old"), doc.sessions("a"))
+            assertEquals(listOf("moved"), doc.sessions("b"))
+            assertEquals(listOf("third"), doc.sessions("c"))
+            assertEquals(setOf("ea", "eb", "ec"), doc.environments.keys().asSequence().toSet())
+            assertEquals(listOf("/main", "/a"), WorkspaceRegistrySchema.paths(doc, doc.rows.getJSONObject("a")))
+            assertEquals(listOf("/main", "/c"), WorkspaceRegistrySchema.paths(doc, doc.rows.getJSONObject("c")))
+        }
+    }
+
+    @Test fun independentlyMigratedCopiesCannotDropAnEnvironmentUsedByNewSessions() {
+        val current = registry("same" to listOf("kept")).environment("same", "local", "/main")
+        val different = registry("same" to listOf("kept", "new")).environment("same", "backup", "/main", "/extra")
+        assertThrows(IllegalArgumentException::class.java) {
+            WorkspaceRegistryMerge.merge(current.toString(), different.toString())
+        }
+        different.rows.getJSONObject("same").put("sessionIds", JSONArray().put("kept"))
+        val again = WorkspaceRegistryMerge.merge(current.toString(), different.toString())
+        assertEquals(listOf("kept"), again.sessions("same"))
+        assertEquals("local", again.rows.getJSONObject("same").getString("defaultEnvironmentId"))
+        assertEquals(setOf("local"), again.environments.keys().asSequence().toSet())
+    }
+
+    @Test fun mixedVersionRestoreMigratesLegacyRowsOnceAndReusesTheIncomingEnvironmentForMatchingIds() {
+        val legacy = registry("first" to listOf("one"), "both" to listOf("here"))
+        legacy.remove("unit")
+        val current = registry("both" to listOf("there"), "third" to listOf("three"))
+            .environment("both", "history", "/original", "/extra")
+            .environment("third", "different", "/first")
+        val merged = WorkspaceRegistryMerge.merge(legacy.toString(), current.toString())
+        val envId = merged.rows.getJSONObject("first").getString("defaultEnvironmentId")
+        assertNotEquals("first", envId)
+        for (doc in listOf(merged, WorkspaceRegistryMerge.merge(merged.toString(), legacy.toString()))) {
+            assertEquals(listOf("first", "both", "third"), doc.global.ids("workspaceIds"))
+            assertEquals(listOf("here", "there"), doc.sessions("both"))
+            assertEquals("history", doc.rows.getJSONObject("both").getString("defaultEnvironmentId"))
+            assertEquals(listOf("/both", "/extra"), WorkspaceRegistrySchema.paths(doc, doc.rows.getJSONObject("both")))
+            assertFalse(doc.rows.getJSONObject("first").has("path"))
+            assertEquals(envId, doc.rows.getJSONObject("first").getString("defaultEnvironmentId"))
+            val env = doc.environments.getJSONObject(envId)
+            assertEquals(legacy.rows.getJSONObject("first").getString("createdAt"), env.getString("createdAt"))
+            assertEquals(env.getString("createdAt"), env.getString("updatedAt"))
+            assertEquals("dir", env.getJSONArray("resources").getJSONObject(0).getString("kind"))
+            assertEquals(listOf("/first"), WorkspaceRegistrySchema.paths(doc, doc.rows.getJSONObject("first")))
+        }
+    }
+
+    @Test fun interruptedV3RewriteRetainsLegacyRowsAndPrunesOnlyUnownedEnvironments() {
+        val backup = registry("done" to listOf("x"), "legacy" to listOf("y"), "pending" to emptyList())
+            .environment("done", "kept", "/legacy").environment("pending", "provisional", "/temp")
+        backup.global.put("workspaceIds", JSONArray(listOf("legacy", "done")))
+            .put("pendingMutation", JSONObject().put("operation", "create").put("workspaceId", "pending"))
+        backup.environments.put("stale", backup.environments.getJSONObject("provisional"))
+        val result = WorkspaceRegistryMerge.merge(null, backup.toString())
+        assertEquals(listOf("legacy", "done"), result.global.ids("workspaceIds"))
+        assertFalse(result.global.has("pendingMutation"))
+        assertFalse(result.rows.has("pending"))
+        assertEquals(2, result.environments.length())
+        assertTrue(result.environments.has("kept"))
+        assertFalse(result.environments.has("stale"))
+        assertFalse(result.environments.has("provisional"))
+        assertFalse(result.rows.getJSONObject("legacy").has("path"))
+        assertEquals(listOf("/legacy"), WorkspaceRegistrySchema.paths(result, result.rows.getJSONObject("legacy")))
+    }
+
+    @Test fun invalidV3ReferencesAndCrossRegistryEnvironmentIdCollisionsAreRejected() {
+        val local = registry("local" to listOf("x")).environment("local", "local-env", "/main").toString()
+        fun example() = registry("a" to listOf("one"), "b" to listOf("two"))
+            .environment("a", "ea", "/a").environment("b", "eb", "/b")
+        val invalid = listOf(
+            example().environment("a", "local-env", "/overwrite"),
+            example().environment("b", "ea", "/a"),
+            example().environment("b", "eb"),
+            example().environment("b", "eb", "/b", "/b"),
+            example().environment("b", "eb", "relative"),
+            example().environment("b", "eb", "/unsafe/../target"),
+            example().also { it.environments.remove("ea") },
+            example().also { it.environments.getJSONObject("ea").remove("updatedAt") },
+            example().also { it.environments.getJSONObject("ea").getJSONArray("resources")
+                .getJSONObject(0).put("kind", "url") },
+            example().also { it.rows.getJSONObject("a").put("path", "/ambiguous") },
+            example().also { it.rows.getJSONObject("a").put("sessionIds", JSONArray().put("two")) },
+            example().also { it.global.put("workspaceIds", JSONArray().put("a").put("a")) },
+        )
+        for (doc in invalid) {
+            assertThrows(Exception::class.java) { WorkspaceRegistryMerge.merge(local, doc.toString()) }
+            assertThrows(Exception::class.java) { WorkspaceRegistryMerge.merge(doc.toString(), local) }
         }
     }
 }

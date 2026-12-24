@@ -82,6 +82,22 @@ void main() {
     seen = [];
   });
 
+  test('0.4 environment changes advance the cursor outside the transcript', () {
+    final change = record(1, 'environment/change', {'id': 'env-a'});
+    apply(projection.accept(snapshot(0, [user(0, 'hello')])));
+    apply(projection.accept(change));
+    expect(projection.cursor, 1);
+    apply(projection.accept(assistant(2, 'reply')));
+    expect(state.messages.map((m) => m.text), ['hello', 'reply']);
+    apply(projection.accept(snapshot(2, [
+      user(0, 'hello'),
+      change,
+      assistant(2, 'reply'),
+    ])));
+    expect(state.messages.map((m) => m.text), ['hello', 'reply']);
+    expect(state.needsResync, isFalse);
+  });
+
   test('renders names for durable file and image blocks on history reopen', () {
     apply(projection.accept(snapshot(0, [
       record(0, 'user/message', {

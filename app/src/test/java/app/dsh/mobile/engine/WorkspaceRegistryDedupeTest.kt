@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -152,5 +153,52 @@ class WorkspaceRegistryDedupeTest {
         val before = root.toString()
         assertEquals(0, heal(root))
         assertEquals(before, root.toString())
+    }
+
+    @Test fun v3RepairsEveryDirectoryWithoutJoiningIndependentWorkspacesOrPendingRecords() {
+        val project = workspaces.resolve("project")
+        val docs = workspaces.resolve("docs")
+        assertTrue(project.mkdirs())
+        assertTrue(docs.mkdirs())
+        val root = registry("a" to "/ws/project", "b" to project.path, "c" to project.path, "pending" to "/new")
+        root.getJSONObject("unit").put("version", 3)
+        root.getJSONObject("global").put("workspaceIds", JSONArray(listOf("b", "a", "c")))
+            .put("pendingMutation", JSONObject().put("workspaceId", "pending").put("operation", "create"))
+        val tables = root.getJSONObject("tables")
+        val rows = tables.getJSONObject("workspaces")
+        for (id in listOf("a", "b")) {
+            val row = rows.getJSONObject(id)
+            WorkspaceRegistrySchema.addDirectory(root, row, row.getString("path"))
+        }
+        val envId = rows.getJSONObject("a").getString("defaultEnvironmentId")
+        val resources = tables.getJSONObject("environments").getJSONObject(envId).getJSONArray("resources")
+        resources.put(JSONObject().put("kind", "dir").put("path", "/dsh/workspaces/docs"))
+        assertEquals(2, heal(root))
+        assertEquals(listOf(project.path, docs.path), WorkspaceRegistrySchema.paths(root, rows.getJSONObject("a")))
+        assertEquals(listOf(project.path), WorkspaceRegistrySchema.paths(root, rows.getJSONObject("b")))
+        assertEquals(project.path, rows.getJSONObject("c").getString("path"))
+        assertEquals(4, rows.length())
+        assertEquals(listOf("b", "a", "c"), WorkspaceRegistrySchema.ids(root.getJSONObject("global"), "workspaceIds"))
+        assertTrue(root.getJSONObject("global").has("pendingMutation"))
+        assertEquals(0, heal(root))
+    }
+
+    @Test fun v3FailsBeforeRewritingTheRegistryOrSavingABackupOnAnInvalidSecondaryDirectory() {
+        val root = registry("one" to "/ws/project")
+        assertTrue(workspaces.resolve("project").mkdirs())
+        root.getJSONObject("unit").put("version", 3)
+        val tables = root.getJSONObject("tables")
+        val row = tables.getJSONObject("workspaces").getJSONObject("one")
+        WorkspaceRegistrySchema.addDirectory(root, row, row.getString("path"))
+        val environment = tables.getJSONObject("environments").getJSONObject(row.getString("defaultEnvironmentId"))
+        environment.getJSONArray("resources").put(JSONObject().put("kind", "dir").put("path", 7))
+        val file = temp.newFile("workspace.json")
+        val original = root.toString()
+        file.writeText(original)
+        assertThrows(Exception::class.java) {
+            WorkspaceRegistryDedupe.heal(file) { workspaces.resolve("project").path }
+        }
+        assertEquals(original, file.readText())
+        assertTrue(temp.root.listFiles()!!.none { it.name.startsWith("workspace.json.before-heal-") })
     }
 }

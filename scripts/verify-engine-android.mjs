@@ -16,7 +16,8 @@ assert.equal(dsh.version, expectedVersion)
 const fromBundle = name => import(pathToFileURL(load.resolve("@deepseek-ai/" + name)))
 // Only older staged 0.3 engines may predate these checks. 0.4 alphas inherit all of them.
 const rc = Number(/^0\.3\.0-rc\.(\d+)$/.exec(dsh.version)?.[1])
-const sinceRc = n => dsh.version.startsWith("0.4.") || rc >= n
+const is04 = dsh.version.startsWith("0.4.")
+const sinceRc = n => is04 || rc >= n
 // Validate saved profiles against the schema in the actual shipped dependency.
 // Older manually staged engines can still intentionally reject this field.
 if (sinceRc(2)) {
@@ -69,6 +70,43 @@ if (sinceRc(3)) {
     await ctx.fiber.dispose()
   }
 }
+// 0.4 adds response identity to stream errors. Fail a local response after
+// headers so the Android diagnostic must preserve both IDs and the cause.
+if (is04) {
+  const { DeepSeekAdapter, resolveAdapterOptions } = await fromBundle("dsh-llm-deepseek")
+  const adapter = new DeepSeekAdapter({
+    options: () => resolveAdapterOptions({ baseURL: "https://fixture.invalid" }),
+    resolveAuth: async () => ({ headers: {} }), resolveUserId: () => "test",
+    prepareExtensions: async () => ({ fields: {}, accept: async () => {} }),
+  })
+  const cause = Object.assign(new Error("socket lost"), { code: "ECONNRESET" })
+  const fetch = globalThis.fetch
+  let bytes
+  try {
+    globalThis.fetch = async (_, { body }) => {
+      bytes = Buffer.byteLength(body)
+      return new Response(new ReadableStream({ start(controller) { controller.error(cause) } }), {
+        headers: { "x-ds-request-id": "probe-request", "x-ds-trace-id": "probe-trace" },
+      })
+    }
+    await assert.rejects(adapter.stream({
+      provider: "deepseek-official", model: "deepseek-v4-flash",
+      messages: [{ role: "user", content: [{ type: "text", text: "移动" }] }],
+    }).next(), error => {
+      assert.equal(error.code, "TRANSPORT")
+      assert.equal(error.cause, cause)
+      assert.equal(error.failure.requestId, "probe-request")
+      assert.equal(error.failure.traceId, "probe-trace")
+      assert.match(error.message, /ECONNRESET socket lost/)
+      assert(bytes > 0 && error.message.endsWith(`request body ${bytes} B`))
+      return true
+    })
+    console.log("Messages transport retains request and trace IDs, cause and UTF-8 payload size")
+  } finally {
+    globalThis.fetch = fetch
+  }
+}
+
 const fileOps = path.join(modules, "@deepseek-ai/dsh-util-file-operations/lib/index.js")
 const { fileOperation } = await import(pathToFileURL(fileOps))
 const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-android-"))
@@ -114,6 +152,37 @@ try {
 // Select Android's subprocess path instead of the CI host's systemd scopes.
 // The same platform selection forces sharp to use its packaged WASM backend.
 Object.defineProperty(process, "platform", { value: "android" })
+// First publication uses the Android link alias. 0.4 also needs the original
+// rename binding to move the session directory out of the way on deletion.
+if (is04) {
+  const { Context } = await fromBundle("cordis")
+  const { SESSION_FORMAT_VERSION: version } = await fromBundle("dsh-session")
+  const jsonl = await fromBundle("dsh-session-persistence-jsonl")
+  const ctx = new Context()
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-jsonl-"))
+  try {
+    await ctx.plugin(jsonl, { root, compression: "none" })
+    const store = ctx.sessionPersistence
+    const id = "probe"
+    const writer = await store.create({ id, version, createdAt: 1000, cwd: root, isSeeded: false })
+    try {
+      await writer.append([
+        { type: "turn/start", seq: 0, time: 1, data: { turn: 1 } },
+        { type: "turn/end", seq: 1, time: 2, data: { turn: 1, reason: { kind: "completed" } } },
+      ])
+    } finally {
+      await writer.close()
+    }
+    assert.equal((await store.list()).length, 1)
+    await (await store.reserveDeletion(id)).delete()
+    assert.equal((await store.list()).length, 0)
+    console.log("JSONL session publication and deletion passed")
+  } finally {
+    await ctx.fiber.dispose()
+    await fs.rm(root, { recursive: true, force: true })
+  }
+}
+
 // rc.4 still requests a description from the model, but accepts an omitted
 // one at execution. Exercise the bundled tool and executor on the build host.
 if (sinceRc(4)) {

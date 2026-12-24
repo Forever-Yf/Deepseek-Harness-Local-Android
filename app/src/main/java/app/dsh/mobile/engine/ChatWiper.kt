@@ -374,17 +374,9 @@ object ChatWiper {
      * 的前提（`ChatRecovery` 里同样的取舍）。
      */
     private fun metaOf(home: File, sessionId: String): Pair<String, String> {
-        val f = File(home, "storages/session_projcache/sessions/$sessionId.json")
-        if (!f.isFile) return sessionId to ""
-        return runCatching {
-            val o = JSONObject(f.readText())
-            val title = sequenceOf("title", "name", "summary")
-                .map { o.optString(it) }
-                .firstOrNull { it.isNotBlank() }
-                ?: sessionId
-            val cwd = o.optString("cwd")
-            title to cwd
-        }.getOrDefault(sessionId to "")
+        val cache = File(home, "storages/session_projcache/sessions")
+        val meta = ChatProjectionMetadata.read(cache, sessionId)
+        return (meta?.title ?: sessionId) to meta?.cwd.orEmpty()
     }
 
     private fun sizeOf(f: File): Long = when {

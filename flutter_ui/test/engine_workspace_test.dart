@@ -19,6 +19,65 @@ Map<String, Object?> _snapshot(
 };
 
 void main() {
+  test('0.4 environment updates preserve workspace identity and order', () {
+    final catalog = EngineWorkspaceCatalog();
+    final first = {
+      ..._workspace('first', ['a']),
+      'defaultEnvironmentId': 'env-a',
+    };
+    final second = {
+      ..._workspace('second', ['b']),
+      'defaultEnvironmentId': 'env-b',
+      'title': first['title'],
+      'path': first['path'],
+    };
+    Map<String, Object?> environment(String id, String main) => {
+      'environmentId': id,
+      'resources': [
+        {'kind': 'dir', 'path': main},
+        {'kind': 'dir', 'path': '/extra'},
+      ],
+    };
+    final baseline = _snapshot('baseline', [first]);
+    (baseline['value'] as Map)['environments'] = [
+      environment('env-a', '/engine/first'),
+    ];
+    catalog.accept(baseline);
+    catalog.accept({
+      'type': 'environment',
+      'environment': environment('env-b', '/engine/first'),
+    });
+    catalog.accept({'type': 'upsert', 'workspace': second});
+    catalog.accept({
+      'type': 'order',
+      'workspaceIds': ['second', 'first'],
+    });
+    catalog.accept({
+      'type': 'environment',
+      'environment': environment('env-b', '/moved'),
+    });
+    expect(catalog.workspaces.first.path, '/engine/first');
+    catalog.accept({
+      'type': 'upsert',
+      'workspace': {...second, 'path': '/moved'},
+    });
+    expect(catalog.workspaces.map((row) => row.path), ['/moved', '/engine/first']);
+    expect(catalog.workspaces.first.sessionIds, ['b']);
+    catalog.accept({'type': 'remove', 'workspaceId': 'second'});
+    catalog.accept({'type': 'environmentRemoved', 'environmentId': 'env-b'});
+    catalog.accept({'type': 'environmentRemoved', 'environmentId': 'hidden'});
+    expect(catalog.workspaces.single.id, 'first');
+    expect(
+      () => catalog.accept({'type': 'environment', 'environment': {}}),
+      throwsFormatException,
+    );
+    expect(
+      () => catalog.accept({'type': 'environmentRemoved'}),
+      throwsFormatException,
+    );
+    expect(() => catalog.accept({'type': 'unknown'}), throwsFormatException);
+  });
+
   test('Workspace feed preserves baseline and incremental registry order', () {
     final catalog = EngineWorkspaceCatalog();
     final upsert = {

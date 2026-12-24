@@ -7,14 +7,20 @@ import org.json.JSONObject
 internal object WorkspaceRegistryMerge {
     fun merge(localText: String?, backupText: String): JSONObject {
         val sources = listOfNotNull(localText, backupText).map { text ->
-            val root = JSONObject(text)
+            val input = org.json.JSONTokener(text)
+            val root = input.nextValue() as? JSONObject ?: error("Invalid workspace registry")
+            require('\u0000' !in text && input.nextClean() == '\u0000') { "Trailing data in workspace registry" }
             // dsh-storage-json may persist rows before initializing the global slot.
             if (root.has("unit") && root.isNull("global")) {
                 root.put("global", JSONObject().put("initialized", false).put("workspaceIds", JSONArray()))
             }
+            WorkspaceRegistrySchema.validate(root)
             root
         }
         val current = sources.first()
+        val useEnvironments = sources.any { WorkspaceRegistrySchema.version(it) == 3 }
+        val environments = JSONObject()
+        val environmentOwners = mutableMapOf<String, String>()
         val global = current.getJSONObject("global")
         val workspaces = JSONObject()
         val order = linkedSetOf<String>()
@@ -23,15 +29,7 @@ internal object WorkspaceRegistryMerge {
         val pinned = linkedSetOf<String>()
         var initialized = false
 
-        // Old Android restores could omit the unit and initialized fields. Repair those,
-        // but never reinterpret an explicitly different domain or schema version as ours.
         for (root in sources) {
-            if (root.has("unit")) {
-                val unit = root.getJSONObject("unit")
-                require(unit.opt("name") == "workspace" && (unit.opt("version") as? Number)?.toDouble() == 2.0) {
-                    "Unsupported workspace registry"
-                }
-            }
             val state = root.getJSONObject("global")
             val ready = if (state.has("initialized")) state.get("initialized") else true
             require(ready is Boolean) { "Invalid workspace initialization state" }
@@ -59,14 +57,36 @@ internal object WorkspaceRegistryMerge {
             ids.addAll(records.keys().asSequence())
             for (id in ids) {
                 val row = records.getJSONObject(id)
-                require(id.isNotBlank() && row.opt("path") is String && row.optString("path").isNotBlank() &&
-                    row.opt("title") is String && row.opt("createdAt") is String && row.opt("updatedAt") is String
+                require(id.isNotBlank() && row.opt("title") is String &&
+                    row.opt("createdAt") is String && row.opt("updatedAt") is String
                 ) { "Invalid workspace record" }
                 // Local metadata and display order win. Each session may belong to only
                 // one workspace, even if it moved between the backup and the restore.
                 val sessions = row.ids("sessionIds")
                 if (order.add(id)) workspaces.put(id, row.put("sessionIds", JSONArray()))
-                val destination = workspaces.getJSONObject(id).getJSONArray("sessionIds")
+                val kept = workspaces.getJSONObject(id)
+                if (row.has("defaultEnvironmentId")) {
+                    val envId = row.getString("defaultEnvironmentId")
+                    // Session logs refer to these IDs. Renaming one could silently redirect a chat.
+                    val owner = environmentOwners.put(envId, id)
+                    require(owner == null || owner == id) { "Conflicting workspace environment owners" }
+                    val environment = tables.getJSONObject("environments").getJSONObject(envId)
+                    if (kept === row) {
+                        environments.put(envId, environment)
+                    } else if (kept.has("path")) {
+                        // Our copy still has a v2 main directory. Keep it while adopting the
+                        // incoming environment identity and its ordered extra directories.
+                        environment.getJSONArray("resources").getJSONObject(0).put("path", kept.getString("path"))
+                        kept.remove("path")
+                        kept.put("defaultEnvironmentId", envId)
+                        environments.put(envId, environment)
+                    } else if (kept.getString("defaultEnvironmentId") != envId) {
+                        // Independently upgraded v2 copies can have different IDs. DSH drops
+                        // unowned environments, and a recorded environment/change never rebinds.
+                        require(sessions.all { it in claimed }) { "Conflicting environment for restored sessions" }
+                    }
+                }
+                val destination = kept.getJSONArray("sessionIds")
                 for (session in sessions) if (claimed.add(session)) destination.put(session)
             }
 
@@ -80,7 +100,15 @@ internal object WorkspaceRegistryMerge {
         }
 
         if (!current.has("unit")) current.put("unit", JSONObject().put("name", "workspace").put("version", 2))
-        current.getJSONObject("tables").put("workspaces", workspaces)
+        val tables = current.getJSONObject("tables").put("workspaces", workspaces)
+        if (useEnvironments) {
+            current.getJSONObject("unit").put("version", 3)
+            tables.put("environments", environments)
+            for (id in order) {
+                val row = workspaces.getJSONObject(id)
+                if (row.has("path")) WorkspaceRegistrySchema.addDirectory(current, row, row.getString("path"))
+            }
+        }
         global.put("initialized", initialized)
         global.put("workspaceIds", JSONArray(order))
         global.put("archivedSessionIds", JSONArray(archived))
@@ -89,12 +117,5 @@ internal object WorkspaceRegistryMerge {
         return current
     }
 
-    private fun JSONObject.ids(key: String): List<String> {
-        val array = getJSONArray(key)
-        return List(array.length()) { i ->
-            val id = array.get(i)
-            require(id is String && id.isNotBlank()) { "Invalid ID in $key" }
-            id
-        }
-    }
+    private fun JSONObject.ids(key: String) = WorkspaceRegistrySchema.ids(this, key)
 }

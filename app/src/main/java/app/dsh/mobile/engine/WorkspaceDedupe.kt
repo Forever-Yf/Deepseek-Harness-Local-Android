@@ -1,11 +1,12 @@
 package app.dsh.mobile.engine
 
 /**
- * 工作区注册表「同一个 path 被多个 workspace 认领」的合并计划。
+ * 旧版 v2 工作区注册表「同一个 path 被多个 workspace 认领」的合并计划。
+ * v3 已允许多个工作区共用一个目录，不能对其调用这个计划。
  *
  * ## 为什么需要（真机事故，2026-11-27）
  *
- * 上游 `dsh-workspace` 的 `WorkspaceRegistry.validateStoredState` 有一条硬约束：
+ * 0.4 之前的 `dsh-workspace` 的 `WorkspaceRegistry.validateStoredState` 有一条硬约束：
  * **同一个 path 只能被一个 workspace 认领**。违反时它 `throw`：
  *
  * ```

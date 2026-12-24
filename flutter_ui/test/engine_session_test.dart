@@ -66,6 +66,13 @@ void main() {
           'origin': 'subagent',
           'parentSessionId': 'root',
         },
+        {'sessionId': 'side', 'updatedAt': 4, 'origin': 'side'},
+        {
+          'sessionId': 'rewound',
+          'updatedAt': 0,
+          'origin': 'rewind',
+          'parentSessionId': 'root',
+        },
         {
           'sessionId': 'old',
           'updatedAt': 1,
@@ -73,11 +80,12 @@ void main() {
         },
       ],
     });
-    expect(rows.map((r) => r.id), ['root', 'old']);
+    expect(rows.map((r) => r.id), ['root', 'old', 'rewound']);
     expect(rows.first.running, isTrue);
     expect(rows.first.cwd, '/workspace');
     expect(rows.first.openable, isTrue);
-    expect(rows.last.openable, isFalse);
+    expect(rows[1].openable, isFalse);
+    expect(rows.last.openable, isTrue);
   });
   test('malformed catalog cannot be reported as an empty success', () {
     expect(

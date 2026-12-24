@@ -11,17 +11,23 @@ import java.nio.file.StandardCopyOption
 internal object WorkspaceSessionVisibility {
     private const val TAG = "WorkspaceSessionVisibility"
     private const val CLIENT = "lib/node_modules/@deepseek-ai/dsh-client-ui-workspace/lib/client.js"
-    private const val PREFIX = "function sessionVisible(session,current,archived,archivedFilter){" +
-        "if(session.origin===`subagent`)return false;"
+    private const val SIGNATURE = "function sessionVisible(session,current,archived,archivedFilter){"
+    private val originFilters = listOf(
+        "if(session.origin===`subagent`)return false;",
+        "if(session.origin===`subagent`||session.origin===`side`)return false;",
+    )
     private const val BLANK_GUARD = "if(session.blank&&session.id!==current)return false;"
     private const val ARCHIVE_FILTER = "switch(archivedFilter){"
-    private const val ANCHOR = PREFIX + BLANK_GUARD + ARCHIVE_FILTER
 
     /** Expose empty sessions while keeping the workspace client's archive and origin checks. */
     internal fun patch(source: String): String {
-        val offset = source.indexOf(ANCHOR)
-        if (offset < 0 || source.indexOf(ANCHOR, offset + 1) >= 0) return source
-        val guardStart = offset + PREFIX.length
+        val offset = source.indexOf(SIGNATURE)
+        if (offset < 0 || source.indexOf(SIGNATURE, offset + 1) >= 0) return source
+        val originStart = offset + SIGNATURE.length
+        val originFilter = originFilters.singleOrNull {
+            source.startsWith(it + BLANK_GUARD + ARCHIVE_FILTER, originStart)
+        } ?: return source
+        val guardStart = originStart + originFilter.length
         return source.removeRange(guardStart, guardStart + BLANK_GUARD.length)
     }
 

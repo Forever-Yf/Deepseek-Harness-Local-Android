@@ -6,7 +6,11 @@ import java.io.IOException
  * DSH checks both the header's working directory and the enclosing project key.
  * Redirect only session IDs actually assigned to a relocated workspace.
  */
-internal class BackupSessionPaths(private val moves: Map<String, SessionHeaderMove.Move>) {
+internal class BackupSessionPaths(
+    legacyMoves: Map<String, SessionHeaderMove.Move>,
+    private val environments: Map<String, Map<String, String>> = emptyMap(),
+) {
+    val moves = legacyMoves.toMutableMap()
     private val prefixes = mutableMapOf<String, String>()
     private val log = Regex("""sessions/[^/]+/([A-Za-z0-9_-]+)/session\.v4\.jsonl(?:\.zstd)?""")
     private val keys = mutableMapOf<String, String>()
@@ -30,10 +34,19 @@ internal class BackupSessionPaths(private val moves: Map<String, SessionHeaderMo
     }
 
     fun index(names: Set<String>) {
-        if (moves.isEmpty()) return
+        if (moves.isEmpty() && environments.isEmpty()) return
+        val indices = java.util.IdentityHashMap<Map<String, String>, Map<String, List<String>>>()
         for (name in names) {
             val id = log.matchEntire(name)?.groupValues?.get(1) ?: continue
-            val move = moves[id] ?: continue
+            // v3 sessions keep their original cwd even if the main resource changes.
+            // Leave a previous cwd (or _no-cwd) alone. v2 still requires an exact match.
+            val candidates = environments[id]
+            val move = if (candidates == null) moves[id] ?: continue else {
+                val index = indices.getOrPut(candidates) { candidates.keys.groupBy(::key) }
+                val matches = index[name.substringAfter('/').substringBefore('/')] ?: continue
+                val from = matches.singleOrNull() ?: throw IOException("Ambiguous workspace for session: $id")
+                SessionHeaderMove.Move(id, from, candidates.getValue(from)).also { moves[id] = it }
+            }
             val source = "sessions/${key(move.from)}/$id/"
             val target = "sessions/${key(move.to)}/$id/"
             if (!name.startsWith(source)) throw IOException("Unexpected session location: $id")

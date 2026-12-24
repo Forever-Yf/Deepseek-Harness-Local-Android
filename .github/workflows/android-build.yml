@@ -371,7 +371,7 @@ jobs:
         run: |
           flutter test --no-pub --reporter expanded \
             test/appearance_allowlist_test.dart test/engine_workspace_test.dart \
-            test/chat_reducer_test.dart test/engine_session_test.dart \
+            test/chat_reducer_test.dart test/engine_session_test.dart test/dsh_session_projection_test.dart \
             test/connection_recovery_test.dart test/maintenance_settings_test.dart
 
       - uses: actions/setup-java@v4
@@ -1164,6 +1164,9 @@ jobs:
       - name: 验证默认工作区、引擎健康、端口冲突与重启
         run: |
           args=("$APK_UNDER_TEST")
+          if [[ "$GITHUB_REF" == refs/heads/integrate/dsh-0.4.* && "${{ matrix.install }}" == upgrade ]]; then
+            export VERIFY_WORKSPACE_04=1
+          fi
           if [[ "${{ matrix.install }}" != fresh ]]; then args+=(previous.apk); fi
           python3 -u scripts/test-android-startup.py "${args[@]}"
 

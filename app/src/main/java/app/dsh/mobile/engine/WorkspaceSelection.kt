@@ -6,7 +6,14 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 
-internal data class WorkspaceChoice(val id: String, val label: String, val path: String)
+internal data class WorkspaceChoice(val id: String, val label: String, val path: String) {
+    companion object {
+        // Bind the selection to the exact ordered resources shown in the picker.
+        // Identical directories can belong to different v3 workspaces.
+        fun environment(id: String, row: JSONObject, paths: List<String>) =
+            "environment:" + JSONArray().put(id).put(row.opt("defaultEnvironmentId") ?: JSONObject.NULL).put(JSONArray(paths))
+    }
+}
 
 internal data class WorkspaceExportRequest(
     val selected: Set<String>,
@@ -34,6 +41,7 @@ internal class WorkspaceSelection(
     private val loose = legacy?.let { "${it.path}/*" }
     private var hasLoose = false
     private val includeLoose = selected == null || (loose != null && loose in selected)
+    private val kept = linkedSetOf<String>()
     private val directories = linkedMapOf<String, File>()
     val choices: List<WorkspaceChoice>
 
@@ -55,40 +63,59 @@ internal class WorkspaceSelection(
         val doc = registry?.let(::JSONObject)
         val rows = doc?.optJSONObject("tables")?.optJSONObject("workspaces")
         val pending = doc?.optJSONObject("global")?.optJSONObject("pendingMutation")?.opt("workspaceId")
-        if (rows != null) for (id in rows.keys()) {
-            if (id == pending) continue
-            val row = rows.getJSONObject(id)
-            val path = row.opt("path") as? String ?: continue
+        fun authorized(path: String): File? {
             val dir = when {
                 path.startsWith("/ws/") -> layout.activeWorkspaces.resolve(path.removePrefix("/ws/"))
                 path.startsWith("/dsh/workspaces/") -> layout.workspaces.resolve(path.removePrefix("/dsh/workspaces/"))
                 path.startsWith("${layout.home}/workspaces/") -> layout.workspaces.resolve(path.removePrefix("${layout.home}/workspaces/"))
                 else -> File(path)
             }
-            if (!dir.isAbsolute || dir.toPath().normalize() != dir.toPath()) continue
-            val title = row.optString("title").ifBlank { dir.name }
-            if (path in layout.expiredWorkspaces) {
-                candidates[dir] = title
-                continue
-            }
-            // Only recognize descendants of already authorized roots. Never follow
-            // a registry path into a different directory to discover more projects.
-            val parent = generateSequence(dir) { it.parentFile }.firstOrNull { it in candidates } ?: continue
+            if (!dir.isAbsolute || dir.toPath().normalize() != dir.toPath()) return null
+            if (path in layout.expiredWorkspaces) return dir
+            // Registry paths are never grants. Inspect descendants only after finding
+            // an authorized parent, and check each component before following it.
+            val parent = generateSequence(dir) { it.parentFile }.firstOrNull { it in candidates } ?: return null
             if (dir != parent) {
                 val chain = generateSequence(dir) { it.parentFile }.takeWhile { it != parent }.toList()
-                if (chain.asReversed().any { it.name == "node_modules" || Files.isSymbolicLink(it.toPath()) }) continue
-                if (!dir.isDirectory) continue
+                if (chain.asReversed().any { it.name == "node_modules" || Files.isSymbolicLink(it.toPath()) }) return null
+                if (!dir.isDirectory) return null
             }
-            candidates[dir] = title
-            directories[id] = dir
+            return dir
         }
+        fun enable(dir: File) {
+            enabled.add(dir)
+            ancestors.addAll(generateSequence(dir.parentFile) { it.parentFile })
+        }
+        val grouped = hashSetOf<File>()
         choices = buildList {
-            for ((dir, label) in candidates) {
-                add(WorkspaceChoice(dir.path, label, dir.path))
-                if (selected == null || dir.path in selected) {
-                    enabled.add(dir)
-                    ancestors.addAll(generateSequence(dir.parentFile) { it.parentFile })
+            if (rows != null) for (id in rows.keys()) {
+                if (id == pending) continue
+                val row = rows.getJSONObject(id)
+                val paths = WorkspaceRegistrySchema.paths(doc, row)
+                val dirs = paths.mapIndexedNotNull { i, path -> authorized(path)?.let { i to it } }
+                if (dirs.isEmpty()) continue
+                val primary = dirs.first().second
+                val title = row.optString("title").ifBlank { primary.name }
+                val choice = if (WorkspaceRegistrySchema.version(doc) == 3) {
+                    val key = WorkspaceChoice.environment(id, row, paths)
+                    add(WorkspaceChoice(key, title, dirs.joinToString("\n") { it.second.path }))
+                    dirs.mapTo(grouped) { it.second }
+                    key
+                } else primary.path
+                val include = selected == null || choice in selected
+                if (include) kept.add(id)
+                for ((index, dir) in dirs) {
+                    candidates[dir] = title
+                    if (include) {
+                        enable(dir)
+                        directories[WorkspaceBackup.resourceKey(id, index)] = dir
+                    }
                 }
+            }
+            for ((dir, label) in candidates) {
+                if (dir in grouped) continue
+                add(WorkspaceChoice(dir.path, label, dir.path))
+                if (selected == null || dir.path in selected) enable(dir)
             }
             if (hasLoose && loose != null) add(WorkspaceChoice(loose, "workspaces/*", loose))
         }.sortedBy { it.path }
@@ -106,8 +133,7 @@ internal class WorkspaceSelection(
         val rows = tables.optJSONObject("workspaces") ?: JSONObject()
         val selectedRows = JSONObject()
         val ids = linkedSetOf<String>()
-        val kept = directories.filterValues { it in enabled }
-        for (id in kept.keys) {
+        for (id in kept) {
             val row = rows.getJSONObject(id)
             val sessions = row.getJSONArray("sessionIds")
             for (i in 0 until sessions.length()) ids.add(sessions.getString(i))
@@ -124,13 +150,14 @@ internal class WorkspaceSelection(
             }
             global.put(key, result)
         }
-        restrict("workspaceIds", kept.keys)
+        restrict("workspaceIds", kept)
         restrict("archivedSessionIds", ids)
         restrict("pinnedSessionIds", ids)
         global.remove("pendingMutation")
         if (global.optString("defaultWorkspaceId") !in kept) global.remove("defaultWorkspaceId")
         doc.put("global", global)
-        return Snapshot(doc.toString(), ids, kept)
+        WorkspaceRegistrySchema.pruneEnvironments(doc)
+        return Snapshot(doc.toString(), ids, directories)
     }
 
     data class Snapshot(val registry: String?, val sessions: Set<String>, val projects: Map<String, File>) {

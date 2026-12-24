@@ -29,6 +29,10 @@ internal class WorkspaceBackup(
         // A workspace id is an opaque string, not necessarily a UUID or a safe filename.
         private fun key(id: String) = Base64.getUrlEncoder().withoutPadding().encodeToString(id.toByteArray())
 
+        // Keep the old key for the main directory. A dot is outside the Base64URL alphabet,
+        // so extra resources cannot collide with any workspace id, even a caller-supplied one.
+        fun resourceKey(id: String, index: Int) = key(id) + if (index == 0) "" else ".$index"
+
         private fun prefix(name: String): String? {
             if (name.startsWith(PUBLIC)) return PUBLIC
             if (!name.startsWith(PRIVATE) && !name.startsWith(SHARED)) return null
@@ -45,10 +49,22 @@ internal class WorkspaceBackup(
 
         private fun File.inside(root: File) = this == root || path.startsWith("${root.path}/")
 
-        private fun rows(registry: JSONObject?): Map<String, JSONObject> {
-            val table = registry?.optJSONObject("tables")?.optJSONObject("workspaces") ?: return emptyMap()
+        private data class Resource(
+            val id: String, val index: Int, val row: JSONObject, val value: JSONObject, val dir: File?,
+        ) {
+            val key = resourceKey(id, index)
+        }
+
+        private fun resources(registry: JSONObject?): List<Resource> = buildList {
+            val table = registry?.optJSONObject("tables")?.optJSONObject("workspaces") ?: return@buildList
             val pending = registry.optJSONObject("global")?.optJSONObject("pendingMutation")?.opt("workspaceId")
-            return table.keys().asSequence().filter { it != pending }.associateWith { table.getJSONObject(it) }
+            for (id in table.keys()) {
+                if (id == pending) continue
+                val row = table.getJSONObject(id)
+                WorkspaceRegistrySchema.resources(registry, row).forEachIndexed { index, value ->
+                    add(Resource(id, index, row, value, value.directory()))
+                }
+            }
         }
 
         private fun JSONObject.directory(): File? {
@@ -80,8 +96,8 @@ internal class WorkspaceBackup(
             if (!publicDefault.safe()) throw IOException("Unexpected symbolic link in workspace: $publicDefault")
             projects[publicDefault] = PUBLIC.dropLast(1)
         }
-        for ((id, row) in rows(registry?.let(::JSONObject))) {
-            val dir = row.directory() ?: continue
+        for (resource in resources(registry?.let(::JSONObject))) {
+            val dir = resource.dir ?: continue
             val kind = when {
                 dir.inside(native) -> PRIVATE
                 dir.inside(legacy) || dir.inside(publicDefault) -> continue
@@ -90,7 +106,7 @@ internal class WorkspaceBackup(
                 else -> continue
             }
             if (!dir.safe()) throw IOException("Unexpected symbolic link in workspace: $dir")
-            if (dir.exists()) projects.putIfAbsent(dir, kind + key(id))
+            if (dir.exists()) projects.putIfAbsent(dir, kind + resource.key)
         }
         // A registered subproject already travels with its ancestor, including empty directories.
         return buildMap {
@@ -107,16 +123,16 @@ internal class WorkspaceBackup(
         val authorized = roots.filterKeys { it.startsWith(PRIVATE) || it.startsWith(SHARED) }
             .entries.associate { it.value to it.key }
         val byPath = linkedMapOf<File, String>()
-        for ((id, dir) in selected) byPath.putIfAbsent(dir, id)
+        for ((key, dir) in selected) byPath.putIfAbsent(dir, key)
         return buildMap {
             putAll(roots.filterKeys { !it.startsWith(PRIVATE) && !it.startsWith(SHARED) })
-            for ((dir, id) in byPath) {
+            for ((dir, key) in byPath) {
                 val chain = generateSequence(dir) { it.parentFile }
                 val root = chain.firstOrNull { it in authorized } ?: continue
                 if (chain.drop(1).any { it in byPath }) continue
                 val kind = if (authorized.getValue(root).startsWith(PRIVATE)) PRIVATE else SHARED
                 if (!dir.safe() || !dir.isDirectory) throw IOException("Workspace changed: $dir")
-                put(kind + key(id), dir)
+                put(kind + key, dir)
             }
         }
     }
@@ -126,9 +142,10 @@ internal class WorkspaceBackup(
         val registry: String?,
         private val roots: Map<String, File>,
         val sessionMoves: Map<String, SessionHeaderMove.Move> = emptyMap(),
+        val environments: Map<String, Map<String, String>> = emptyMap(),
     ) {
         fun sameDestinations(other: Restore): Boolean =
-            roots == other.roots && sessionMoves == other.sessionMoves
+            roots == other.roots && sessionMoves == other.sessionMoves && environments == other.environments
 
         /** Pass raw ZIP names, preserving the trailing slash on directories. Recheck before writing. */
         fun resolve(name: String): File? {
@@ -164,8 +181,20 @@ internal class WorkspaceBackup(
         if (entries.isEmpty() && !hasLegacyDefault) return Restore(original, incoming, emptyMap())
         val local = original?.let(::JSONObject)
         val backup = incoming?.let(::JSONObject)
-        val current = rows(local)
-        val projects = rows(backup)
+        val current = resources(local).groupBy { it.id }
+        val projects = resources(backup)
+        // An environment can be reordered after a backup. Never route a file into an
+        // unrelated directory solely because it now occupies the same slot.
+        fun localResource(resource: Resource): Resource? {
+            val existing = current[resource.id] ?: return null
+            val dir = resource.dir ?: return null
+            val mapped = privateDestination(dir)
+            val fallback = native.resolve("Restored/${resource.key}")
+            if (resource.index > 0 && existing.singleOrNull()?.row?.has("path") == true) return null
+            return existing.firstOrNull { it.dir == dir || it.dir == mapped || it.dir == fallback }
+                ?: existing.singleOrNull()?.takeIf { resource.index == 0 }
+                ?: throw IOException("Local workspace directories changed: ${resource.id}")
+        }
         val roots = mutableMapOf<String, File>()
         val moved = mutableMapOf<File, File>()
         if (PUBLIC in entries) {
@@ -177,12 +206,13 @@ internal class WorkspaceBackup(
                 else -> legacy.resolve(BackupLayout.DEFAULT)
             }
         }
-        for ((id, row) in projects) {
-            val source = row.directory() ?: continue
-            val key = key(id)
+        for (resource in projects) {
+            val source = resource.dir ?: continue
+            val key = resource.key
             val privatePrefix = "$PRIVATE$key/"
             val sharedPrefix = "$SHARED$key/"
-            val target = current[id]?.directory()?.takeIf(::localTarget)
+            if (privatePrefix !in entries && sharedPrefix !in entries) continue
+            val target = localResource(resource)?.dir?.takeIf(::localTarget)
             val prefix: String
             val dest: File
             when {
@@ -202,9 +232,15 @@ internal class WorkspaceBackup(
             moved[source] = dest
         }
         val sessionMoves = mutableMapOf<String, SessionHeaderMove.Move>()
+        // Share one path map per environment. A workspace can have many directories
+        // and many conversations. Do not build their Cartesian product in memory.
+        val environmentMoves = mutableMapOf<String, Map<String, String>>()
+        val byWorkspace = mutableMapOf<String, MutableMap<String, String>>()
         // Map nested registrations too, even though only the outer project has a ZIP prefix.
-        for ((id, row) in projects) {
-            val source = row.directory() ?: continue
+        for (resource in projects) {
+            val id = resource.id
+            val row = resource.row
+            val source = resource.dir ?: continue
             val ancestor = generateSequence(source) { it.parentFile }.firstOrNull { it in moved }
             val dest = if (ancestor != null) {
                 moved.getValue(ancestor).resolve(source.relativeTo(ancestor))
@@ -228,20 +264,29 @@ internal class WorkspaceBackup(
                 root.resolve(path.substringAfter(marker).removeSuffix("/"))
             }
             if (!dest.safe()) throw IOException("Unexpected symbolic link in workspace: $dest")
-            val old = current[id]
-            if (old != null && old.directory() != source && old.directory() != dest) {
+            val old = localResource(resource)
+            if (old != null && old.dir != source && old.dir != dest) {
                 throw IOException("Local workspace has a different inaccessible directory: $id")
             }
             if (source == dest) continue
-            row.put("path", dest.path)
+            resource.value.put("path", dest.path)
             val sessions = row.getJSONArray("sessionIds")
-            for (i in 0 until sessions.length()) {
-                val session = sessions.getString(i)
-                sessionMoves[session] = SessionHeaderMove.Move(session, source.path, dest.path)
+            if (row.has("defaultEnvironmentId")) {
+                val paths = byWorkspace.getOrPut(id) {
+                    val mapping = mutableMapOf<String, String>()
+                    for (i in 0 until sessions.length()) environmentMoves[sessions.getString(i)] = mapping
+                    mapping
+                }
+                paths[source.path] = dest.path
+            } else {
+                for (i in 0 until sessions.length()) {
+                    val session = sessions.getString(i)
+                    sessionMoves[session] = SessionHeaderMove.Move(session, source.path, dest.path)
+                }
             }
             // A stale local grant would otherwise win the merge over the private fallback.
-            if (old?.directory() == source) old.put("path", dest.path)
+            if (old?.dir == source) old.value.put("path", dest.path)
         }
-        return Restore(local?.toString(), backup?.toString(), roots, sessionMoves)
+        return Restore(local?.toString(), backup?.toString(), roots, sessionMoves, environmentMoves)
     }
 }

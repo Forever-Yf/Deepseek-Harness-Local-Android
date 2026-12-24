@@ -845,8 +845,8 @@ object EngineConfig {
      * 修复 `storages/workspace.json` 里失效的工作区路径。
      *
      * ## 为什么需要（用户反馈：数据迁移完成后选择工作区提示 unavailable）
-     * 引擎把工作区列表存在 `$DSH_HOME/storages/workspace.json`，每个工作区带绝对
-     * `path`。而本应用为了「卸载不丢数据」会把 `workspaces/` 软链到公开目录
+     * 引擎把工作区列表存在 `$DSH_HOME/storages/workspace.json`。v2 的 `path` 在工作区记录上，
+     * v3 在其默认环境的有序 `resources` 里。本应用为了「卸载不丢数据」会把 `workspaces/` 软链到公开目录
      * （Documents/dshdata 或 app external）；升级、授权变化、迁移都会让**软链
      * 目标变化**，但注册表里的绝对路径仍是旧值：
      *
@@ -855,7 +855,7 @@ object EngineConfig {
      *   → workspaceRegistry 解析失败 → workspace / storageDomain 起不来
      *   → directoryPickerController 缺失 → 选工作区直接报 unavailable
      *
-     * 仅修复有明确挂载映射的路径和已迁移的受管默认项目，要求目标目录存在，再合并重复登记。
+     * 仅修复有明确挂载映射的路径和已迁移的受管默认项目，要求目标目录存在。仅 v2 合并重复路径。
      * 缺失的目录或仅在容器内可见的路径不能凭同名推断。0 表示没有可安全写回的改动。
      *
      * [FullRepair] 在引擎停止后调用，读写及解析失败必须传给其 runStep。

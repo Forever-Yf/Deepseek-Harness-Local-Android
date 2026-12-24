@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 import http.client
 import json
+import os
 from pathlib import Path
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -248,6 +249,38 @@ def launch(occupied, first=False, legacy=False):
     return web, bridge
 
 
+def registry_snapshot(version):
+    """Read only the synthetic account on a disposable CI emulator."""
+    assert os.environ.get("GITHUB_ACTIONS") == "true" and adb("get-serialno").startswith("emulator-")
+    path = f"/data/user/0/{PACKAGE}/files/dsh-home/storages/workspace.json"
+    for _ in range(30):
+        raw = adb("shell", f"test -f {path} && cat {path}", check=False)
+        if raw:
+            doc = json.loads(raw)
+            if (doc["unit"]["version"] == version and doc.get("global") and
+                    doc["global"].get("workspaceIds") and not doc["global"].get("pendingMutation")):
+                return doc
+        time.sleep(1)
+    raise AssertionError(f"Workspace v{version} was not initialized")
+
+
+def verify_workspace_upgrade(before, after):
+    assert before["unit"]["version"] == 2 and after["unit"]["version"] == 3
+    order = before["global"]["workspaceIds"]
+    assert order and [wid for wid in after["global"]["workspaceIds"] if wid in order] == order
+    environments = set()
+    for wid in order:
+        old = before["tables"]["workspaces"][wid]
+        new = after["tables"]["workspaces"][wid]
+        env = new["defaultEnvironmentId"]
+        assert env and env not in environments
+        environments.add(env)
+        resources = after["tables"]["environments"][env]["resources"]
+        assert resources[0] == {"kind": "dir", "path": old["path"]}
+        assert set(old["sessionIds"]) <= set(new["sessionIds"])
+    print("PASS workspace v2 to v3, retained directories and membership", len(order), flush=True)
+
+
 def main():
     assert adb("shell", "getprop", "ro.kernel.qemu") == "1", "requires the CI emulator"
     candidate = sys.argv[1]
@@ -257,6 +290,7 @@ def main():
     adb("install", "-r", previous or candidate)
     adb("shell", "appops", "set", PACKAGE, "MANAGE_EXTERNAL_STORAGE", "allow")
     adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS", check=False)
+    original = None
     if previous:
         launch((), first=True, legacy=True)
         for _ in range(30):
@@ -265,6 +299,12 @@ def main():
             time.sleep(1)
         else:
             raise AssertionError("previous release failed to create a default workspace")
+        if os.environ.get("VERIFY_WORKSPACE_04") == "1":
+            assert os.environ.get("GITHUB_ACTIONS") == "true" and adb("get-serialno").startswith("emulator-")
+            adb("root")
+            adb("wait-for-device")
+            assert adb("shell", "id", "-u") == "0"
+            original = registry_snapshot(2)
         adb("shell", "am", "force-stop", PACKAGE)
         adb("shell", f"echo preserved > {marker}")
         adb("install", "-r", candidate)
@@ -297,11 +337,15 @@ def main():
                             time.sleep(1)
                         else:
                             raise AssertionError("default workspace not found")
+                        if original:
+                            verify_workspace_upgrade(original, registry_snapshot(3))
                         verify_native_chat()
                     if previous and i == 1:
                         assert adb("shell", f"cat {marker}") == "preserved"
                         log = adb("logcat", "-d", "-s", "RuntimeInstaller")
                         assert f"runtime {version} already installed" in log, "bundled runtime not retained"
+                        if original:
+                            verify_workspace_upgrade(original, registry_snapshot(3))
                         print("PASS signed upgrade, workspace file and bundled runtime retained", version)
                     if occupied == (3080, 3083):
                         adb("shell", "am", "force-stop", PACKAGE)

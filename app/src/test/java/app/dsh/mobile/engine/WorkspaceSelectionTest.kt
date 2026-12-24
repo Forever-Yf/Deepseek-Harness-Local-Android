@@ -132,4 +132,93 @@ class WorkspaceSelectionTest {
         for (name in selectedFiles) assertEquals("abc", destination.home.resolve(name).readText())
         for (name in otherFiles) assertFalse(destination.home.resolve(name).exists())
     }
+
+    private fun v3(a: File, b: File, c: File): String = """{
+        "unit":{"name":"workspace","version":3},
+        "global":{"initialized":true,"workspaceIds":["first","second"],"defaultWorkspaceId":"second",
+            "archivedSessionIds":["other"],"pinnedSessionIds":["saved"]},
+        "tables":{"workspaces":{
+            "first":{"title":"First","defaultEnvironmentId":"env-a","createdAt":"c","updatedAt":"u","sessionIds":["saved"]},
+            "second":{"title":"Second","defaultEnvironmentId":"env-b","createdAt":"c","updatedAt":"u","sessionIds":["other"]}},
+        "environments":{
+            "env-a":{"createdAt":"c","updatedAt":"u","resources":[
+                {"kind":"dir","path":${JSONObject.quote(a.path)}},{"kind":"dir","path":${JSONObject.quote(b.path)}}]},
+            "env-b":{"createdAt":"c","updatedAt":"u","resources":[
+                {"kind":"dir","path":${JSONObject.quote(a.path)}},{"kind":"dir","path":${JSONObject.quote(c.path)}}]}
+        }}}"""
+
+    @Test fun v3PickerGroupsResourcesAndKeepsSessionOnItsOriginalDirectory() {
+        val node = System.getenv("PATH").orEmpty().split(File.pathSeparator)
+            .map { File(it, "node") }.firstOrNull { it.canExecute() }
+        assumeTrue("requires a host Node runtime", node != null)
+        val layout = newLayout("old")
+        val restored = newLayout("new")
+        val native = layout.home.parentFile!!.resolve("native-workspaces")
+        val a = native.resolve("same")
+        val b = native.resolve("other/child")
+        val c = native.resolve("other")
+        a.resolve("one.txt").save("1".toByteArray())
+        b.resolve("two.txt").save("2".toByteArray())
+        c.resolve("excluded.txt").save("3".toByteArray())
+        layout.registry.save(v3(a, b, c).toByteArray())
+        val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        session(layout, b, "saved", digest)
+        session(layout, a, "other", digest)
+        val choices = DataExport.workspaceChoices(layout)
+        assertEquals(2, choices.size)
+        val first = choices.single { it.label == "First" }
+        assertEquals(listOf(a.path, b.path), first.path.lines())
+        val request = WorkspaceExportRequest(setOf(first.id), choices.map { it.id }.toSet(), false)
+        val zip = tmp.newFile()
+        val summary = zip.outputStream().use {
+            DataExport.exportTo(layout, it, "app", "engine", request = request, node = node, cacheDir = tmp.root)
+        }
+        assertEquals(2, summary.workspaceFiles)
+        assertEquals(1, summary.sessionFiles)
+        ZipFile(zip).use { archive ->
+            val names = archive.entries().asSequence().map { it.name }.toList()
+            assertEquals(1, names.count { it.endsWith("/one.txt") })
+            assertFalse(names.any { it.endsWith("/excluded.txt") || "/other/session." in it })
+        }
+        val target = restored.home.parentFile!!.resolve("native-workspaces")
+        repeat(2) {
+            DataExport.importFrom(restored, zip, node = node, cacheDir = tmp.root)
+            val doc = JSONObject(restored.registry.readText())
+            WorkspaceRegistrySchema.validate(doc)
+            val tables = doc.getJSONObject("tables")
+            assertEquals(setOf("env-a"), tables.getJSONObject("environments").keys().asSequence().toSet())
+            val workspaces = tables.getJSONObject("workspaces")
+            assertEquals(1, workspaces.length())
+            assertEquals(listOf(target.resolve("same").path, target.resolve("other/child").path),
+                WorkspaceRegistrySchema.paths(doc, workspaces.getJSONObject("first")))
+            assertEquals("1", target.resolve("same/one.txt").readText())
+            assertEquals("2", target.resolve("other/child/two.txt").readText())
+            assertFalse(target.resolve("other/excluded.txt").exists())
+            assertTrue(restored.home.resolve(logPath(target.resolve("other/child"), "saved")).isFile)
+            assertTrue(restored.home.resolve(title("saved")).readText().contains("Title saved"))
+            assertFalse(restored.home.resolve(title("other")).exists())
+        }
+        // A resource reorder between the dialog and the system file picker invalidates the request.
+        layout.registry.writeText(v3(b, a, c))
+        assertThrows(java.io.IOException::class.java) {
+            DataExport.exportTo(layout, java.io.ByteArrayOutputStream(), "app", "engine", request = request)
+        }
+    }
+
+    @Test fun v3ExpiredSecondaryGrantIsCheckedOnlyForItsWorkspace() {
+        val base = newLayout("grants")
+        val a = base.home.parentFile!!.resolve("native-workspaces/common").apply { mkdirs() }
+        val b = tmp.root.canonicalFile.resolve("storage/Documents/revoked")
+        val c = a.resolve("project").apply { mkdirs() }
+        val layout = BackupLayout(base.home, tmp.root.resolve("storage"), null, base.workspaces,
+            BackupWorkspaceGrants(expired = setOf(b.path)))
+        layout.registry.save(v3(a, b, c).toByteArray())
+        val choices = DataExport.workspaceChoices(layout).associateBy { it.label }
+        val registry = layout.registry.readText()
+        assertThrows(java.io.IOException::class.java) { layout.exportRoots(registry) }
+        assertThrows(java.io.IOException::class.java) {
+            layout.exportRoots(registry, setOf(choices.getValue("First").id))
+        }
+        layout.exportRoots(registry, setOf(choices.getValue("Second").id))
+    }
 }
