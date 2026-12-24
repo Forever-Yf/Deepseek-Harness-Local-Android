@@ -229,3 +229,62 @@ test("#26: 1000 streaming updates cause no extra settings scans, a real dialog s
   assert.equal(writes.get("position"), "fixed");
   dispose();
 });
+
+test("#127: plugin-disabled storage recovers all three workspace services without moving user data",
+  {skip: !modules}, async t => {
+    const loadHost = name => import(pathToFileURL(resolve(modules, "@deepseek-ai", name, "lib/index.js")));
+    const {Context} = await loadHost("cordis");
+    const {parseEntryYaml, applyEntryPatches} = await loadHost("cordis-plugin-include");
+    const engine = readFileSync(new URL("java/app/dsh/mobile/engine/EngineConfig.kt", root), "utf8")
+      .replace(/^ *\|/gm, "");
+    const patch = parseEntryYaml(engine.slice(
+      engine.indexOf("- id: session-persistence-jsonl\n"), engine.indexOf("- id: webserver\n")));
+    const dir = mkdtempSync(join(tmpdir(), "dsh-storage-"));
+    t.after(() => rmSync(dir, {recursive: true, force: true}));
+    const customRoot = join(dir, "custom-root");
+    const base = ["storage", "storage-json", "storage-domain", "session-persistence-jsonl",
+      "workspace", "workspace-controller"].map(id => ({
+        id, name: "@deepseek-ai/dsh-" + (id === "workspace-controller" ? "api-" : "") + id,
+      }));
+    const prior = applyEntryPatches(base, [
+      {id: "storage", disabled: true},
+      {id: "storage-json", disabled: true, config: {root: customRoot}},
+      {id: "workspace", isolate: {workspaceRegistry: "private-space"}},
+    ]).data;
+    const fixed = applyEntryPatches(prior, patch, message => assert.fail(message)).data;
+    assert.equal(fixed.find(row => row.id === "storage-json").config.root, customRoot);
+    assert.deepEqual(fixed.find(row => row.id === "workspace").isolate, {});
+    const required = ["directoryPickerController", "workspaceRegistry", "workspaceController"];
+
+    async function verify(rows, healthy) {
+      const ctx = new Context();
+      async function mount(name, config = {}) {
+        const pkg = await loadHost(name);
+        await ctx.plugin(pkg.default ?? pkg, config).await();
+      }
+      try {
+        await mount("dsh-typert-registry");
+        await mount("dsh-api-remote-access");
+        await mount("dsh-host-directory-picker-browse");
+        for (const row of rows) {
+          if (row.disabled) continue;
+          // Resolve the two host path expressions in this test's temporary home.
+          const config = row.id === "session-persistence-jsonl" ? {root: join(dir, "sessions")}
+            : row.id === "workspace-controller" ? {documentsDirectory: dir} : row.config;
+          await mount(row.name.split("/")[1], config);
+        }
+        for (const key of required) assert.equal(!!ctx.get(key), healthy, key);
+        if (!healthy) return;
+        const picker = ctx.get("directoryPickerController");
+        const path = await picker.createDirectory(dir, "project");
+        assert((await picker.list(dir)).entries.some(entry => entry.path === path));
+        await ctx.get("workspaceRegistry").create(path, "test-workspace");
+        assert.match(readFileSync(join(customRoot, "workspace.json"), "utf8"), /test-workspace/);
+      } finally {
+        await ctx.fiber.dispose();
+      }
+    }
+
+    await verify(prior, false);
+    await verify(fixed, true);
+  });

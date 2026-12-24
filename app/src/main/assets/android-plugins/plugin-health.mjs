@@ -49,6 +49,8 @@ const CRITICAL_ROWS = {
   "workspace": "@deepseek-ai/dsh-workspace",
   "workspace-controller": "@deepseek-ai/dsh-api-workspace-controller",
   "webserver": "@deepseek-ai/dsh-host-webserver",
+  "storage": "@deepseek-ai/dsh-storage",
+  "storage-json": "@deepseek-ai/dsh-storage-json",
   "storage-domain": "@deepseek-ai/dsh-storage-domain",
   "session-persistence-jsonl": "@deepseek-ai/dsh-session-persistence-jsonl",
 };
@@ -63,6 +65,8 @@ const SERVICE_ROWS = {
   directoryPickerController: [["workspace-controller", "@deepseek-ai/dsh-api-workspace-controller"]],
   workspaceRegistry: [
     ["workspace", CRITICAL_ROWS["workspace"]],
+    ["storage", CRITICAL_ROWS["storage"]],
+    ["storage-json", CRITICAL_ROWS["storage-json"]],
     ["storage-domain", CRITICAL_ROWS["storage-domain"]],
     ["session-persistence-jsonl", CRITICAL_ROWS["session-persistence-jsonl"]],
   ],

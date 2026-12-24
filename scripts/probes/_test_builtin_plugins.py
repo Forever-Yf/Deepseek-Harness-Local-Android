@@ -137,7 +137,7 @@ sup = open(SUPERVISOR, encoding="utf-8").read()
 check("mobile-layout: boot 序列调用预装器（spawn 之前）",
       "ProfilePluginProvisioner.ensureAll" in sup)
 check("mobile-layout: 预装在 spawnEngine 之前",
-      sup.find("ProfilePluginProvisioner.ensureAll") < sup.find("spawnEngine(bootId)"),
+      0 <= sup.find("ProfilePluginProvisioner.ensureAll(ctx)") < sup.find("spawnEngine(bootId, linuxBootFault)"),
       "引擎运行中改 profile 会被退出时的写回吞掉")
 
 # 2b) 与设置页「官方推荐手机 UI」的接线（v1.4.67 的两套竖屏方案互斥）。

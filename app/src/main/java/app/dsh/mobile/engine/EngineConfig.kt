@@ -1436,6 +1436,16 @@ object EngineConfig {
             |    root: !!js dshHomePath('sessions')
             |  disabled: false
             |
+            |# The storage domain needs both the storage hub and its JSON backend.
+            |# Re-enable them without replacing the profile's custom storage root.
+            |- id: storage
+            |  name: '@deepseek-ai/dsh-storage'
+            |  disabled: false
+            |
+            |- id: storage-json
+            |  name: '@deepseek-ai/dsh-storage-json'
+            |  disabled: false
+            |
             |- id: storage-domain
             |  name: '@deepseek-ai/dsh-storage-domain'
             |  config:
@@ -1452,6 +1462,8 @@ object EngineConfig {
             |
             |- id: workspace
             |  name: '@deepseek-ai/dsh-workspace'
+            |  # The controllers must see this registry in the root service scope.
+            |  isolate: {}
             |  disabled: false
             |
             |- id: webserver
@@ -1670,21 +1682,6 @@ object EngineConfig {
 
             |""".trimMargin()
 
-        // v1.4.67：两套竖屏 UI 方案互斥，由设置里的「官方推荐手机 UI」决定。
-        //   · 开 → 自制三件套禁用（mobile-layout 由 profile bundle 提供，见下）；
-        //   · 关（默认）→ 反过来。
-        // v1.5.0：mobile-layout 已挪出 overlay（改成 profile 里的用户态插件），所以
-        // 这里只剩**三件套**这一个占位符。开关的「开」那一侧由
-        // ProfilePluginProvisioner 把插件挂到 bundles 实现，两边共用同一个开关值。
-        // 用字符串替换而不是三元拼进 trimMargin：那串 YAML 太长，拼表达式容易
-        // 在缩进上出错；这里只在最后做一次确定性替换。
-        // v1.6.3: 窄屏三件套移除后，overlay 里不再需要「自制 vs 官方」二选一的
-        // 占位符替换，body 原样写入。
-        val bodyFinal = body
-
-        runCatching {
-            if (!f.isFile || f.readText() != bodyFinal) f.writeText(bodyFinal)
-        }
         // The overlay references the plugins by relative path, so the files must
         // sit beside it. Deploy from assets (kept in sync by the same idempotent check).
         // ★逐文件独立部署 + 读回校验（反馈 709664af21e8 的成因之一，详见 PluginDeploy）。
@@ -1699,18 +1696,24 @@ object EngineConfig {
         val deployMissing = mutableListOf<String>()
         val deployFailed = mutableListOf<String>()
         var deployWritten = 0
+        var fastModeVerified = false
         fun deployAsset(rel: String) {
             val dst = File(f.parentFile, "android-plugins/$rel")
-            runCatching { ctx.assets.open("android-plugins/$rel").use { it.readBytes() } }
-                .onSuccess { bytes ->
-                    when (PluginDeploy.deploy(dst, bytes.toString(Charsets.UTF_8))) {
-                        PluginDeploy.Outcome.UNCHANGED -> Unit
-                        PluginDeploy.Outcome.WRITTEN,
-                        PluginDeploy.Outcome.REWRITTEN_AFTER_RENAME -> deployWritten += 1
-                        PluginDeploy.Outcome.FAILED -> deployFailed += rel
-                    }
-                }
-                .onFailure { deployMissing += rel }
+            val text = runCatching {
+                ctx.assets.open("android-plugins/$rel").bufferedReader().use { it.readText() }
+            }.getOrNull()
+            if (text.isNullOrEmpty()) {
+                deployMissing += rel
+                return
+            }
+            val outcome = runCatching { PluginDeploy.deploy(dst, text) }.getOrDefault(PluginDeploy.Outcome.FAILED)
+            when (outcome) {
+                PluginDeploy.Outcome.UNCHANGED -> Unit
+                PluginDeploy.Outcome.WRITTEN,
+                PluginDeploy.Outcome.REWRITTEN_AFTER_RENAME -> deployWritten += 1
+                PluginDeploy.Outcome.FAILED -> deployFailed += rel
+            }
+            if (rel == "fast-mode.mjs") fastModeVerified = outcome != PluginDeploy.Outcome.FAILED
         }
         runCatching {
             // 单文件插件（.mjs）：overlay 直接指向文件
@@ -1759,6 +1762,12 @@ object EngineConfig {
         if (deployFailed.isNotEmpty()) {
             Log.w(TAG, "android plugin deploy INCOMPLETE: some files are still the OLD version (" +
                 deployFailed.joinToString(",") + "). Old fast-mode is known to fail every turn on 0.2.2+ engines.")
+        }
+        // Never reference a leftover request hook if the current APK copy
+        // couldn't be read back. The other host services must stay available.
+        val bodyFinal = PluginDeploy.overlayForFastMode(body, fastModeVerified)
+        check(PluginDeploy.deploy(f, bodyFinal) != PluginDeploy.Outcome.FAILED) {
+            "Failed to verify the Android overlay"
         }
         // v1.5.0: 旧版把 mobile-layout 部署到 engine 目录并靠 overlay 挂载。升级后
         // 该目录已无人引用（overlay insert 已移除），清掉避免留下会被误认为

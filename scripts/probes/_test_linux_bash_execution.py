@@ -185,10 +185,18 @@ def main():
     ok('.put("interp", opt.interpPath)' in cap, 'Linux status exposes the active guest interpreter for ABI-safe probes')
     supervisor = (ROOT / 'app/src/main/java/app/dsh/mobile/engine/EngineSupervisor.kt').read_text(encoding='utf-8')
     overlay_fn = re.search(r'fun ensureAndroidOverlay\(.*mode: EngineModeSelector\.Mode', cfg, re.S)
-    resolve_at = supervisor.find('val engineMode = EngineModeSelector.resolve(ctx)')
+    decide_at = supervisor.find('val engineMode = if (linuxBootFault && EngineModeSelector.isLinuxEnabled(ctx))')
+    fallback_at = supervisor.find('EngineModeSelector.recordNativeFallback(LinuxStartupFault.reason)')
+    resolve_at = supervisor.find('EngineModeSelector.resolve(ctx)')
     overlay_at = supervisor.find('EngineConfig.ensureAndroidOverlay(ctx, engineMode)')
     ok(overlay_fn is not None, 'overlay accepts the resolved launch mode')
-    ok(resolve_at >= 0 and overlay_at > resolve_at, 'Linux mode resolves before MCP overlay generation')
+    ok(0 <= decide_at < fallback_at < resolve_at < overlay_at,
+       'Linux startup fallback and normal mode resolve before MCP overlay generation')
+    fault_at = supervisor.find('!linuxBootFault && LinuxStartupFault.shouldFallback(EngineModeSelector.lastMode, status)')
+    restart_at = supervisor.find('linuxBootFault = true')
+    classify_at = supervisor.find('deterministicFailure = failureSignature(status)')
+    ok(0 <= fault_at < restart_at < classify_at and 'continue' in supervisor[restart_at:classify_at],
+       'A Linux startup fault retries once before any plugin isolation')
     launcher = (ENGINE / 'LinuxEngineLauncher.kt').read_text(encoding='utf-8')
     ok('DSH_ANDROID_PRIV_MODE=' in launcher, 'Linux engine exports actual privilege mode')
     plugin = ROOT / 'app/src/main/assets/android-plugins/container-env.mjs'

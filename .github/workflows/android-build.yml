@@ -312,6 +312,7 @@ jobs:
               DSH_NODE_MODULES="$PWD/runtime-check/lib/node_modules" node --no-global-search-paths --test \
                 docs/reports/2026-11-17-conversation-parity-plugin-test/android-workspace-perf.test.mjs
               node --no-global-search-paths scripts/test-android-chat.mjs runtime-check
+              node --no-global-search-paths scripts/test-android-effort.mjs runtime-check
               node --no-global-search-paths scripts/test-linux-sharp.cjs runtime-check "${{ matrix.abi }}"
             fi
           fi

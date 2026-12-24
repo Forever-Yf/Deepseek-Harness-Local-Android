@@ -56,7 +56,7 @@ ordered = [
     'PluginRecovery.prepareForBoot(ctx)',
     'PluginKillSwitch.enforceBeforeBoot(ctx)',
     'ProfilePluginProvisioner.ensureAll(ctx)',
-    'spawnEngine(bootId)',
+    'spawnEngine(bootId, linuxBootFault)',
 ]
 positions = [pos(token) for token in ordered]
 check("all dependency anchors exist", all(p >= 0 for p in positions), str(positions))
@@ -101,7 +101,7 @@ check(
 )
 check(
     "stale lock heal runs before spawnEngine",
-    pos('runParallelInit("stale-locks")') < pos("spawnEngine(bootId)"),
+    0 <= pos('runParallelInit("stale-locks")') < pos("spawnEngine(bootId, linuxBootFault)"),
 )
 check("all tasks join at awaitAll", ").awaitAll()" in block)
 check("task failures are collected before continuing", "initResults.firstOrNull { it.isFailure }?.getOrThrow()" in block)

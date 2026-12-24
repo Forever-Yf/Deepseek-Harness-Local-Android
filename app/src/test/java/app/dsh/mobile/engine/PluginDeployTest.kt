@@ -22,6 +22,20 @@ import java.io.File
 class PluginDeployTest {
     @get:Rule val tmp = TemporaryFolder()
 
+    @Test fun skipOnlyUnverifiedFastModeAndRestoreOnNextSuccessfulBoot() {
+        val keep = "- insert:\n    - id: other\n      name: ./android-plugins/other.mjs"
+        val block = "- insert:\n    - id: android-fast-mode\n      name: ./android-plugins/fast-mode.mjs"
+        val full = "$block\n$keep"
+        val overlay = File(tmp.newFolder("overlay"), "android-overlay.yml").apply { writeText(full) }
+        val safe = PluginDeploy.overlayForFastMode(full, verified = false)
+        assertEquals(keep, safe.trim())
+        assertEquals(PluginDeploy.Outcome.WRITTEN, PluginDeploy.deploy(overlay, safe))
+        assertFalse(overlay.readText().contains("fast-mode"))
+        val restored = PluginDeploy.overlayForFastMode(full, verified = true)
+        assertEquals(PluginDeploy.Outcome.WRITTEN, PluginDeploy.deploy(overlay, restored))
+        assertEquals(full, overlay.readText())
+    }
+
     @Test fun unchangedWhenContentMatches() {
         val f = File(tmp.newFolder("p"), "fast-mode.mjs").apply { writeText("NEW") }
         val out = PluginDeploy.deploy(f, "NEW")

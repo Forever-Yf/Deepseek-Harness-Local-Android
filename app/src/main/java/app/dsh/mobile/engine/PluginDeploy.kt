@@ -37,6 +37,15 @@ import java.io.File
 object PluginDeploy {
     private const val TAG = "PluginDeploy"
 
+    /** An old fast-mode can invalidate every agent request on 0.4 (#145). */
+    internal fun overlayForFastMode(body: String, verified: Boolean): String {
+        if (verified) return body
+        val block = "- insert:\n    - id: android-fast-mode\n      name: ./android-plugins/fast-mode.mjs"
+        val clean = body.replace(block, "")
+        check("./android-plugins/fast-mode.mjs" !in clean) { "Unexpected fast-mode registration" }
+        return clean
+    }
+
     /** 部署结果。测试要断言的是这四种状态本身，不是日志文本。 */
     enum class Outcome {
         /** 目标已是最新内容（长度与内容都比过）。 */
