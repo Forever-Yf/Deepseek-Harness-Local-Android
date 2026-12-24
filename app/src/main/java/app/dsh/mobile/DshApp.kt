@@ -1,7 +1,10 @@
 package app.dsh.mobile
 
 import android.app.Application
+import app.dsh.mobile.engine.DataExport
+import app.dsh.mobile.engine.EngineConfig
 import app.dsh.mobile.engine.EngineSupervisor
+import app.dsh.mobile.engine.RuntimeInstaller
 import com.google.android.material.color.DynamicColors
 import app.dsh.mobile.engine.ExtensionManager
 import kotlinx.coroutines.CoroutineScope
@@ -20,8 +23,21 @@ class DshApp : Application() {
     /** 全局唯一扩展管理器单例：扩展中心 UI 与 AI 通道（AgentBridge）共享下载任务状态 */
     val extensionManager: ExtensionManager by lazy { ExtensionManager(this) }
 
+    /** Restore can be the first action on a new install, before the first engine boot. */
+    internal fun restoreBackup(archive: java.io.File, progress: (Int, Int) -> Unit): DataExport.ImportSummary =
+        withEngineStopped {
+            if (!EngineConfig.nodeBin(this).canExecute()) {
+                // Only unpack an offline bundle. A lite APK still requires explicit download consent.
+                val installer = RuntimeInstaller(this)
+                if (installer.readManifest().runtime.bundled) installer.ensureInstalled()
+            }
+            DataExport.import(this, archive, progress)
+        }
+
     internal fun <T> withEngineStopped(operation: () -> T): T {
-        val resume = !supervisor.isUserStopped()
+        val state = supervisor.state.value
+        val resume = !supervisor.isUserStopped() && (state is EngineSupervisor.State.Healthy ||
+            state is EngineSupervisor.State.SafeMode || state is EngineSupervisor.State.Backoff)
         var stopped = false
         try {
             return supervisor.withStoppedEngineForMaintenance {

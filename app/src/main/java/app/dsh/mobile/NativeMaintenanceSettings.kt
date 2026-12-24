@@ -300,7 +300,7 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
             checkNotNull(activity.contentResolver.openInputStream(uri)).use { input ->
                 BackupLimits.cache(input, temp)
             }
-            val summary = app.withEngineStopped { DataExport.import(activity, temp, ::updateProgress) }
+            val summary = app.restoreBackup(temp, ::updateProgress)
             return mapOf("status" to "done", "sessions" to summary.sessionFiles, "workspaces" to summary.workspaceFiles,
                 "attachmentFiles" to summary.attachmentFiles, "titleFiles" to summary.titleFiles,
                 "kept" to summary.overwritten, "preferences" to summary.preferenceCount,

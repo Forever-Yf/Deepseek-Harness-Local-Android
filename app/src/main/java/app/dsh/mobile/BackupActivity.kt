@@ -306,14 +306,12 @@ class BackupActivity : ThemedActivity() {
                         BackupLimits.cache(ins, cache)
                     } ?: throw java.io.IOException("cannot open $uri")
                     var lastShown = 0L
-                    (application as DshApp).withEngineStopped {
-                        app.dsh.mobile.engine.DataExport.import(this, cache) { done, total ->
-                            val now = System.currentTimeMillis()
-                            if (done == total || now - lastShown >= 200) {
-                                lastShown = now
-                                runOnUiThread {
-                                    importSub?.text = getString(R.string.import_progress, done, total)
-                                }
+                    (application as DshApp).restoreBackup(cache) { done, total ->
+                        val now = System.currentTimeMillis()
+                        if (done == total || now - lastShown >= 200) {
+                            lastShown = now
+                            runOnUiThread {
+                                importSub?.text = getString(R.string.import_progress, done, total)
                             }
                         }
                     }

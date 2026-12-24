@@ -155,7 +155,7 @@ class RuntimeInstaller(private val ctx: Context) {
             }
             if (reuse) {
                 if (installed == null) writeStamp(manifest.runtime, bundled = manifest.runtime.bundled)
-                Log.i(TAG, "runtime ${manifest.runtime.version} already installed (${manifest.packageName})")
+                Log.i(TAG, "runtime ${installed?.version ?: manifest.runtime.version} already installed (${manifest.packageName})")
                 return true
             }
             Log.i(
