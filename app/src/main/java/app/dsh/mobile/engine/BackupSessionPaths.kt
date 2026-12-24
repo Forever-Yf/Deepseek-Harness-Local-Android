@@ -41,6 +41,22 @@ internal class BackupSessionPaths(
         "--${value.take(251)}--"
     }
 
+    fun inherit(relations: SessionRelations, names: Set<String>) {
+        val queue = ArrayDeque(moves.keys)
+        while (queue.isNotEmpty()) {
+            val parent = queue.removeFirst()
+            val move = moves.getValue(parent)
+            for ((child, edge) in relations.children(parent)) {
+                if (child in moves || child in environments || !relations.matches(child, edge)) continue
+                val prefix = "sessions/${key(move.from)}/$child/"
+                if (prefix + "session.v4.jsonl.zstd" !in names) continue
+                moves[child] = move.copy(id = child)
+                prefixes[prefix] = "sessions/${key(move.to)}/$child/"
+                queue.addLast(child)
+            }
+        }
+    }
+
     fun index(names: Set<String>) {
         if (moves.isEmpty() && environments.isEmpty()) return
         val indices = java.util.IdentityHashMap<Map<String, String>, Map<String, List<String>>>()
@@ -64,7 +80,7 @@ internal class BackupSessionPaths(
 
     // A JSONL id is global. Test the physical session directory, not only the
     // old/new v4 filenames: other generations and old cwd slugs count as well.
-    fun register(root: File, name: String, dest: File) {
+    fun register(root: File, name: String, dest: File, repairing: Boolean = false) {
         if (!name.startsWith("sessions/") || !BackupSessionFormat.isGeneration(dest.name)) return
         val dir = dest.parentFile ?: return
         if (dir.parentFile?.parentFile != root) return
@@ -74,7 +90,12 @@ internal class BackupSessionPaths(
             throw DataExport.ImportException("Duplicate session in backup: ${dir.name}")
         }
         // Registry membership uses the unescaped id. Never use this value as a path.
-        if (!dest.exists()) newLogs += escaped.replace(dir.name) { it.groupValues[1].toInt(16).toChar().toString() }
+        if (repairing || !dest.exists()) newLogs += escaped.replace(dir.name) { it.groupValues[1].toInt(16).toChar().toString() }
+    }
+
+    fun resetTargets() {
+        targets.clear()
+        newLogs.clear()
     }
 
     fun checkLocal(root: File) {

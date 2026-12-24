@@ -39,9 +39,12 @@ function sol(reasoning) {
 const info = await sol().resolveModel(selected.provider, selected.model)
 const stop = Error("request captured")
 async function summary({ config = {}, header = { config: selected }, answered = null, metadata = info, adapter } = {}) {
+  // AgentModel.current() removes effort when it came from an adapter default.
+  const choice = header?.adapterDefaults?.reasoningEffort
+    ? { provider: selected.provider, model: selected.model } : header?.config ?? selected
   const agent = {
     session: { toolHistory: () => [], id: "local", requestHeader: () => header },
-    options: selected, model: { current: () => answered ?? selected },
+    options: selected, model: { current: () => answered ? { provider: answered.provider, model: answered.model } : choice },
   }
   let actual
   const engine = Object.create(basic.BasicCompactionEngine.prototype)

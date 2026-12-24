@@ -82,6 +82,54 @@ void main() {
     seen = [];
   });
 
+  test('601 same-head running state restores a truncated tool turn', () {
+    apply(projection.accept({
+      ...snapshot(501, [
+        for (var i = 1; i <= 500; i++) user(i, 'step $i'),
+        record(501, 'tool/call', {
+          'turn': 1,
+          'step': 500,
+          'callId': 'pending',
+          'name': 'unknown',
+          'arguments': '{}',
+        }),
+      ]),
+      'hasMore': true,
+    }));
+    expect(projection.resumeTruncatedTurn(throughSeq: 500), isEmpty);
+    expect(projection.resumeTruncatedTurn(throughSeq: 502), isEmpty);
+    apply(projection.resumeTruncatedTurn(throughSeq: 501));
+    expect(state.status, ChatStatus.streaming);
+    expect(projection.resumeTruncatedTurn(throughSeq: 501), isEmpty);
+    apply(projection.accept(record(502, 'turn/end', {
+      'turn': 1,
+      'reason': {'kind': 'completed'},
+    })));
+    expect(state.status, ChatStatus.ready);
+    expect(projection.resumeTruncatedTurn(throughSeq: 502), isEmpty);
+    apply(projection.accept(snapshot(0, [user(0, 'fresh')])));
+    expect(projection.resumeTruncatedTurn(throughSeq: 0), isEmpty);
+    expect(state.status, ChatStatus.ready);
+  });
+
+  test('601 a truncated running turn still obeys idle and history replay', () {
+    apply(projection.accept({
+      ...snapshot(1, [user(1, 'running')]),
+      'hasMore': true,
+    }));
+    apply(projection.resumeTruncatedTurn(throughSeq: 1));
+    expect(state.status, ChatStatus.streaming);
+    apply(projection.prependHistory({
+      'records': [record(0, 'turn/start', {'turn': 1})],
+      'cursor': 1,
+      'hasMore': false,
+    }, projection.historyBoundary!));
+    expect(state.status, ChatStatus.streaming);
+    apply(projection.idle(throughSeq: 1));
+    expect(state.status, ChatStatus.ready);
+    expect(seen.where((e) => e.kind == ChatEventKind.turnComplete), isEmpty);
+  });
+
   test('older pages preserve the live head and reject gaps without poisoning it', () {
     apply(projection.accept({
       ...snapshot(3, [user(2, 'second'), assistant(3, 'two')]),

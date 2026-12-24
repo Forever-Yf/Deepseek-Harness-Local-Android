@@ -48,7 +48,7 @@ internal object BackupSessionFormat {
 
     fun validateLogs(
         zip: ZipFile, plan: List<Pair<ZipEntry, File>>, node: File?, cacheDir: File?,
-        allowMissingAttachments: Boolean, recoverTail: Boolean,
+        allowMissingAttachments: Boolean, recoverTail: Boolean, relations: SessionRelations? = null,
     ): Map<String, Long> {
         val recovered = mutableMapOf<String, Long>()
         val logs = plan.asSequence().map { it.first }.filter {
@@ -59,7 +59,7 @@ internal object BackupSessionFormat {
             if (length < entry.size) recovered[entry.name] = length
             Source(entry.name, length, entry.crc, length < entry.size) { zip.getInputStream(entry) }
         }.toList()
-        val needed = inspect(logs, node, cacheDir)
+        val needed = inspect(logs, node, cacheDir, relations)
         if (!allowMissingAttachments && needed.isNotEmpty()) {
             val present = plan.mapNotNullTo(hashSetOf()) { (e, _) ->
                 e.name.takeIf { !e.isDirectory && BackupAttachments.digest(it) != null }
@@ -73,7 +73,11 @@ internal object BackupSessionFormat {
     // block sizes. Verify the full archived bytes (including the tail) against
     // the ZIP CRC, then run the normal strict decoder on the proposed prefix.
     // Never modify the archive or attempt to repair invalid JSON or event order.
-    private fun completePrefix(zip: ZipFile, entry: ZipEntry): Long {
+    // Call only after the entire archived log has passed CRC and decoder validation.
+    internal fun isFrameBoundary(zip: ZipFile, entry: ZipEntry, offset: Long): Boolean =
+        completePrefix(zip, entry, offset) == offset
+
+    private fun completePrefix(zip: ZipFile, entry: ZipEntry, boundary: Long? = null): Long {
         val crc = CRC32()
         var offset = 0L
         var complete = 0L
@@ -116,6 +120,7 @@ internal object BackupSessionFormat {
                     } while (block and 1 == 0)
                     if (flags and 4 != 0) consume(4)
                     complete = offset
+                    if (boundary != null && offset >= boundary) return offset
                 }
             } catch (_: java.io.EOFException) {
                 if (complete == 0L) throw DataExport.ImportException(ERROR)
@@ -129,7 +134,9 @@ internal object BackupSessionFormat {
     // Stream one physical log at a time. The private result file contains only
     // reference paths and line numbers. Never pipe an unbounded reply back to
     // a process that is still writing its input, or duplicate text in the cache.
-    internal fun inspect(logs: List<Source>, node: File?, cacheDir: File?): Map<String, String> {
+    internal fun inspect(
+        logs: List<Source>, node: File?, cacheDir: File?, relations: SessionRelations? = null,
+    ): Map<String, String> {
         if (logs.isEmpty()) return emptyMap()
         if (node == null || !node.canExecute() || cacheDir == null || !cacheDir.isDirectory) {
             throw DataExport.ImportException("Engine runtime required to verify session logs")
@@ -143,7 +150,8 @@ internal object BackupSessionFormat {
             val engine = root.resolve("lib/node_modules/@deepseek-ai/dsh/package.json")
             if (engine.isFile && !catalog.isFile && logs.first().crc != null) throw DataExport.ImportException(ERROR)
             val builder = ProcessBuilder(node.absolutePath, "--max-old-space-size=384", "--input-type=module",
-                "-e", VALIDATE, logs.size.toString(), if (catalog.isFile) catalog.path else "", result.path)
+                "-e", VALIDATE, logs.size.toString(), if (catalog.isFile) catalog.path else "", result.path,
+                if (relations == null) "" else "family")
                 .directory(cacheDir).redirectError(File("/dev/null"))
             builder.environment().apply {
                 put("LD_LIBRARY_PATH", "$root/lib:$root/usr/lib")
@@ -199,6 +207,11 @@ internal object BackupSessionFormat {
             val references = linkedMapOf<String, String>()
             result.forEachLine { line ->
                 val ref = org.json.JSONArray(line)
+                if (ref.isNull(0)) {
+                    val record = relations ?: throw DataExport.ImportException(ERROR)
+                    record.add(logs[ref.getInt(1)].name, ref)
+                    return@forEachLine
+                }
                 val path = ref.getString(0)
                 if (BackupAttachments.digest(path) == null) throw DataExport.ImportException(ERROR)
                 val source = logs[ref.getInt(1)].name.substringBeforeLast('/').substringAfterLast('/')
@@ -301,6 +314,46 @@ function collect(row) {
   }
   if (Array.isArray(messages)) for (const message of messages) visit(message?.content);
 }
+
+// The backend lists a session by decoding exactly the first physical frame.
+// Splitting on LF after decompressing the entire stream would admit a file
+// whose header shares a frame with the first event. Such a file is invisible.
+async function firstFrame(size) {
+  const parts = [];
+  let bytes = 0;
+  async function part(n) {
+    bytes += n;
+    check(bytes <= size && bytes <= 512 * 1024);
+    const b = await read(n);
+    parts.push(b);
+    return b;
+  }
+  const start = await part(5);
+  check(start.readUInt32BE() === 0x28b52ffd);
+  const flags = start[4], dict = flags & 3, single = flags & 32, field = flags >>> 6;
+  check(!(flags & 24));
+  await part((single ? 0 : 1) + (dict === 3 ? 4 : dict) + (field || single ? (1 << field) : 0));
+  for (;;) {
+    const block = (await part(3)).readUIntLE(0,3);
+    const kind = (block >>> 1) & 3, n = block >>> 3;
+    check(kind !== 3 && n <= 131072);
+    await part(kind === 1 ? 1 : n);
+    if (block & 1) break;
+  }
+  if (flags & 4) await part(4);
+  const plain = zlib.zstdDecompressSync(Buffer.concat(parts), {
+    maxOutputLength: 4 * 65536 + 1, params:{[zlib.constants.ZSTD_d_windowLogMax]:25}
+  });
+  check(plain.length > 1 && plain.indexOf(10) === plain.length - 1);
+  const text = new TextDecoder('utf-8', {fatal:true}).decode(plain.subarray(0,-1));
+  check(text.length <= 65536);
+  return {text, bytes};
+}
+function relation(...fields) {
+  if (dst === undefined || process.argv[4] !== 'family') return;
+  const bytes = Buffer.from(JSON.stringify([null,index,...fields]) + '\n');
+  check(fs.writeSync(dst, bytes) === bytes.length);
+}
 async function inspectLog() {
   const frame = await read(12);
   const size = Number(frame.readBigUInt64BE(4));
@@ -308,33 +361,40 @@ async function inspectLog() {
   const id = path.split('/')[2];
   session = /^[a-zA-Z0-9~_.-]{1,255}$/.test(id) ? id : 'unknown';
   check(Number.isSafeInteger(size) && size > 0);
-  const decoder = zlib.createZstdDecompress({params:{[zlib.constants.ZSTD_d_windowLogMax]:25}});
-  let restore, seen = false, count = 0;
-  const utf8 = new TextDecoder('utf-8', {fatal:true});
-  await pipeline(take(size), decoder, async chunks => {
-    let rest = '';
-    for await (const chunk of chunks) {
-      const records = (rest + utf8.decode(chunk, {stream:true})).split('\n');
-      rest = records.pop();
-      for (const record of records) {
-        ++count;
-        line = count;
-        if (!seen) {
-          check(record.length <= 65536);
-          restore = validate(record, path);
-          seen = true;
-          continue;
+  const first = await firstFrame(size);
+  const restore = validate(first.text, path);
+  const header = JSON.parse(first.text);
+  relation('header', header.id, header.createdAt, header.origin === 'subagent' ? header.parentSession : null);
+  let count = 1, seeded = header.isSeeded === true;
+  const left = size - first.bytes;
+  if (left > 0) {
+    line = 2;
+    const decoder = zlib.createZstdDecompress({params:{[zlib.constants.ZSTD_d_windowLogMax]:25}});
+    const utf8 = new TextDecoder('utf-8', {fatal:true});
+    await pipeline(take(left), decoder, async chunks => {
+      let rest = '';
+      for await (const chunk of chunks) {
+        const records = (rest + utf8.decode(chunk, {stream:true})).split('\n');
+        rest = records.pop();
+        for (const record of records) {
+          line = ++count;
+          const value = JSON.parse(record);
+          if (restore) restore.decodeRow(value);
+          else check(value && typeof value.type === 'string' && value.seq === count - 2);
+          collect(value);
+          if (value.type === 'session/end-seed') seeded = false;
+          const d = value.data;
+          if (!seeded && value.type === 'subagent/catalog' &&
+              ['continuable','one-shot','unknown'].includes(d?.mode) &&
+              typeof d.childId === 'string' && Number.isSafeInteger(d.childCreatedAt)) {
+            relation('catalog', header.id, d.childId, d.childCreatedAt);
+          }
         }
-        const value = JSON.parse(record);
-        if (restore) restore.decodeRow(value);
-        else check(value && typeof value.type === 'string' && value.seq === count - 2);
-        collect(value);
+        line = count + 1;
       }
-      line = count + 1;
-      if (!seen) check(rest.length <= 65536);
-    }
-    check(seen && !rest.length && !utf8.decode() && decoder.bytesWritten === size);
-  });
+      check(!rest.length && !utf8.decode() && decoder.bytesWritten === left);
+    });
+  }
   line = count;
   if (restore) restore.finish();
 }

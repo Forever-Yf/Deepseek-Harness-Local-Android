@@ -83,6 +83,7 @@ class PromptSubmission {
     this.modelRevision = 0,
     this.permissionRevision = 0,
     this.steer = false,
+    this.requestId,
     List<PromptAttachment> attachments = const [],
   }) : attachments = List.unmodifiable(attachments);
   final String text;
@@ -101,6 +102,17 @@ class PromptSubmission {
   /// waiting for the next one.
   final bool steer;
 
+  /// Stable delivery identity for one logical send. Changing the mode of a
+  /// retry must not make a second inbox item on the Host.
+  final String? requestId;
+
+  static int _lastTicket = 0;
+  static String nextRequestId() {
+    final now = DateTime.now().microsecondsSinceEpoch;
+    _lastTicket = now > _lastTicket ? now : _lastTicket + 1;
+    return 'native-q-$_lastTicket';
+  }
+
   /// The same message, delivered as an interjection.
   PromptSubmission asSteer() => PromptSubmission(
     text: text,
@@ -112,6 +124,7 @@ class PromptSubmission {
     modelRevision: modelRevision,
     permissionRevision: permissionRevision,
     steer: true,
+    requestId: requestId,
     attachments: attachments,
   );
 

@@ -280,6 +280,8 @@ object LinuxDnsProxy {
 
     /** 看门狗线程是否已启动，避免重复起线程。 */
     private val watchdogRunning = AtomicBoolean(false)
+    // Listener state is transient. Only public stop() cancels automatic recovery.
+    private val wanted = AtomicBoolean(false)
 
     /**
      * 最近一次 start() 拿到的 Context，供看门狗自愈重绑时使用。
@@ -345,6 +347,8 @@ object LinuxDnsProxy {
      */
     @Synchronized
     fun start(ctx: android.content.Context? = null): Int {
+        wanted.set(true)
+        startWatchdog()
         if (ctx != null) appCtx = ctx.applicationContext ?: ctx
         // 先挂上诊断文件（幂等；ctx 为 null 时保持 null，只走 logcat）
         if (ctx != null && logFile == null) {
@@ -365,7 +369,7 @@ object LinuxDnsProxy {
                 "listener is dead (running=$running, port=$port, socketsAlive=${socketsAlive.get()}, " +
                     "loopAlive=${loopAlive.get()}) — rebinding",
             )
-            stop()
+            closeListeners()
         }
         log('i', "start() called; ctx=${ctx != null} preferPort=$PREFERRED_PORT")
         return try {
@@ -435,7 +439,7 @@ object LinuxDnsProxy {
                 try {
                     // ★固定端口抢不到时要**重试同一个端口**，不能立刻换下一个候选。
                     //
-                    // 真机实测：看门狗自愈时刚 stop() 关掉旧 socket，紧接着重绑 15353
+                    // 真机实测：看门狗自愈时刚 closeListeners() 关掉旧 socket，紧接着重绑 15353
                     // 会拿到 EADDRINUSE（内核还没完全释放），于是循环落到候选 53 ——
                     // 端口从 15353 变成 53。容器 env（DSH_DNS_PORT）与 rootfs 的
                     // resolv.conf 都是按「固定端口」写死的，端口漂移等于把这条契约
@@ -514,7 +518,7 @@ object LinuxDnsProxy {
 
             if (boundPort <= 0 || server == null || datagram == null) {
                 log('w', "could not bind any port")
-                stop()
+                closeListeners()
                 return 0
             }
 
@@ -534,11 +538,10 @@ object LinuxDnsProxy {
             thread(name = "dns-udp", isDaemon = true) { udpLoop(usFinal, myGen) }
 
             log('i', "listening 127.0.0.1:$port (tcp+udp, muslUsable=${port == DNS_PORT})")
-            startWatchdog()
             port
         } catch (e: Exception) {
             Log.w(TAG, "DNS proxy start failed: ${e.message}")
-            stop()
+            closeListeners()
             0
         }
     }
@@ -578,6 +581,13 @@ object LinuxDnsProxy {
 
     @Synchronized
     fun stop() {
+        wanted.set(false)
+        closeListeners()
+    }
+
+    private fun closeListeners() {
+        generation.incrementAndGet()
+        probeFails.set(0)
         running.set(false)
         socketsAlive.set(false)
         loopAlive.set(false)
@@ -616,52 +626,32 @@ object LinuxDnsProxy {
     private fun startWatchdog() {
         if (!watchdogRunning.compareAndSet(false, true)) return
         thread(name = "dns-watchdog", isDaemon = true) {
-            while (true) {
-                try {
+            try {
+                while (wanted.get()) {
                     Thread.sleep(WATCHDOG_INTERVAL_MS)
-                } catch (_: InterruptedException) {
-                    return@thread
-                }
-                if (!running.get()) {
-                    // 已经停了：让位给下一次 start() 重新拉起点火。
-                    watchdogRunning.set(false)
-                    return@thread
-                }
-                if (probeOnce()) {
-                    probeFails.set(0)
-                    lastProbeOkAt.set(System.currentTimeMillis())
-                    if (!loopAlive.get()) {
-                        // 之前误判过（比如系统冻结后又恢复），把标志扶正。
-                        loopAlive.set(true)
-                        log('i', "watchdog: loop recovered")
-                    }
-                } else {
-                    val n = probeFails.incrementAndGet()
-                    log('w', "watchdog: probe failed ($n/$PROBE_FAILS_TO_REBIND)")
-                    if (n >= PROBE_FAILS_TO_REBIND) {
-                        log('w', "watchdog: udp loop is unresponsive - rebinding listener now")
-                        probeFails.set(0)
-                        // 自己就地重绑，而不是只把 socket 丢掉等下一次外部调用。
-                        //
-                        // ★为什么不能只 stop()：真机实测过 —— stop() 之后端口确实没了，
-                        // 但**没有任何东西会主动把它拉起来**。LinuxContainerRunner /
-                        // LinuxPackageManager 只在「用户发起容器操作」时才调 start()，
-                        // 于是代理一直缺席，容器内所有解析照旧超时，用户看到的仍然是
-                        // 那个 "temporary error (try again later)"。自愈必须是自驱的。
-                        //
-                        // stop() 清掉 running/socketsAlive/port 并关闭两个 socket，
-                        // 紧接着 start() 会走完整绑定流程并拉起新的两条监听循环。
-                        loopAlive.set(false)
-                        stop()
-                        val fresh = runCatching { start(appCtx) }.getOrDefault(0)
-                        // 判据用 >0 而不是 >1023：53 是本代理的**合法**绑定结果
-                        // （有 root 时能绑，muslUsable=true，比 15353 更好）。
-                        if (fresh > 0) {
-                            log('i', "watchdog: rebind OK on port $fresh")
-                        } else {
-                            log('w', "watchdog: rebind failed (start() returned $fresh); will retry next tick")
+                    val observed = generation.get()
+                    val listening = running.get()
+                    val ok = listening && runCatching { probeOnce() }.getOrDefault(false)
+                    synchronized(this@LinuxDnsProxy) {
+                        if (!wanted.get() || observed != generation.get()) return@synchronized
+                        if (ok) {
+                            probeFails.set(0)
+                            lastProbeOkAt.set(System.currentTimeMillis())
+                            loopAlive.set(true)
+                        } else if (!listening || probeFails.incrementAndGet() >= PROBE_FAILS_TO_REBIND) {
+                            closeListeners()
+                            val fresh = runCatching { start(appCtx) }.getOrDefault(0)
+                            if (fresh > 0) log('i', "watchdog: rebind OK on port $fresh")
+                            else log('w', "watchdog: rebind failed; will retry next tick")
                         }
                     }
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } finally {
+                synchronized(this@LinuxDnsProxy) {
+                    watchdogRunning.set(false)
+                    if (wanted.get()) startWatchdog()
                 }
             }
         }

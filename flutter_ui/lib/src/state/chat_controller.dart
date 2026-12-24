@@ -50,6 +50,8 @@ class ChatController extends ChangeNotifier {
   final SessionPromptQueue _queue;
   List<PromptSubmission> get queuedSubmissions => _queue.items;
   String? get queueNotice => _queue.notice;
+  bool get queueRestoreFailed => _queue.restorationFailed;
+  Future<void> get queueReady => _queue.ready;
   bool canRemoveQueued(PromptSubmission item) =>
       !_disposed && _queue.canRemove(item);
   void removeQueued(PromptSubmission item) {
@@ -329,8 +331,21 @@ class ChatController extends ChangeNotifier {
   Future<bool> sendPrompt(String text, {bool steer = false}) async {
     if (!canSend || _disposed) return false;
     final steering = steer && canSteer;
-    final current = PromptSubmission(
+    final pending = _queue.unconfirmedDraft;
+    // A replacement controller starts with revision zero. It has not made
+    // a new choice, even if the old screen explicitly selected one.
+    final retry =
+        pending != null &&
+        pending.text == text.trim() &&
+        (_modelRevision == 0 || pending.modelRevision == _modelRevision) &&
+        (_permissionRevision == 0 ||
+            pending.permissionRevision == _permissionRevision) &&
+        listEquals(pending.attachments, attachments);
+    // Keep today's selection and delivery mode. Never reapply a permission
+    // captured by a controller that is no longer on screen.
+    final submission = PromptSubmission(
       text: text.trim(),
+      requestId: retry ? pending.requestId : PromptSubmission.nextRequestId(),
       modelId: _modelId,
       reasoningEffort: _reasoningEffort,
       permission: _permission,
@@ -342,15 +357,6 @@ class ChatController extends ChangeNotifier {
       steer: steering,
       attachments: attachments,
     );
-    final pending = _queue.unconfirmedDraft;
-    final retry =
-        pending != null &&
-        pending.steer == current.steer &&
-        pending.text == current.text &&
-        pending.modelRevision == current.modelRevision &&
-        pending.permissionRevision == current.permissionRevision &&
-        listEquals(pending.attachments, current.attachments);
-    final submission = retry ? pending : current;
     if (submission.text.isEmpty && submission.attachments.isEmpty) return false;
     // A different send ends the old retry. A later identical sentence may be
     // a new instruction and must receive a new host request id.
@@ -363,7 +369,10 @@ class ChatController extends ChangeNotifier {
             _state.status == ChatStatus.waitingAction);
     try {
       if (queued) {
-        _queue.add(submission);
+        if (!await _queue.enqueue(submission)) {
+          _setState(_state.copyWith(error: '待发消息保存失败，原草稿已保留。'));
+          return false;
+        }
       } else {
         await _dispatch(submission);
         _queue.recordAttempt(attempt);
@@ -420,9 +429,10 @@ class ChatController extends ChangeNotifier {
   Future<void> queuePrompt(String text) async {
     if (text.trim().isEmpty || _disposed) return;
     _queue.startAttempt();
-    _queue.add(
+    final saved = await _queue.enqueue(
       PromptSubmission(
         text: text.trim(),
+        requestId: PromptSubmission.nextRequestId(),
         modelId: _modelId,
         reasoningEffort: _reasoningEffort,
         permission: _permission,
@@ -433,6 +443,7 @@ class ChatController extends ChangeNotifier {
         permissionRevision: _permissionRevision,
       ),
     );
+    if (!saved) _setState(_state.copyWith(error: '待发消息保存失败。'));
   }
 
   Future<void> sendNextQueued() async {
@@ -442,16 +453,16 @@ class ChatController extends ChangeNotifier {
     _queue.startAttempt();
     try {
       await _dispatch(_queue.dispatchAttempt(submission));
-      _queue.finish(submission);
+      await _queue.finish(submission);
       _clearPromptNotice();
     } on PromptOutcomeUnknown {
-      _queue.finish(
+      await _queue.finish(
         submission,
         error: PromptOutcomeUnknown.notice,
         retainSteerAttempt: true,
       );
     } on Object catch (error) {
-      _queue.finish(submission, error: error.toString());
+      await _queue.finish(submission, error: error.toString());
     }
   }
 
@@ -464,16 +475,16 @@ class ChatController extends ChangeNotifier {
     final attempt = _queue.steerAttempt(submission);
     try {
       await _dispatch(attempt);
-      _queue.finish(submission);
+      await _queue.finish(submission);
       _clearPromptNotice();
     } on PromptOutcomeUnknown {
-      _queue.finish(
+      await _queue.finish(
         submission,
         error: PromptOutcomeUnknown.notice,
         retainSteerAttempt: true,
       );
     } on Object catch (error) {
-      _queue.finish(submission, error: error.toString());
+      await _queue.finish(submission, error: error.toString());
     }
   }
 

@@ -105,6 +105,9 @@ async function project(file) {
       check(e.type === 'session' && e.version === 4 && e.id === id &&
         Number.isSafeInteger(e.createdAt) && e.createdAt >= 0 && typeof e.isSeeded === 'boolean' &&
         (e.cwd === undefined || (typeof e.cwd === 'string' && e.cwd.length <= 4096 && path.isAbsolute(e.cwd))));
+      // A child can inherit the parent's environment, but it must never
+      // become an independent conversation through the recovery screen.
+      check(e.origin !== 'subagent' && e.origin !== 'side');
       header = e;
       return;
     }

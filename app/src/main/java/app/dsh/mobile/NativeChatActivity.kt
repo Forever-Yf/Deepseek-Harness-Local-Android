@@ -387,6 +387,17 @@ class NativeChatActivity : FlutterActivity() {
                             result.success(true)
                         }
                     }
+                    "queuedPrompt" -> {
+                        draftIo.execute {
+                            val answer = runCatching { NativePromptOutbox.run(noBackupFilesDir, call) }
+                            handler.post {
+                                answer.fold(
+                                    { result.success(it) },
+                                    { result.error("outbox/io", "Could not access the local outbox", null) },
+                                )
+                            }
+                        }
+                    }
                     "readSessionDraft", "writeSessionDraft" -> {
                         val id = call.argument<String>("id")
                         val text = call.argument<String>("text")

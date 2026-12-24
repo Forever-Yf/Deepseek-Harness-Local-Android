@@ -1732,12 +1732,34 @@ class LinuxEnvironmentManager(private val ctx: Context) {
         // 真机 2026-11-13 就是这样：目录归 root 0700，reset 报成功，
         // 紧接着 apt 报 `List directory ... partial is missing (13)`。
         // 结尾改成 `[ -w ... ]`，权限没交还回来时这一步就如实变红。
+        val appUidMode = Sandbox.resolve(ctx) != Sandbox.CHROOT
+        val root = rootfsDir(option)
+        val statusFile = File(root, "var/lib/dpkg/status")
+        fun blockedSystemd(): AptResult {
+            val detail = "Ubuntu systemd needs ownership changes unavailable in this app-UID container. " +
+                "Stopped before repeating package configuration. Use Alpine for this extension, " +
+                "or repair the Ubuntu installation in a supported chroot. Database: " + statusFile.absolutePath
+            onLine?.invoke(detail)
+            return AptResult(false, sb.append(detail).toString())
+        }
+        // A second --configure or --fix-broken will fail for the same reason.
+        // Never mark a failed package installed, remove it or edit the user's database.
+        if (appUidMode && statusFile.isFile &&
+            statusFile.bufferedReader().useLines { AptContainerPolicy.blocked(it) }) return blockedSystemd()
         val partialOk = resetAptPartial(option)
         sb.append("$ reset apt lists/partial\n[ok=").append(partialOk).append("]\n")
         if (!partialOk) {
             // 走到这里说明「属主交还 + App 自删建」两条都没救回来。
             // 不要把失败藏起来往下走：下面每一步都会连锁失败，最终报给用户的是
             // 一句莫名其妙的 GPG 警告。
+            val dir = File(root, "var/lib/apt/lists/partial")
+            val detail = runCatching {
+                val info = android.system.Os.stat(dir.absolutePath)
+                " owner=" + info.st_uid + ":" + info.st_gid + " mode=" + Integer.toOctalString(info.st_mode)
+            }.getOrDefault("")
+            sb.append("Not writable: ").append(dir.absolutePath)
+                .append(" uid=").append(android.os.Process.myUid())
+                .append(" gid=").append(android.system.Os.getgid()).append(detail)
             Log.w(TAG, "apt lists/partial still not writable; aborting install")
             return AptResult(false, sb.toString())
         }
@@ -1817,6 +1839,16 @@ class LinuxEnvironmentManager(private val ctx: Context) {
         }
 
         // ② 只下载
+        if (appUidMode) {
+            // Preview the same closure before unpacking. Do not leave a half-installed init
+            // system on devices where its post-install ownership calls cannot succeed.
+            val plan = runner.run(
+                APT_GET, listOf("-s", "-o", APT_SANDBOX_OFF, "--no-install-recommends", "install") + packages,
+                timeoutMs, skipReady = true, option = option, extraEnv = listOf("LC_ALL=C"),
+            )
+            if (!plan.ok) return AptResult(false, sb.append(plan.combined().takeLast(2000)).toString())
+            if (AptContainerPolicy.plansSystemd(plan.stdout.lineSequence())) return blockedSystemd()
+        }
         if (!step(
                 "apt-get -d install",
                 APT_GET,
@@ -1881,18 +1913,26 @@ class LinuxEnvironmentManager(private val ctx: Context) {
         //   但实现上按字面量扫；拆成两段会让这条**真的**变红（不是假红）。
         val installShell =
             "set -- /var/cache/apt/archives/*.deb; [ -e \"\$1\" ] || exit 0; dpkg --force-not-root -i \"\$@\" || true"
-        var configureOk = false
+        // Old download caches may still contain a systemd deb, even if the
+        // current plan has no such package. Leave the cache and existing files alone.
+        val command = if (!appUidMode) installShell else
+            "set --; for file in /var/cache/apt/archives/*.deb; do [ -e \"\$file\" ] || continue; " +
+            "case \"\$file\" in */systemd_*) continue;; esac; set -- \"\$@\" \"\$file\"; done; " +
+            "[ \"\$#\" -eq 0 ] || dpkg --force-not-root -i \"\$@\" || true"
         var rounds = 0
         var missing = verifyAptInstalled(option, packages)
+        var configureOk = missing.isEmpty()
         while (missing.isNotEmpty() && rounds < 4) {
             rounds++
             // ① 解包（rc 不作判据：libc-bin postinst 会在真 PIE 的 ldconfig 上
             //    段错误，但 deb 已解包，后续 quirks + configure 能收尾）
-            step("dpkg -i (round $rounds)", "/bin/sh", listOf("-c", installShell))
+            step("dpkg -i (round $rounds)", "/bin/sh", listOf("-c", command))
             // ② 收尾：quirks（ldconfig shim 就位）→ configure（把 unpacked 推到 installed）
             configureOk = configureArgv.fold(true) { acc, argv ->
                 step(argv.joinToString(" "), argv.first(), argv.drop(1)) && acc
             }
+            if (!configureOk && appUidMode && statusFile.isFile &&
+                statusFile.bufferedReader().useLines { AptContainerPolicy.blocked(it) }) return blockedSystemd()
             missing = verifyAptInstalled(option, packages)
             sb.append("round $rounds: missing=").append(missing.joinToString(",")).append('\n')
         }
@@ -2000,7 +2040,7 @@ class LinuxEnvironmentManager(private val ctx: Context) {
             val sp = t.indexOf(' ')
             if (sp <= 0) return@forEach
             // Status 是三段：<want> <flag> <state>，只有 install ok installed 算装上。
-            if (t.endsWith(" installed")) installed.add(t.substring(0, sp))
+            if (t.endsWith(" ok installed")) installed.add(t.substring(0, sp))
         }
         return packages.filter { !installed.contains(it) }
     }

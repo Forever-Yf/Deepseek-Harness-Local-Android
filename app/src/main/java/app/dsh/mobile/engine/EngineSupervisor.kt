@@ -164,48 +164,6 @@ class EngineSupervisor(private val ctx: Context) {
         else -> LocalPorts.web
     }
 
-    /** 从 engine.log 提取**本次启动**的 `dsh web:` 输出（带 token 完整 URL）。
-     *  0.2.0 起 WebUI 强制认证，直接访问未带令牌的 Web 地址会显示认证提示页。
-     *  引擎 stdout 由 EngineProcess 泵入 engine.log（环形 2MB，最新在末尾）。
-     *  只搜 [logOffsetAtSpawn] 之后的日志段：健康探测可能早于 stdout 送达，
-     *  搜全文会拿到上一次启动的旧 token（已失效 → WebView 401 白页，实测）。
-     *  stdout 泵有毫秒级延迟，最多重试 ~600ms 等该行出现。 */
-    private fun extractTokenUrl(attempts: Int = 6): String? = runCatching {
-        repeat(attempts.coerceAtLeast(1)) {
-            val f = logFile()
-            if (f.isFile) {
-                // ⚠️ v1.4.6（审查 P0）：logOffsetAtSpawn 是**字节数**（来自
-                // File.length()），而 String.substring 的下标是**字符数**。
-                // 日志里有中文（AI 命令输出、工作区名）时字节数 > 字符数，
-                // 直接拿字节值当字符下标会跳过本段开头 → token 行落在被跳过的
-                // 区域 → tokenUrl=null → WebView 加载裸地址 → 401/白屏。
-                // 重试 6 次用的还是同一个错误偏移，所以必然每次都失败。
-                //
-                // 正确做法：按**字节偏移**读取（RandomAccessFile.seek），再整体解码。
-                val seg = runCatching {
-                    java.io.RandomAccessFile(f, "r").use { raf ->
-                        val start = logOffsetAtSpawn.coerceIn(0L, raf.length())
-                        raf.seek(start)
-                        val buf = ByteArray((raf.length() - start).coerceAtMost(1L shl 20).toInt())
-                        var read = 0
-                        while (read < buf.size) {
-                            val n = raf.read(buf, read, buf.size - read)
-                            if (n <= 0) break
-                            read += n
-                        }
-                        String(buf, 0, read, Charsets.UTF_8)
-                    }
-                }.getOrNull().orEmpty()
-                Regex("dsh web: (http://127\\.0\\.0\\.1:\\d+/\\?token=\\S+)")
-                    .findAll(seg).lastOrNull()?.groupValues?.get(1)
-                    ?.takeIf { it.startsWith("http://127.0.0.1:${LocalPorts.web}/?token=") }
-                    ?.let { hit -> return@runCatching hit }
-            }
-            Thread.sleep(100)
-        }
-        null
-    }.getOrNull()
-
     /**
      * WebUI 应加载的地址。
      *
@@ -290,7 +248,7 @@ class EngineSupervisor(private val ctx: Context) {
     }
     /** 启动前摘掉的插件名；恢复成功后的首个 Healthy 状态会带上它，随后清空。 */
     @Volatile private var recoveredPlugin: String? = null
-    /** 本次引擎启动时 engine.log 的长度：extractTokenUrl 只搜此偏移之后的日志段 */
+    /** 本次引擎启动时 engine.log 的长度：用于启动故障诊断 */
     @Volatile private var logOffsetAtSpawn = 0L
     @Volatile private var loopJob: Job? = null
     /**
@@ -1175,9 +1133,9 @@ class EngineSupervisor(private val ctx: Context) {
                 step("spawn")
 
                 mark("health-poll")
-                val healthy = pollHealth(LocalPorts.web, proc)
+                val tokenUrl = pollHealth(LocalPorts.web, proc)
                 step("health-poll")
-                if (healthy) {
+                if (tokenUrl != null) {
                     // HTTP 已通 → 进入「加载界面」阶段：等插件探针、再由 UI 拉 WebUI 首屏。
                     BootTrace.stage(BootTrace.Stage.LOADING)
                     var pluginRecoveryRequested = false
@@ -1204,9 +1162,6 @@ class EngineSupervisor(private val ctx: Context) {
                                 "[health] marker missing/unreadable (probe did not report)",
                             )
                         }
-                    }
-                    if (health?.ok == true && !health.timedOut) {
-                        withContext(Dispatchers.IO) { PluginRecovery.onHealthy(ctx) }
                     }
                     if (health != null && health.canAutoRecover &&
                         pluginRecoveryRestarts < EngineConfig.MAX_PLUGIN_RECOVERY_RESTARTS
@@ -1244,29 +1199,7 @@ class EngineSupervisor(private val ctx: Context) {
                         val safe = guardian.inSafeMode()
                         // 端口已监听但健康探针明确报告 degraded 时，不能把坏 profile
                         // 快照成 last-good；否则后续崩溃回滚会再次恢复同一坏插件。
-                        if (health?.ok == true && !health.timedOut) {
-                            withContext(Dispatchers.IO) {
-                                guardian.resetCrashStreak()
-                                if (!safe) guardian.snapshotLastGood()
-                            }
-                        } else {
-                            Log.w(TAG, "plugin health degraded; keeping previous last-good snapshot")
-                        }
-                        backoffIndex = 0
-                        // 引擎 healthy = 待重启标记解除（激活/停用/卸载的扩展自此刻生效）
-                        app.dsh.mobile.engine.ExtensionManager.clearPendingRestart()
-                        val tokenUrl = extractTokenUrl()
-                        portRetries = 0
                         val notice = recoveredPlugin
-                        recoveredPlugin = null
-                        val t1 = System.currentTimeMillis()
-                        val restartMs = restartStartedAt?.let { " (total restart took ${t1 - it}ms)" } ?: ""
-                        restartStartedAt = null
-                        // v1.5.3：记「曾经成功启动过」。归因器用它区分
-                        // 「新装就起不来」（多半是环境/安装问题）与「用了一阵突然坏」
-                        // （多半是残留/插件/端口），两者建议的动作本来就不该一样。
-                        healthyEverReached.set(true)
-                        Log.i(TAG, (if (safe) "engine healthy in SAFE MODE on :${LocalPorts.web}" else "engine healthy on :${LocalPorts.web}") + restartMs)
                         // 把探针的降级结果一并带出去（详见 Degraded 的注释）。
                         // `health == null` 表示探针没报告（慢设备/超时）——那不是降级，
                         // 不能因为"不知道"就告诉用户"坏了"。
@@ -1286,56 +1219,72 @@ class EngineSupervisor(private val ctx: Context) {
                             } else false
                         }
                         if (!published) {
-                            withContext(Dispatchers.IO) { proc.stop() }
-                            break
+                            // Death between HTTP and plugin readiness is a failed start. It
+                            // must pass through the retry budget just like an earlier exit.
+                            if (shouldExitLoop() || maintenanceStop) break
+                            if (!proc.exitFuture.isDone) withContext(Dispatchers.IO) { proc.stop() }
+                            Log.w(TAG, "engine exited before ready publication")
+                        } else {
+                            recoveredPlugin = null
+                            val restartMs = restartStartedAt?.let {
+                                " (total restart took ${System.currentTimeMillis() - it}ms)"
+                            }.orEmpty()
+                            restartStartedAt = null
+                            healthyEverReached.set(true)
+                            Log.i(TAG, (if (safe) "engine healthy in SAFE MODE on :${LocalPorts.web}" else "engine healthy on :${LocalPorts.web}") + restartMs)
+                            BootTrace.ready(ctx)
+                            withContext(Dispatchers.IO) {
+                                ShizukuHttpBridge.start(ctx, LocalPorts.web)
+                            }
+
+                            // Publish immediately, but tolerate short-lived ready/crash loops
+                            // without committing the runtime or resetting retry counters.
+                            val stable = awaitStable(proc, EngineConfig.STABLE_WINDOW_MS) &&
+                                synchronized(entryPublicationLock) {
+                                    entryBootId == bootId && process === proc && !stopping &&
+                                        !maintenanceStop && !proc.exitFuture.isDone
+                                }
+                            if (shouldExitLoop() || maintenanceStop) break
+                            if (stable) {
+                                backoffIndex = 0
+                                portRetries = 0
+                                app.dsh.mobile.engine.ExtensionManager.clearPendingRestart()
+                                runCatching { RuntimeInstaller(ctx).markHealthy() }
+                                    .onFailure { Log.w(TAG, "runtime markHealthy failed: ${it.message}") }
+                                if (health?.ok == true && !health.timedOut) {
+                                    pluginRecoveryRestarts = 0
+                                    withContext(Dispatchers.IO) {
+                                        PluginRecovery.onHealthy(ctx)
+                                        guardian.resetCrashStreak()
+                                        if (!safe) {
+                                            guardian.snapshotLastGood()
+                                            PluginKillSwitch.onHealthy(ctx)
+                                        }
+                                    }
+                                } else {
+                                    Log.w(TAG, "plugin health degraded; keeping previous last-good snapshot")
+                                }
+                            }
+                            // 阻塞等待进程退出（被杀/崩溃）。Healthy 后退出视为资源类偶发，
+                            // 不计入 guardian（那是普通退避该管的事，与配置无关）。
+                            val recheck = if (health == null || health.timedOut || degradedNow != null) {
+                                monitorLateHealth(proc, bootId)
+                            } else null
+                            val status = try { proc.exitFuture.get() } finally { recheck?.cancel() }
+                            if (shouldExitLoop()) break
+                            Log.w(TAG, "engine exited, raw status=0x${status.toString(16)}")
+                            // 把退出原因写进 engine.log（用户分享日志时能看到是信号杀还是退出码），
+                            // 否则只能靠 logcat 排查引擎「起来又没了」这种静默重启。
+                            runCatching {
+                                EngineLog.append(
+                                    logFile(),
+                                    "engine exited, raw status=0x${status.toString(16)} " +
+                                        "(signal=${status and 0x7f}, core=${(status and 0x80) != 0}, " +
+                                        "exitCode=${(status shr 8) and 0xff})",
+                                )
+                            }
+                            if (stable) userVisibleBootT0 = System.currentTimeMillis()
                         }
-                        // 新运行时首次 Healthy：确认安装成功，释放 engine.old 回滚备份。
-                        runCatching { RuntimeInstaller(ctx).markHealthy() }
-                            .onFailure { Log.w(TAG, "runtime markHealthy failed: ${it.message}") }
-                        // 插件应急总开关（v1.4.27）：恢复动作已收敛且引擎真起来了，
-                        // 相位推进到 enabled。⚠️ SafeMode 不确认：那时 profiles 已被
-                        // 归档重建，bundles 根本没写回去，标成 enabled 会让用户失去重试。
-                        if (!safe && health?.ok == true && !health.timedOut) {
-                            withContext(Dispatchers.IO) { PluginKillSwitch.onHealthy(ctx) }
-                        }
-                        // 启动记录收尾：引擎已可用。WebView 首屏耗时会由 UI 层补记。
-                        BootTrace.ready(ctx)
-                        // 端口就绪只重置启动计时，插件恢复额度须等探针确认。
-                        // 预算约束的是「这一次启动要多久」，不是「进程总寿命」
-                        // —— 否则一台跑了一天的设备，引擎偶发崩溃后的正常重启会被
-                        // 误判成「启动超时」直接 Failed。
-                        userVisibleBootT0 = System.currentTimeMillis()
-                        if (health?.ok == true && !health.timedOut) pluginRecoveryRestarts = 0
-                        backoffIndex = 0
-                        // Shizuku 模式：引擎就绪后启动 ADB 级访问桥（shz 包装器回呼用）；其他模式自动关停
-                        withContext(Dispatchers.IO) {
-                            ShizukuHttpBridge.start(ctx, LocalPorts.web)
-                        }
-                        // 阻塞等待进程退出（被杀/崩溃）。Healthy 后退出视为资源类偶发，
-                        // 不计入 guardian（那是普通退避该管的事，与配置无关）。
-                        val recheck = if (health == null || health.timedOut || degradedNow != null) {
-                            monitorLateHealth(proc, bootId)
-                        } else null
-                        val status = try { proc.exitFuture.get() } finally { recheck?.cancel() }
-                        if (shouldExitLoop()) break
-                        Log.w(TAG, "engine exited, raw status=0x${status.toString(16)}")
-                        // 把退出原因写进 engine.log（用户分享日志时能看到是信号杀还是退出码），
-                        // 否则只能靠 logcat 排查引擎「起来又没了」这种静默重启。
-                        runCatching {
-                            EngineLog.append(
-                                logFile(),
-                                "engine exited, raw status=0x${status.toString(16)} " +
-                                    "(signal=${status and 0x7f}, core=${(status and 0x80) != 0}, " +
-                                    "exitCode=${(status shr 8) and 0xff})",
-                            )
-                        }
-                        // 异常退出后，旧端口可能已被其他应用占用。
-                        // 下一轮先回收本应用的孤儿进程，再重新选择可用端口。
-                        // v1.4.16（审查 P1）：健康运行的引擎退出、即将自动重启时，
-                        // 重置启动墙钟——新一轮「用户可见启动」从旧引擎死亡时起算。
-                        // 旧实现只有 Healthy 分支一个重置点，健康跑超 5 分钟后崩溃，
-                        // 第一次重试就会在循环顶部被误判「启动超时」直接 Failed。
-                        userVisibleBootT0 = System.currentTimeMillis()
                     }
                 } else if (proc.exitFuture.isDone) {
                     // 启动期内进程自己死了——唯一进入自愈判定的信号
@@ -1814,14 +1763,14 @@ class EngineSupervisor(private val ctx: Context) {
     }
 
     /** 轮询 http://127.0.0.1:port 直到响应/超时/子进程提前死亡 */
-    private suspend fun pollHealth(port: Int, proc: EngineProcess): Boolean = withContext(Dispatchers.IO) {
+    private suspend fun pollHealth(port: Int, proc: EngineProcess): String? = withContext(Dispatchers.IO) {
         val deadline = System.currentTimeMillis() + EngineConfig.HEALTH_TIMEOUT_MS
         val url = "http://127.0.0.1:$port/"
         while (System.currentTimeMillis() < deadline &&
             kotlinx.coroutines.currentCoroutineContext().isActive
         ) {
             // 子进程已死就别干等超时——立即返回走快速退避重试
-            if (proc.exitFuture.isDone) return@withContext false
+            if (proc.exitFuture.isDone) return@withContext null
             try {
                 val conn = URL(url).openConnection() as HttpURLConnection
                 conn.connectTimeout = 2_000
@@ -1831,21 +1780,15 @@ class EngineSupervisor(private val ctx: Context) {
                 // HTTP 响应无法证明端口属于本次引擎进程。还要核对本轮日志中
                 // 带令牌的 WebUI 地址与选定端口，避免加载其他进程的页面。
                 if (code in 200..499) {
-                    // ⚠️ v1.6.20：这里只给 2 次短重试，**不能沿用默认的 6 次**。
-                    // extractTokenUrl 内部每轮 sleep 100ms，6 次 = 最多阻塞 600ms；
-                    // 而 pollHealth 本身每 100ms 就会重来一轮 —— 两层重试叠在一起时，
-                    // 「token 行还没落到 engine.log」的那零点几秒里，外层循环被内层
-                    // 睡眠占住，等令牌出现后又要等内层睡满才返回，白等 0~400ms。
-                    // 内层少睡一点、把重试交给外层，探测更跟手。
-                    val tokenUrl = extractTokenUrl(attempts = 2)
-                    if (!tokenUrl.isNullOrBlank()) return@withContext true
+                    val readyUrl = proc.readyLine.url
+                    if (readyUrl != null && !proc.exitFuture.isDone) return@withContext readyUrl
                 }
             } catch (_: Exception) {
                 // 引擎尚未监听，继续等
             }
             delay(EngineConfig.HEALTH_INTERVAL_MS)
         }
-        false
+        null
     }
 
     companion object {

@@ -184,6 +184,16 @@ window.__ModuleLoader__.load({
 
       /** 流式观察器（只盯聊天流容器，不做全量扫描）。 */
       var streamObserver = null;
+      var watchedFlow = null;
+      var pendingCheck = null;
+
+      function deferCheck(why) {
+        lastDecision = { why: why, reason: "deferred-streaming", at: Date.now() };
+        pendingCheck = setTimeout(function () {
+          pendingCheck = null;
+          void checkAndReconnect(why, true);
+        }, STREAM_IDLE_MS);
+      }
 
       /**
        * 盯住聊天流的 DOM 变化。
@@ -196,8 +206,15 @@ window.__ModuleLoader__.load({
        * 不遍历、不 querySelector，回调里只写一个时间戳。
        */
       function watchStream() {
-        if (streamObserver !== null) return;
         var flow = document.querySelector('[data-slot="conversation.chat.flow"]');
+        if (streamObserver && watchedFlow === flow) return;
+        if (streamObserver) {
+          streamObserver.disconnect();
+          streamObserver = null;
+          // A replacement during the quiet window may already have received text.
+          lastStreamActivityAt = Date.now();
+        }
+        watchedFlow = flow;
         if (flow === null) return;
         try {
           streamObserver = new MutationObserver(function () {
@@ -221,12 +238,13 @@ window.__ModuleLoader__.load({
        * @returns {Promise<void>}
        */
       function checkAndReconnect(why, force) {
-        if (probing) return Promise.resolve();
+        if (!handoffActive || probing || pendingCheck !== null) return Promise.resolve();
         if (Date.now() - lastReconnectAt < MIN_INTERVAL_MS) return Promise.resolve();
         // state 为空表示宿主还没开始连接（boot 早期），轮不到我们插手。
         if (connection.state.getSnapshot() === undefined) return Promise.resolve();
 
         function doReconnect(reason) {
+          if (!handoffActive) return;
           lastReconnectAt = Date.now();
           lastDecision = { why: why, reason: reason, at: lastReconnectAt };
           console.log("[resume-reconnect] reconnecting (" + why + ": " + reason + ")");
@@ -249,21 +267,9 @@ window.__ModuleLoader__.load({
 
           // 第一拍（刚解冻）：此刻「有没有动」不可信 —— 第一个 token 可能还没到。
           // 统一先等一个观察窗口，到点再判断。deferSince 记这一轮的起点。
-          if (deferSince === 0) {
-            deferSince = Date.now();
-            lastDecision = { why: why, reason: "deferred-streaming", at: Date.now() };
-            setTimeout(function () {
-              void checkAndReconnect(why + "+deferred", true);
-            }, STREAM_IDLE_MS);
-            return Promise.resolve();
-          }
-
-          // 第二拍及以后（why 带 "+deferred"）：窗口内确实有新内容 → AI 还在输出，继续等。
-          if (movedRecently && Date.now() - deferSince < STREAM_WAIT_MAX_MS) {
-            lastDecision = { why: why, reason: "deferred-streaming", at: Date.now() };
-            setTimeout(function () {
-              void checkAndReconnect(why + "+deferred", true);
-            }, STREAM_IDLE_MS);
+          if (deferSince === 0 || (movedRecently && Date.now() - deferSince < STREAM_WAIT_MAX_MS)) {
+            if (deferSince === 0) deferSince = Date.now();
+            deferCheck(why);
             return Promise.resolve();
           }
 
@@ -313,7 +319,9 @@ window.__ModuleLoader__.load({
           var groups = workspace.workspaces.list.getSnapshot();
           if (catalog.phase !== "ready" || groups.phase !== "ready") return "retry";
           var row = Object.prototype.hasOwnProperty.call(catalog.byId, sessionId) && catalog.byId[sessionId];
-          if (!row || row.archived || (groups.archivedSessionIds || []).includes(sessionId)) return "unavailable";
+          if ((row && row.archived) || (groups.archivedSessionIds || []).includes(sessionId)) return "unavailable";
+          // A still-ready list may be the previous snapshot during a refresh.
+          if (!row) return "retry";
           workspace.openSession(sessionId);
           return workspace.selection.getSnapshot().sessionId === sessionId ? "selected:" + sessionId : "retry";
         } catch (_) {
@@ -374,6 +382,9 @@ window.__ModuleLoader__.load({
       ctx.effect(function () {
         return function () {
           handoffActive = false;
+          if (pendingCheck !== null) clearTimeout(pendingCheck);
+          pendingCheck = null;
+          watchedFlow = null;
           if (window.__dshOpenNativeSession === openNativeSession) delete window.__dshOpenNativeSession;
           if (watchTimer != null) clearInterval(watchTimer);
           if (streamObserver !== null) {

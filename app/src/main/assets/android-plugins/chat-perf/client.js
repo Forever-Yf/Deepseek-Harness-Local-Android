@@ -256,7 +256,10 @@ window.__ModuleLoader__.load({
 
       function enqueue(source) {
         if (source.isConnected === false) return;
-        if (!near || seen.has(source) || !source.matches(selector)) {
+        // React can remount a hidden source under a visible receipt.
+        // Its intersection callback cannot fire until that receipt is removed.
+        if (!near || seen.has(source) || source.parentElement?.hasAttribute("data-dsh-receipt") || !source.matches(selector)) {
+          seen.add(source);
           if (pending.delete(source)) near.unobserve(source);
           update(source);
         } else if (!pending.has(source)) {

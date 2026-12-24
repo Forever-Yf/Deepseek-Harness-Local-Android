@@ -154,7 +154,9 @@ class RuntimeInstaller(private val ctx: Context) {
                     .getOrDefault(false)
             }
             if (reuse) {
-                if (installed == null) writeStamp(manifest.runtime, bundled = manifest.runtime.bundled)
+                if (installed == null && !RuntimeRecovery.rejected(ctx.filesDir, manifest.runtime)) {
+                    writeStamp(manifest.runtime, bundled = manifest.runtime.bundled)
+                }
                 Log.i(TAG, "runtime ${installed?.version ?: manifest.runtime.version} already installed (${manifest.packageName})")
                 return true
             }
@@ -188,7 +190,9 @@ class RuntimeInstaller(private val ctx: Context) {
      * 有意的 —— 运行时本身没问题就不该回滚，插件故障归 ProfileGuardian 管。
      * 改动之前先读 docs/RUNTIME_SWAP.md。
      */
-    fun markHealthy() {
+    fun markHealthy() = synchronized(INSTALL_LOCK) { markHealthyLocked() }
+
+    private fun markHealthyLocked() {
         val marker = pendingMarker()
         val backup = backupDir()
         val log = readSwapLog()
@@ -204,15 +208,16 @@ class RuntimeInstaller(private val ctx: Context) {
         }
         if (!marker.isFile && !backup.exists() && log == null) return
         runCatching {
+            // Confirm before removing payloads. An interruption during cleanup
+            // must not reclassify a partially deleted backup as recoverable.
+            if (log?.phase == PHASE_COMMITTED) deleteSwapLog()
+            java.nio.file.Files.deleteIfExists(marker.toPath())
+            healthPlanFile().delete()
             if (backup.exists() && !backup.deleteRecursively()) {
                 Log.w(TAG, "could not remove runtime backup ${backup.absolutePath}")
             }
-            marker.delete()
             metaBackupFile().delete()
             stampBackupFile().delete()
-            // committed 日志正常在提交时已删；这里兜的是「提交后、删日志前被杀，
-            // 而启动恢复又没走到」的极端情况。
-            if (log?.phase == PHASE_COMMITTED) deleteSwapLog()
         }.onFailure { Log.w(TAG, "markHealthy cleanup failed: ${it.message}") }
         Log.i(TAG, "runtime confirmed healthy; previous runtime backup released")
     }
@@ -227,14 +232,20 @@ class RuntimeInstaller(private val ctx: Context) {
         val marker = pendingMarker()
         val backup = backupDir()
         if (!marker.isFile) return
-        if (!backup.isDirectory || backup.listFiles().isNullOrEmpty()) {
-            marker.delete()
+        if (!backup.isDirectory || checkNotNull(backup.listFiles()).isEmpty()) {
+            // A legacy installer could die after the final move but before
+            // restoring the version stamps. Complete that last step as well.
+            if (backup.isDirectory && (metaBackupFile().isFile || stampBackupFile().isFile)) {
+                restoreMetaBackups()
+            }
+            java.nio.file.Files.deleteIfExists(marker.toPath())
+            healthPlanFile().delete()
             return
         }
         val attempts = (runCatching { marker.readText().trim().toInt() }.getOrNull() ?: 0) + 1
         val currentOk = isRootComplete()
         if (currentOk && attempts < 2) {
-            marker.writeText(attempts.toString())
+            atomicWriteText(marker, attempts.toString())
             Log.w(TAG, "runtime pending-health (attempt $attempts); keeping new runtime for one more boot")
             return
         }
@@ -246,22 +257,19 @@ class RuntimeInstaller(private val ctx: Context) {
         }
         val failed = readInstalled()
         Log.w(TAG, "runtime pending-health failed (attempts=$attempts, complete=$currentOk); rolling back")
-        runCatching {
-            backup.listFiles()?.forEach { old ->
-                val current = File(root, old.name)
-                current.deleteRecursively()
-                if (!old.renameTo(current)) old.copyRecursively(current, overwrite = true)
-            }
-            restoreMetaBackups()
-            if (failed?.version == bundled.version && failed.source == "bundled") {
-                RuntimeRecovery.reject(ctx.filesDir, bundled)
-            }
-            marker.delete()
-            backup.deleteRecursively()
-            Log.w(TAG, "runtime rolled back to previous version after failed boot")
-        }.onFailure {
-            Log.e(TAG, "runtime rollback failed: ${it.javaClass.simpleName}: ${it.message}")
+        // Reuse the idempotent swap rollback. Keep the intent durable even
+        // when every engine.old child has already been moved back.
+        val oldEntries = checkNotNull(backup.list()).toList()
+        val plan = readSwapLog(healthPlanFile()) ?: SwapLog(
+            PHASE_SWAP, oldEntries, oldEntries, failed?.version.orEmpty(), 0L, false,
+        )
+        val rollback = plan.copy(phase = PHASE_SWAP)
+        if (failed?.version == bundled.version && failed.source == "bundled") {
+            RuntimeRecovery.reject(ctx.filesDir, bundled)
         }
+        writeSwapLog(rollback)
+        rollbackFromLog(rollback)
+        Log.w(TAG, "runtime rolled back to previous version after failed boot")
     }
 
     /**
@@ -283,7 +291,7 @@ class RuntimeInstaller(private val ctx: Context) {
     private fun recoverInterruptedSwap(): Boolean {
         val log = readSwapLog() ?: return false
         val backup = backupDir()
-        val hasBackup = backup.isDirectory && !backup.listFiles().isNullOrEmpty()
+        val hasBackup = backup.isDirectory && checkNotNull(backup.listFiles()).isNotEmpty()
         val complete = isRootComplete()
         Log.w(
             TAG,
@@ -306,16 +314,16 @@ class RuntimeInstaller(private val ctx: Context) {
                 bundled = log.bundled,
             )
             File(ctx.filesDir, "engine.staging").deleteRecursively()
-            deleteSwapLog()
             if (hasBackup) {
                 // 与正常提交路径一致：留着 engine.old 走两次启动的健康确认。
-                pendingMarker().writeText("0")
+                prepareHealthCheck(log)
                 Log.w(TAG, "runtime swap was already committed; kept engine.old for the first healthy boot")
             } else {
                 backup.deleteRecursively()
                 metaBackupFile().delete()
                 stampBackupFile().delete()
             }
+            deleteSwapLog()
             return true
         }
         rollbackFromLog(log)
@@ -336,20 +344,23 @@ class RuntimeInstaller(private val ctx: Context) {
      */
     private fun rollbackFromLog(log: SwapLog) {
         val backup = backupDir()
+        require((log.planned + log.old).all { it.isNotBlank() && it != "." && it != ".." && File(it).name == it })
         val planned = log.planned.toSet()
         val old = log.old.toSet()
         runCatching {
             for (name in planned - old) {
-                File(root, name).deleteRecursively()
+                val added = File(root, name)
+                check(!added.exists() || added.deleteRecursively()) { "Cannot remove incomplete runtime entry" }
             }
             for (name in old) {
                 val oldEntry = File(backup, name)
                 if (!oldEntry.exists()) continue
                 val current = File(root, name)
-                current.deleteRecursively()
-                if (!oldEntry.renameTo(current)) oldEntry.copyRecursively(current, overwrite = true)
+                check(!current.exists() || current.deleteRecursively()) { "Cannot clear incomplete runtime entry" }
+                if (!oldEntry.renameTo(current)) check(oldEntry.copyRecursively(current, overwrite = true))
             }
             restoreMetaBackups()
+            java.nio.file.Files.deleteIfExists(pendingMarker().toPath())
             Log.w(
                 TAG,
                 "runtime rolled back from swap log (planned=${planned.size}, restored=${old.size})",
@@ -358,10 +369,13 @@ class RuntimeInstaller(private val ctx: Context) {
             // 回滚失败：**保留日志与 engine.old**，下次启动继续尝试。
             // 这里绝不清证据 —— 清掉之后磁盘就永久停在混合态了。
             Log.e(TAG, "runtime rollback failed: ${it.javaClass.simpleName}: ${it.message}")
-            return
+            throw it
         }
         File(ctx.filesDir, "engine.staging").deleteRecursively()
         deleteSwapLog()
+        healthPlanFile().delete()
+        metaBackupFile().delete()
+        stampBackupFile().delete()
         backup.deleteRecursively()
     }
 
@@ -396,6 +410,7 @@ class RuntimeInstaller(private val ctx: Context) {
     private fun cleanupInstallResidue() {
         // 有换装日志说明本次是「换到一半」，此时 staging 是证据，不能动。
         if (swapLogFile().isFile) return
+        RuntimePatchArchive.cleanupPending(ctx.noBackupFilesDir)
         val staging = File(ctx.filesDir, "engine.staging")
         if (staging.exists()) {
             val mb = runCatching { sizeOf(staging) / (1L shl 20) }.getOrDefault(0L)
@@ -442,6 +457,14 @@ class RuntimeInstaller(private val ctx: Context) {
         Log.e(TAG, "debug: aborting process at swap point '$point' to simulate a mid-swap kill")
         android.os.Process.killProcess(android.os.Process.myPid())
         Runtime.getRuntime().halt(9)
+    }
+
+    private fun healthPlanFile() = File(ctx.filesDir, ".runtime-health-plan")
+
+    // Keep the exact old/planned sets until this install survives its first boot.
+    private fun prepareHealthCheck(log: SwapLog) {
+        atomicWriteText(healthPlanFile(), log.toJson())
+        atomicWriteText(pendingMarker(), "0")
     }
 
     private fun pendingMarker() = File(ctx.filesDir, ".pending-health")
@@ -506,8 +529,7 @@ class RuntimeInstaller(private val ctx: Context) {
      * 读换装日志。损坏/截断时返回 null —— 调用方按「无日志」处理，
      * 那是 v1.4.25 之前的旧行为，不会比现在更差。
      */
-    private fun readSwapLog(): SwapLog? = runCatching {
-        val f = swapLogFile()
+    private fun readSwapLog(f: File = swapLogFile()): SwapLog? = runCatching {
         if (!f.isFile) return null
         val o = JSONObject(f.readText())
         fun arr(key: String): List<String> {
@@ -528,7 +550,7 @@ class RuntimeInstaller(private val ctx: Context) {
     }.getOrNull()
 
     private fun deleteSwapLog() {
-        swapLogFile().delete()
+        java.nio.file.Files.deleteIfExists(swapLogFile().toPath())
     }
 
     /**
@@ -546,32 +568,24 @@ class RuntimeInstaller(private val ctx: Context) {
                 out.flush()
                 out.fd.sync()
             }
-            if (!tmp.renameTo(target)) {
-                // 个别 ROM/文件系统的 renameTo 不能覆盖已存在文件：先删再试一次。
-                target.delete()
-                if (!tmp.renameTo(target)) {
-                    throw java.io.IOException("cannot commit ${target.name}")
-                }
-            }
+            if (!tmp.renameTo(target)) throw java.io.IOException("cannot commit ${target.name}")
         } finally {
             if (tmp.exists()) tmp.delete()
         }
     }
 
     private fun backupMeta() {
-        runCatching {
-            if (metaFile.isFile) metaFile.copyTo(metaBackupFile(), overwrite = true) else metaBackupFile().delete()
-            if (stampFile.isFile) stampFile.copyTo(stampBackupFile(), overwrite = true) else stampBackupFile().delete()
-        }.onFailure { Log.w(TAG, "runtime metadata backup failed: ${it.message}") }
+        if (metaFile.isFile) atomicWriteText(metaBackupFile(), metaFile.readText())
+        else java.nio.file.Files.deleteIfExists(metaBackupFile().toPath())
+        if (stampFile.isFile) atomicWriteText(stampBackupFile(), stampFile.readText())
+        else java.nio.file.Files.deleteIfExists(stampBackupFile().toPath())
     }
 
     private fun restoreMetaBackups() {
-        runCatching {
-            if (metaBackupFile().isFile) metaBackupFile().copyTo(metaFile, overwrite = true)
-            if (stampBackupFile().isFile) stampBackupFile().copyTo(stampFile, overwrite = true)
-        }.onFailure { Log.w(TAG, "runtime metadata restore failed: ${it.message}") }
-        metaBackupFile().delete()
-        stampBackupFile().delete()
+        // Absence is part of the snapshot too. Legacy installations often
+        // have a text stamp only. Keep backups until the journal is removed.
+        restoreRuntimeStamp(metaBackupFile(), metaFile, ::atomicWriteText)
+        restoreRuntimeStamp(stampBackupFile(), stampFile, ::atomicWriteText)
     }
 
     /**
@@ -877,6 +891,7 @@ class RuntimeInstaller(private val ctx: Context) {
         Log.i(TAG, "installing runtime ${info.version} (${manifest.packageName})")
         installing = true
         try {
+            RuntimePatchArchive.cleanupPending(ctx.noBackupFilesDir)
             val assetZip = File(ctx.cacheDir, "runtime.zip")
             assetZip.delete()
             // 【v1.2.97】空间预检（用户邮件反馈：覆盖升级后引擎反复崩溃重启）。
@@ -992,8 +1007,9 @@ class RuntimeInstaller(private val ctx: Context) {
             staging.deleteRecursively()
             // 旧的 engine.old 连同它对应的 pending 标记一起作废：从这一刻起
             // 「回滚目标」是 root 里当前这套运行时，由下面的 swap 日志重新建立。
-            backup.deleteRecursively()
-            pendingMarker().delete()
+            java.nio.file.Files.deleteIfExists(pendingMarker().toPath())
+            healthPlanFile().delete()
+            check(!backup.exists() || backup.deleteRecursively()) { "Cannot reset runtime backup" }
             backupMeta()
             staging.mkdirs()
             runCatching {
@@ -1017,7 +1033,7 @@ class RuntimeInstaller(private val ctx: Context) {
             root.mkdirs()
             val savedPatches = RuntimePatchArchive.prepare(
                 root, staging, ctx.noBackupFilesDir, readInstalled()?.version ?: "unknown",
-                info.version, fingerprints,
+                info.version, fingerprints, EngineConfig.bundledGateHashes(ctx, root),
             )
             val entries = staging.listFiles()?.toList().orEmpty()
             check(entries.isNotEmpty()) { "staging is empty" }
@@ -1085,16 +1101,16 @@ class RuntimeInstaller(private val ctx: Context) {
                 }
             }
             staging.deleteRecursively()
-            deleteSwapLog()
             if (oldNames.isNotEmpty()) {
                 // 保留 engine.old 直到引擎首次 Healthy；两次未确认则自动回滚。
-                pendingMarker().writeText("0")
+                prepareHealthCheck(pendingLog)
                 Log.i(TAG, "runtime installed; engine.old kept pending first healthy boot")
             } else {
                 backup.deleteRecursively()
                 metaBackupFile().delete()
                 stampBackupFile().delete()
             }
+            deleteSwapLog()
             // Also cover first install and explicit runtime updates before the new index is served.
             WebViewPolyfill.healInstalled(ctx)
             WorkspaceSessionVisibility.healInstalled(ctx)
@@ -1114,10 +1130,8 @@ class RuntimeInstaller(private val ctx: Context) {
             .put("sha256", info.sha256 ?: "")
             .put("source", if (bundled) "bundled" else "download")
             .put("installedAt", System.currentTimeMillis())
-        runCatching { metaFile.writeText(obj.toString()) }
-            .onFailure { Log.w(TAG, "cannot write .runtime.json: ${it.message}") }
-        runCatching { stampFile.writeText(info.version) }
-            .onFailure { Log.w(TAG, "cannot write .runtime-version: ${it.message}") }
+        atomicWriteText(metaFile, obj.toString())
+        stampFile.writeText(info.version)
     }
 
     private fun unzip(
@@ -1460,3 +1474,8 @@ object RuntimeZipArch {
  * 监督器收到它应一次收敛到明确的 Failed 并给出一键重装。
  */
 class RuntimeAssetUnreadableException(message: String) : Exception(message)
+
+internal fun restoreRuntimeStamp(backup: File, current: File, write: (File, String) -> Unit) {
+    if (backup.isFile) write(current, backup.readText())
+    else java.nio.file.Files.deleteIfExists(current.toPath())
+}

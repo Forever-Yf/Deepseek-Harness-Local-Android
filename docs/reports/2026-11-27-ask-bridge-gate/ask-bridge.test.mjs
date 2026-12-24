@@ -60,12 +60,13 @@ test("允许操作但悬浮面板不可用时也必须让路给原生卡片", as
   const s = spec("b2");
   const calls = bridge({
     "/task/allow": () => ({ json: { ok: true, allowed: true } }),
-    "/overlay/available": () => ({ json: { ok: true, available: false, mounted: false, shown: false } }),
+    "/task": () => ({ json: { ok: true, active: true } }),
+    "/overlay": () => ({ json: { ok: true, available: false, mounted: false, shown: false } }),
   });
   const native = { isError: false, content: [{ type: "text", text: "native card" }] };
   const result = await run({}, s, async () => native);
   assert.deepEqual(result, native, "an invisible panel must never swallow the question");
-  assert.deepEqual(calls.map((c) => c.path), ["/task/allow", "/overlay/available"]);
+  assert.deepEqual(calls.map((c) => c.path), ["/task/allow", "/task", "/overlay"]);
 });
 
 test("无障碍可用但窗口尚未显示时仍接管（POST /ask 负责拉起窗口）", async () => {
@@ -74,19 +75,68 @@ test("无障碍可用但窗口尚未显示时仍接管（POST /ask 负责拉起�
   let polls = 0;
   const calls = bridge({
     "/task/allow": () => ({ json: { ok: true, allowed: true } }),
-    "/overlay/available": () => ({ json: { ok: true, available: true, mounted: false, shown: false } }),
+    "/task": () => ({ json: { ok: true, active: true } }),
+    "/overlay": () => ({ json: { ok: true, available: true, mounted: false, shown: false } }),
     "/ask": (init) => {
       if (init.method === "POST") return { json: { ok: true, id: 7 } };
       polls += 1;
       return polls === 1 ? { json: { ok: true, pending: true } } : { json: { ok: true, pending: false } };
     },
-    "/ask/result": () => ({ json: { ok: true, answer: s.options[0] } }),
+    "/ask/result": () => ({ json: { ok: true, fromOption: true, answer: s.options[0] } }),
   });
   const result = await run({}, s, async () => ({ isError: false, content: [{ type: "text", text: "native card" }] }));
   assert.equal(result.isError, false);
-  assert.equal(result.value.source, "overlay_panel");
-  assert.deepEqual(result.value.answers, [s.options[0]]);
+  assert.deepEqual(result.value, {answers: [{id:s.qid, selected:[s.options[0]]}]});
   assert.match(result.content[0].text, /问：/);
   // 一次 POST 发起 + 两次 GET 轮询（第一次仍 pending、第二次已答）+ 一次取答案。
-  assert.deepEqual(calls.map((c) => c.path), ["/task/allow", "/overlay/available", "/ask", "/ask", "/ask", "/ask/result"]);
+  assert.deepEqual(calls.map((c) => c.path), ["/task/allow", "/task", "/overlay", "/ask", "/overlay", "/ask", "/ask", "/ask/result"]);
+});
+
+test("skip and expiry finish without a phantom pending question", async () => {
+  process.env.DSH_BRIDGE_TOKEN = "test";
+  for (const state of ["IDLE", "CANCELLED", "TIMEOUT"]) {
+    const s = spec(state);
+    const calls = bridge({
+      "/task/allow": () => ({ json: { allowed: true } }),
+      "/task": () => ({ json: { ok: true, active: true } }),
+      "/overlay": () => ({ json: { available: true } }),
+      "/ask": () => ({ json: { ok: true, id: 3, pending: false } }),
+      "/ask/result": () => ({ json: { ok: true, state } }),
+    });
+    const result = await run({}, s, () => assert.fail("must not repeat the question"));
+    assert.deepEqual(result.value, {answers: [{id:s.qid, selected:[]}]});
+    assert.equal(calls.filter(x => x.method==="POST" && x.path==="/ask").length,1);
+    if (process.env.DSH_NODE_MODULES) {
+      const base = process.env.DSH_NODE_MODULES + "/@deepseek-ai/";
+      const tools = await import(base + "dsh-tools/lib/index.js");
+      const ask = await import(base + "dsh-tool-ask-user/lib/index.js");
+      for (const config of [{},{mode:"timed"}]) {
+        let tool;
+        ask.apply({tools: {register(t){tool=t}}},config);
+        assert.deepEqual(tools.validateJsonSchemaValue(tool.output.schema,result.value,"value"),[]);
+      }
+    }
+  }
+});
+
+test("let the ordinary card own batches, multi-select, long lists and timed questions", async () => {
+  process.env.DSH_BRIDGE_TOKEN = "test";
+  let handler;
+  apply({on: (event, fn) => {if (event==="tools/execute") handler=fn}});
+  for (const change of [
+    q => q.questions.push({...q.questions[0],id:"second"}),
+    q => q.questions[0].multi_select=true,
+    q => q.questions[0].options=Array.from("abcde",label=>({label})),
+    q => q.timeout=-1,
+  ]) {
+    const request = exec(spec("native"));
+    change(request.arguments);
+    const calls = bridge({
+      "/task/allow": () => ({json:{allowed:true}}),
+      "/task": () => ({json:{ok:true,active:true}}),
+      "/overlay": () => ({json:{available:true}}),
+    });
+    assert.equal(await handler(request,()=> "native"),"native");
+    assert(!calls.some(c=>c.path==="/ask"));
+  }
 });

@@ -74,6 +74,11 @@ class MainActivity : ThemedActivity() {
     private lateinit var webView: WebView
     private lateinit var statusBar: TextView
     private var urlLoaded = false
+    private var loadedEngine: EngineSupervisor.State? = null
+    private var pageGeneration = 0L
+    private var pageRetryCount = 0
+    private var failedGeneration = -1L
+    private var inboxAttempt: Any? = null
 
     /**
      * WebView 预热已发起（v1.6.0）。
@@ -944,6 +949,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             webView.reload()
         }
         sessionHandoff.resume()
+        if (::webView.isInitialized && startupWebReady) deliverInboxFiles(webView)
         coldEntryCoordinator.onResume()
         lastRenderedState?.let { maybeRouteAfterLaunch(it.coldEntrySnapshot()) }
         if (intent?.action == NativeChatActivity.ACTION_SHARED_DRAFT) {
@@ -988,9 +994,9 @@ runCatching { (application as DshApp).supervisor.webUrl() }
 
     private fun sameEngineSession(a: EngineSupervisor.State, b: EngineSupervisor.State): Boolean = when {
         a is EngineSupervisor.State.Healthy && b is EngineSupervisor.State.Healthy ->
-            a.port == b.port && a.tokenUrl == b.tokenUrl
+            a.bootId == b.bootId && a.port == b.port && a.tokenUrl == b.tokenUrl
         a is EngineSupervisor.State.SafeMode && b is EngineSupervisor.State.SafeMode ->
-            a.port == b.port && a.tokenUrl == b.tokenUrl
+            a.bootId == b.bootId && a.port == b.port && a.tokenUrl == b.tokenUrl
         else -> false
     }
 
@@ -1367,6 +1373,8 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 if (view === webView) {
+                    pageGeneration++
+                    inboxAttempt = null
                     panelShortcuts.invalidate()
                     panelReturnSession = null
                     panelWasOpened = false
@@ -1388,7 +1396,11 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 val url = request?.url?.toString() ?: "?"
                 val desc = error?.description?.toString() ?: "?"
                 val fatal = request?.isForMainFrame == true
-                if (view === webView && fatal) mainFrameFailed = true
+                if (view != null && view === webView && fatal) {
+                    mainFrameFailed = true
+                    webPageReady = false
+                    retryFailedDocument(view, url)
+                }
                 logWebView("${if (fatal) "LOAD-FAIL" else "subresource"} $url — $desc")
             }
 
@@ -1398,7 +1410,11 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 response: android.webkit.WebResourceResponse?,
             ) {
                 super.onReceivedHttpError(view, request, response)
-                if (view === webView && request?.isForMainFrame == true) mainFrameFailed = true
+                if (view != null && view === webView && request?.isForMainFrame == true) {
+                    mainFrameFailed = true
+                    webPageReady = false
+                    retryFailedDocument(view, request.url.toString())
+                }
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -1458,6 +1474,14 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                     logWebView("preheat page finished (engine still starting)")
                     return
                 }
+                if (view !== webView || url == null) return
+                // A local redirect may finish at a different URL than the initial
+                // navigation. Reject late callbacks for another document.
+                if (url != currentMainUrl && url != view.url) return
+                if (mainFrameFailed) {
+                    retryFailedDocument(view, url)
+                    return
+                }
                 // v1.6.16：清掉预热留下的 about:blank 历史条目。
                 // 必须在这里（真实页面加载完成、且已排除预热页）调用 —— 见
                 // dropPreheatHistory 的注释，早调清不掉。
@@ -1498,14 +1522,6 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                         .use { it.readBytes().toString(Charsets.UTF_8) }
                     view.evaluateJavascript(js, null)
                 }.onFailure { logWebView("mobile keys inject failed: ${it.message}") }
-                // v1.6.17：把外部共享进来的文件交给 WebUI。
-                //
-                // 时机必须在 onPageFinished 之后（页面 JS 环境已就绪、插件已注入），
-                // 否则 evaluateJavascript 打进去没人接。drain() 取走即清空队列 ——
-                // 注入失败时文件仍在 files/inbox/，用户可以手动让 AI 读那个目录，
-                // 所以这里失败只记日志，不重试（重试会导致同一文件被塞两次）。
-                runCatching { deliverInboxFiles(view) }
-                    .onFailure { logWebView("inbox delivery failed: ${it.message}") }
                 // v1.6.15：整页浮层的返回键兜底。
                 //
                 // WebUI 是单页应用，切页面不往浏览器历史写记录（实测前端 bundle 里
@@ -1527,16 +1543,12 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 applyViewport(view)
                 // v1.4.8：首屏 Paint 是用户体感的一部分 —— 引擎 healthy 到页面可用之间
                 // 还有加载 WebUI 与执行客户端插件的空档。补记进 boot.log 便于对比。
-                BootTrace.noteWebViewLoaded(this@MainActivity)
-                webPageReady = view === webView && url != null && url == currentMainUrl &&
-                    !mainFrameFailed
-                val readyUri = url?.let(Uri::parse)
-                val enginePort = (application as DshApp).supervisor.healthyPort
-                if (view === webView && readyUri?.scheme == "http" &&
-                    readyUri.host in setOf("127.0.0.1", "localhost") &&
-                    enginePort > 0 && readyUri.port == enginePort
-                ) {
+                webPageReady = true
+                if (isEngineDocument(view) && panelEpoch() != null) {
+                    BootTrace.noteWebViewLoaded(this@MainActivity)
                     startupWebReady = true
+                    pageRetryCount = 0
+                    deliverInboxFiles(view)
                     navigateHub()
                     if (splashController == null) AppUpdateScheduler.onStartupUiReady(this@MainActivity)
                 }
@@ -1673,6 +1685,49 @@ runCatching { (application as DshApp).supervisor.webUrl() }
         if (!webViewPreheated) return false
         if (url.isNullOrEmpty()) return false
         return url == preheatUrl || url == "about:blank"
+    }
+
+    private fun loadEngineDocument(state: EngineSupervisor.State) {
+        val engine = (application as DshApp).supervisor
+        if (!isUsableEngineState(state) || !sameEngineSession(engine.state.value, state)) return
+        if (urlLoaded && loadedEngine?.let { sameEngineSession(it, state) } == true) return
+        val url = engine.webUrl().takeIf { it.isNotEmpty() } ?: return
+        loadedEngine = state
+        urlLoaded = true
+        webPageReady = false
+        startupWebReady = false
+        pageRetryCount = 0
+        loadLocalUrl(url)
+    }
+
+    private fun retryFailedDocument(view: WebView, url: String) {
+        val engine = (application as DshApp).supervisor
+        val address = Uri.parse(url)
+        if (address.scheme != "http" || address.host !in setOf("localhost", "127.0.0.1") ||
+            address.port != engine.healthyPort || address.path !in setOf("", "/", "/index.html")) return
+        val generation = pageGeneration
+        if (failedGeneration == generation) return
+        failedGeneration = generation
+        startupWebReady = false
+        val state = engine.state.value
+        fun retry() {
+            if (isFinishing || isDestroyed || webView !== view || generation != pageGeneration ||
+                !mainFrameFailed || !sameEngineSession(state, engine.state.value)) return
+            engine.webUrl().takeIf { it.isNotEmpty() }?.let(::loadLocalUrl)
+        }
+        if (++pageRetryCount <= 2) {
+            view.postDelayed({ retry() }, 750L)
+        } else if (!isFinishing && !isDestroyed) {
+            dismissSplash()
+            app.dsh.mobile.ui.DshDialog(this)
+                .title(getString(R.string.status_failed, "WebView"))
+                .negative(android.R.string.cancel)
+                .positive(R.string.about_update_action_retry) {
+                    pageRetryCount = 0
+                    retry()
+                }
+                .show()
+        }
     }
 
     /** 统一的回环页加载入口：缩放统一由 onPageFinished 的 viewport meta 接管，这里只导航。 */
@@ -3632,13 +3687,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                     val u = (application as DshApp).supervisor.webUrl()
                     if (u.isNotEmpty()) openInExternalBrowser(u)
                 }
-                if (!urlLoaded) {
-                    urlLoaded = true
-                    // v1.4.46（安全审查 H2）：拿不到带 token 的地址时**不加载**，
-                    // 否则可能把 WebView 指向占了 3080 的第三方页面。
-                    val u = (application as DshApp).supervisor.webUrl()
-                    if (u.isNotEmpty()) loadLocalUrl(u) else urlLoaded = false
-                }
+                loadEngineDocument(state)
                 state.readyStatus(this)
             }
             is EngineSupervisor.State.SafeMode -> {
@@ -3647,11 +3696,7 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                     val u = (application as DshApp).supervisor.webUrl()
                     if (u.isNotEmpty()) openInExternalBrowser(u)
                 }
-                if (!urlLoaded) {
-                    urlLoaded = true
-                    val u = (application as DshApp).supervisor.webUrl()
-                    if (u.isNotEmpty()) loadLocalUrl(u) else urlLoaded = false
-                }
+                loadEngineDocument(state)
                 state.readyStatus(this)
             }
             is EngineSupervisor.State.Backoff ->
@@ -4583,18 +4628,23 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             // 否则 isPreheatNavigation() 会把真实页面误判成预热页而跳过全部注入。
             webViewPreheated = false
             // 引擎仍在跑 → 直接回到它给的地址（没有则等 Healthy 回调重载）
-            val target = oldUrl ?: runCatching {
-                (application as DshApp).supervisor.webUrl()
-            }.getOrNull()
+            val engine = (application as DshApp).supervisor
+            val state = engine.state.value
+            val target = if (loadedEngine?.let { sameEngineSession(it, state) } == true) {
+                oldUrl?.takeUnless { it == "about:blank" } ?: engine.webUrl()
+            } else engine.webUrl()
             if (!target.isNullOrBlank()) {
-                urlLoaded = false   // 交给 Healthy/加载流程统一处理
+                loadedEngine = state
+                urlLoaded = true
+                webPageReady = false
+                startupWebReady = false
                 webView.loadUrl(target)
             } else {
                 // 引擎还没就绪：同样先预热，别让 Chromium 再冷启一次。
                 preheatWebView()
             }
             startHangWatchdog()   // 新页面继续受监控
-            logWebView("webview recovered (reloaded ${target ?: "engine url pending"})")
+            logWebView("webview recovered")
         }.onFailure {
             logWebView("webview recovery failed: ${it.message} — recreating activity")
             runCatching { recreate() }
@@ -4620,38 +4670,65 @@ runCatching { (application as DshApp).supervisor.webUrl() }
      * 更新，用户一打字就被覆盖回去。`setRangeText` 触发的是原生 input 事件，
      * 框架能感知。先 focus 再插入，光标位置也正确。
      */
-    private fun deliverInboxFiles(view: WebView) {
-        val files = Inbox.drain(this)
+    private fun deliverInboxFiles(view: WebView, retry: Int = 0) {
+        if (view !== webView || inboxAttempt != null || panelEpoch() == null || !startupWebReady) return
+        val files = runCatching { Inbox.pending(this) }.getOrNull().orEmpty()
         if (files.isEmpty()) return
-
-        // 门禁 check-i18n.py 禁止 Kotlin 字符串里出现 CJK（文案必须走资源文件）。
-        // 这是给 AI 看的技术标记，不是用户可见文案，用 ASCII 前缀最省事。
+        val attempt = Any()
+        val generation = pageGeneration
         val text = files.joinToString("\n") { "[received] $it" }
-        // raw string 里写 ${'$'}{JSON.stringify(...)} 会被 Kotlin 当插值求值 → 未定义。
-        // 在 Kotlin 侧先算好带引号的 JS 字面量再插进来。
         val jsText = org.json.JSONObject.quote(text)
         val js = """
             (function(){
               const t = $jsText;
-              const el = document.querySelector('textarea, [contenteditable="true"], input[type="text"]');
-              if (!el) return 'no-input';
+              const visible = Array.from(document.querySelectorAll('[data-composer-input]'))
+                .filter(el => el.getClientRects().length && !el.disabled && !el.readOnly &&
+                  (el.isContentEditable || el.tagName === 'TEXTAREA'));
+              if (visible.length !== 1) return 'no-input';
+              const el = visible[0];
+              const read = () => el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '');
+              const present = () => {
+                const lines = read().split(/\r?\n/);
+                return t.split("\n").every(line => lines.includes(line));
+              };
+              if (present()) return 'ok';
               el.focus();
-              if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
-                const start = el.selectionStart ?? el.value.length;
-                const end = el.selectionEnd ?? el.value.length;
-                const ins = (el.value && start > 0 ? "\n" : "") + t;
+              if (el.tagName === 'TEXTAREA') {
+                const start = el.value.length;
+                const end = start;
+                const ins = (start ? "\n" : "") + t;
                 el.setRangeText(ins, start, end, 'end');
                 el.dispatchEvent(new Event('input', { bubbles: true }));
               } else {
-                // contenteditable path: insertText keeps the undo stack
-                document.execCommand('insertText', false, t);
+                const selection = window.getSelection();
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                range.collapse(false);
+                selection.removeAllRanges();
+                selection.addRange(range);
+                document.execCommand('insertText', false, (read().trim() ? "\n" : "") + t);
               }
-              return 'ok';
+              return present() ? 'ok' : 'no-input';
             })();
         """.trimIndent()
-        view.evaluateJavascript(js) { result ->
-            logWebView("inbox delivery -> $result (${files.size} file(s))")
+        inboxAttempt = attempt
+        fun complete(result: String?) {
+            if (inboxAttempt !== attempt) return
+            inboxAttempt = null
+            if (view !== webView || generation != pageGeneration || panelEpoch() == null) return
+            if (result == "\"ok\"") {
+                val more = runCatching { Inbox.acknowledge(this, files) }.getOrDefault(false)
+                if (more) view.post { deliverInboxFiles(view) }
+            } else if (retry < 40) {
+                view.postDelayed({
+                    if (generation == pageGeneration) deliverInboxFiles(view, retry + 1)
+                }, 300L)
+            }
         }
+        runCatching { view.evaluateJavascript(js) { result -> complete(result) } }
+            .onFailure { complete(null) }
+        // Never leave a queue blocked if the renderer drops its callback.
+        view.postDelayed({ complete(null) }, 2_000L)
     }
 
     private fun logWebView(message: String) {

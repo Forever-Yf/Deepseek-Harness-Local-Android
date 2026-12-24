@@ -54,6 +54,12 @@ internal object RuntimePatchArchive {
         }.getOrNull()
     }
 
+    /** Called under the installer lock, before any space checks. */
+    fun cleanupPending(privateDir: File) {
+        val dir = privateDir.resolve(DIRECTORY).toPath()
+        if (Files.isDirectory(dir, NOFOLLOW_LINKS)) Files.deleteIfExists(dir.resolve(".pending"))
+    }
+
     /** Called only after successful extraction and validation, before the first rename. */
     fun prepare(
         root: File,
@@ -62,6 +68,7 @@ internal object RuntimePatchArchive {
         previous: String,
         next: String,
         incoming: Map<String, String>,
+        deployedTemplates: Map<String, String> = emptyMap(),
     ): File? {
         val replaced = checkNotNull(staging.list()).toSet()
         check(INDEX !in replaced && incoming.isNotEmpty())
@@ -104,7 +111,11 @@ internal object RuntimePatchArchive {
                     skipped.add(name) // Never follow links into workspaces or read devices.
                 } else {
                     val actual = hash(path)
-                    if (actual != expected) changed[name] = actual
+                    // Hosts deploy these scripts separately from runtime.zip.
+                    // Compare exact bytes, never exclude an entire directory.
+                    if (actual != expected && (expected != null || actual != deployedTemplates[name])) {
+                        changed[name] = actual
+                    }
                 }
                 return FileVisitResult.CONTINUE
             }

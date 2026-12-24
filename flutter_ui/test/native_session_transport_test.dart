@@ -504,6 +504,63 @@ void main() {
     expect(transport, isA<SteeringTransport>());
   });
 
+  test('601 retrying an unconfirmed interjection after reopening uses its ID', () async {
+    final queue = SessionPromptQueue();
+    final original = PromptSubmission(
+      text: 'continue',
+      modelId: null,
+      requestId: PromptSubmission.nextRequestId(),
+      permission: ComposerPermission.workspaceWrite,
+      modelRevision: 17,
+      permissionRevision: 18,
+      steer: true,
+    );
+    queue.recordAttempt(queue.startAttempt(), unconfirmed: original);
+    host.onFrame = (r) {
+      if (r.frame['type'] == 'open') {
+        host.item(r, snapshot(0, [user(0, 'initial')], values: {
+          'permissions': {'currentValue': 'read-only'},
+        }));
+      }
+    };
+    final controller = ChatController(
+      NativeSessionTransport(rpc: rpc, sessionId: 'parent'), queue: queue,
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    await Future<void>.delayed(Duration.zero);
+    expect(await controller.sendPrompt('continue'), isTrue);
+    final prompt = request(
+      host.requests.singleWhere((r) => r.endpoint == 'session/prompt'),
+    );
+    expect(prompt['mode'], 'queue');
+    expect(prompt['requestId'], original.requestId);
+    expect(host.requests.where((r) => r.endpoint == 'commands/execute'), isEmpty);
+    expect(queue.unconfirmedDraft, isNull);
+    expect(await controller.sendPrompt('continue'), isTrue);
+    final last = host.requests.lastWhere((r) => r.endpoint == 'session/prompt');
+    expect(request(last)['requestId'], isNot(original.requestId));
+  });
+
+  test('601 transport reasserts a truncated turn only at the matching cursor', () async {
+    host.onFrame = (r) {
+      if (r.frame['type'] == 'open') {
+        host.item(r, {
+          ...snapshot(3, [user(2, 'latest'), assistant(3, 'working')]),
+          'hasMore': true,
+        });
+      }
+    };
+    final original = host.onCall!;
+    host.onCall = (r) async => r.endpoint == 'session/state'
+        ? {'cursor': 3, 'active': true, 'running': true, 'queue': [], 'pendingInput': []}
+        : await original(r);
+    await transport.connect();
+    await until((s) => s.status == ChatStatus.streaming);
+    expect(state.needsResync, isFalse);
+    expect(transport.hasOlderHistory, isTrue);
+  });
+
   test('retry after a lost prompt receipt keeps the same request identity', () async {
     host.onFrame = (r) {
       if (r.frame['type'] == 'open') {

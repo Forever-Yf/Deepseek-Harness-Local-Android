@@ -746,10 +746,14 @@ class NativeSessionTransport
           'Pending approval or question requires the DSH Web interface',
         );
       _stateError = null;
-      if (state['running'] == false)
-        _emit(
-          _projection?.idle(throughSeq: state['cursor'] as int) ?? const [],
-        );
+      final projection = _projection;
+      if (projection == null) return;
+      final cursor = state['cursor'] as int;
+      _emit(
+        state['running'] == true
+            ? projection.resumeTruncatedTurn(throughSeq: cursor)
+            : projection.idle(throughSeq: cursor),
+      );
     }();
     _stateRead = operation;
     unawaited(
@@ -1167,7 +1171,9 @@ class NativeSessionTransport
           'The inherited session permission changed while configuring the model; explicitly select a permission before sending',
         );
       }
-      final requestId = _unconfirmedSubmissions[submission] ?? _requestId();
+      final requestId = submission.requestId ??
+          _unconfirmedSubmissions[submission] ??
+          _requestId();
       try {
         await _sendContent(
           content,

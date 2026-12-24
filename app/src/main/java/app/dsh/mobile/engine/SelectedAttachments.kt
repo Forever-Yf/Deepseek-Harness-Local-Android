@@ -6,7 +6,7 @@ import java.io.IOException
 /** A document needs both the immutable content and the precise named copy from its block.
  * Never select an alias because a different project uses an identical byte sequence. */
 internal object SelectedAttachments {
-    fun collect(logs: List<File>, node: File?, cacheDir: File?): Map<String, String> {
+    fun collect(logs: List<File>, node: File?, cacheDir: File?, relations: SessionRelations? = null): Map<String, String> {
         val sources = logs.map { file ->
             if (!file.isFile || file.canonicalFile != file) throw IOException("Invalid session path")
             val parent = file.parentFile ?: throw IOException("Missing session directory")
@@ -14,7 +14,7 @@ internal object SelectedAttachments {
             BackupSessionFormat.Source(name, file.length(), null) { file.inputStream() }
         }
         return try {
-            BackupSessionFormat.inspect(sources, node, cacheDir)
+            BackupSessionFormat.inspect(sources, node, cacheDir, relations)
         } catch (e: DataExport.ImportException) {
             throw DataExport.ExportException(e.message ?: BackupSessionFormat.ERROR)
         }

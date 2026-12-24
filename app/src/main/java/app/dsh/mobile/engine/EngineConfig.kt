@@ -2057,10 +2057,7 @@ object EngineConfig {
         }
         // 非 Root：写拒绝遮罩（幂等，总是覆盖成正确内容）
         try {
-            suShim.writeText((if (guestView) "#!/bin/sh\n" else "#!/system/bin/sh\n") +
-                "# [dsh-android] su gate: priv mode != ROOT, deny su.\n" +
-                "echo 'su: Permission denied (dsh-android: run as Root mode to gain su)' >&2\n" +
-                "exit 1\n")
+            suShim.writeText(suGateText(guestView))
             suShim.setExecutable(true, false)
             if (!suShim.canExecute()) {
                 // 某些 ROM 需显式 chmod；setExecutable 失败罕见，写日志即可
@@ -2146,6 +2143,75 @@ object EngineConfig {
         )
     }
 
+    private fun suGateText(guestView: Boolean) = (if (guestView) "#!/bin/sh\n" else "#!/system/bin/sh\n") +
+                "# [dsh-android] su gate: priv mode != ROOT, deny su.\n" +
+                "echo 'su: Permission denied (dsh-android: run as Root mode to gain su)' >&2\n" +
+                "exit 1\n"
+
+    internal fun bundledGateHashes(ctx: android.content.Context, root: File): Map<String, String> {
+        val hashes = mutableMapOf<String, String>()
+        val sha = java.security.MessageDigest.getInstance("SHA-256")
+        fun remember(name: String, text: String) {
+            sha.update(text.toByteArray(Charsets.UTF_8))
+            hashes["bin/$name"] = RuntimePatchArchive.fingerprint(sha)
+        }
+        remember("su", suGateText(false))
+        val bashPath = File(root, "bin/bash").absolutePath
+        val libDir = File(root, "lib").absolutePath
+        ctx.assets.list("gates").orEmpty().forEach { name ->
+            runCatching { remember(name, gateText(ctx, name, bashPath, libDir, false)) }
+                .onFailure { Log.w(TAG, "gate baseline unavailable for $name") }
+        }
+        return hashes
+    }
+
+    private fun gateText(
+        ctx: android.content.Context, name: String, bashPath: String, libDir: String, guestView: Boolean,
+    ): String {
+        val text = ctx.assets.open("gates/$name").use { it.readBytes().toString(Charsets.UTF_8) }
+        // ⚠️ CRLF 剥离（v1.2.52 事故）：门脚本曾被以 CRLF 打进 APK，
+        // 首行变成 `#!/system/bin/sh\r` → 内核按字面找解释器，报
+        // "bad interpreter: No such file or directory"（误导性地像文件丢失）。
+        // 三个门脚本 100% 失效，而 notify/scr/say 是种子要求 agent 必用的能力。
+        // 根因是工作区文件在 .gitattributes 生效前就已以 CRLF 检出；此处
+        // 无条件剥离，作为不依赖构建环境行尾的兜底防线。
+        val normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        // ★Linux 容器模式（v1.7.6 真机）：容器里 **exec 不了 bionic bash/node**
+        //   —— musl 的 ld 不认 bionic ELF，内核只报 ENOENT，日志看着像
+        //   「bash / node 不存在」。真机实测连锁结果：
+        //     BIONIC: cleaner_exec FAIL … exec: line 5: …/bin/bash: not found
+        //     {"ok":false,"error":"node not found at …/engine/bin/node"}
+        //   → mcp 门起不来 → 设备工具（截图/点击/通知）在 Linux 模式下全缺席。
+        //   容器内改用发行版自带的 bash / node（启动器注入 DSH_ANDROID_CONTAINER
+        //   与 DSH_NODE）；原生模式这两个变量都不存在，行为一字不变。
+        val containerAware = normalized
+            // ① 解释器：容器里有 /bin/bash（Alpine 自带），宿主上只有 bionic
+            //    bash。**按存在性在运行时选**，不依赖部署时写死的路径 ——
+            //    同一份门脚本在两种模式下都成立。
+            .replace(
+                "  LD_LIBRARY_PATH=\"@DSH_LIBDIR@\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"; export LD_LIBRARY_PATH\n" +
+                    "  exec \"@DSH_BASH@\" \"\$0\" \"\$@\"",
+                "  if [ -f /bin/bash ]; then exec /bin/bash \"\$0\" \"\$@\"; fi\n" +
+                    "  LD_LIBRARY_PATH=\"@DSH_LIBDIR@\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"; export LD_LIBRARY_PATH\n" +
+                    "  exec \"@DSH_BASH@\" \"\$0\" \"\$@\"",
+            )
+            // ② node 的候选解析已内置在 gates/mcp 资产里（见该文件注释）。
+        // ★shebang 也要跟着模式走（v1.7.6 真机，关键）：
+        //   `#!/system/bin/sh` 是 **bionic** 解释器，容器里不存在 →
+        //   runner 判定「bionic 二进制」后转交宿主 cleaner 执行，
+        //   而 cleaner 在 rootfs 命名空间里跑：既看不到 /data/user，
+        //   也看不到容器自己的 /usr/bin/node → 门脚本必然报
+        //   `node not found at <宿主路径>`（真机实测，重启后一直刷）。
+        //   容器里改用 Alpine 的 /bin/bash 当解释器：musl 原生，
+        //   runner 直接 exec，路径视图就是容器视图。
+        val withShebang = if (guestView) {
+            containerAware.replaceFirst("#!/system/bin/sh", "#!/bin/bash")
+        } else {
+            containerAware
+        }
+        return withShebang.replace("@DSH_BASH@", bashPath).replace("@DSH_LIBDIR@", libDir)
+    }
+
     private fun applyAgentGates(
         ctx: android.content.Context,
         root: File,
@@ -2171,50 +2237,7 @@ object EngineConfig {
             listOf("_dsh_http.sh", "notify", "scr", "dev", "dev-sms", "dev-contacts", "dev-calendar", "dev-phone", "dev-sensors", "dev-location", "dev-packages", "dev-camera", "dev-linux", "dev-jobs", "dev-clip", "dev-nfc", "dev-geofence", "dev-record", "dev-dialog", "dev-verify", "say", "psx", "killx", "loop", "fast", "device-ping", "device-status", "device-control", "remind", "bt-radio", "wifi-radio", "media", "notify-reply", "hid", "mcp", "getperm", "grantperm", "revokeperm", "root", "shz", "vscreen", "report").forEach { name ->
                 val dst = File(bindir, name)
                 runCatching {
-                    val text = ctx.assets.open("gates/$name").use { it.readBytes().toString(Charsets.UTF_8) }
-                    // ⚠️ CRLF 剥离（v1.2.52 事故）：门脚本曾被以 CRLF 打进 APK，
-                    // 首行变成 `#!/system/bin/sh\r` → 内核按字面找解释器，报
-                    // "bad interpreter: No such file or directory"（误导性地像文件丢失）。
-                    // 三个门脚本 100% 失效，而 notify/scr/say 是种子要求 agent 必用的能力。
-                    // 根因是工作区文件在 .gitattributes 生效前就已以 CRLF 检出；此处
-                    // 无条件剥离，作为不依赖构建环境行尾的兜底防线。
-                    val normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-                    // ★Linux 容器模式（v1.7.6 真机）：容器里 **exec 不了 bionic bash/node**
-                    //   —— musl 的 ld 不认 bionic ELF，内核只报 ENOENT，日志看着像
-                    //   「bash / node 不存在」。真机实测连锁结果：
-                    //     BIONIC: cleaner_exec FAIL … exec: line 5: …/bin/bash: not found
-                    //     {"ok":false,"error":"node not found at …/engine/bin/node"}
-                    //   → mcp 门起不来 → 设备工具（截图/点击/通知）在 Linux 模式下全缺席。
-                    //   容器内改用发行版自带的 bash / node（启动器注入 DSH_ANDROID_CONTAINER
-                    //   与 DSH_NODE）；原生模式这两个变量都不存在，行为一字不变。
-                    val containerAware = normalized
-                        // ① 解释器：容器里有 /bin/bash（Alpine 自带），宿主上只有 bionic
-                        //    bash。**按存在性在运行时选**，不依赖部署时写死的路径 ——
-                        //    同一份门脚本在两种模式下都成立。
-                        .replace(
-                            "  LD_LIBRARY_PATH=\"@DSH_LIBDIR@\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"; export LD_LIBRARY_PATH\n" +
-                                "  exec \"@DSH_BASH@\" \"\$0\" \"\$@\"",
-                            "  if [ -f /bin/bash ]; then exec /bin/bash \"\$0\" \"\$@\"; fi\n" +
-                                "  LD_LIBRARY_PATH=\"@DSH_LIBDIR@\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"; export LD_LIBRARY_PATH\n" +
-                                "  exec \"@DSH_BASH@\" \"\$0\" \"\$@\"",
-                        )
-                        // ② node 的候选解析已内置在 gates/mcp 资产里（见该文件注释）。
-                    // ★shebang 也要跟着模式走（v1.7.6 真机，关键）：
-                    //   `#!/system/bin/sh` 是 **bionic** 解释器，容器里不存在 →
-                    //   runner 判定「bionic 二进制」后转交宿主 cleaner 执行，
-                    //   而 cleaner 在 rootfs 命名空间里跑：既看不到 /data/user，
-                    //   也看不到容器自己的 /usr/bin/node → 门脚本必然报
-                    //   `node not found at <宿主路径>`（真机实测，重启后一直刷）。
-                    //   容器里改用 Alpine 的 /bin/bash 当解释器：musl 原生，
-                    //   runner 直接 exec，路径视图就是容器视图。
-                    val withShebang = if (guestView) {
-                        containerAware.replaceFirst("#!/system/bin/sh", "#!/bin/bash")
-                    } else {
-                        containerAware
-                    }
-                    dst.writeText(
-                        withShebang.replace("@DSH_BASH@", bashPath).replace("@DSH_LIBDIR@", libDir),
-                    )
+                    dst.writeText(gateText(ctx, name, bashPath, libDir, guestView))
                 }.onFailure { Log.w(TAG, "agent gate $name deploy failed: ${it.message}") }
             }
             // planner-daemon 已于 v1.2.167 移除（用户要求：AI 用自己的工具做无障碍）

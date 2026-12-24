@@ -21,6 +21,7 @@ class DshSessionProjection {
   bool _opened = false;
   bool _poisoned = false;
   bool _idle = false;
+  bool _truncatedTurn = false;
   var _records = <int, Map<String, Object?>>{};
   int _baseline = 0;
   bool _hasMore = false;
@@ -153,6 +154,25 @@ class DshSessionProjection {
     }
   }
 
+  /// A 500-message page can begin inside the current turn, even when its
+  /// tools are still running. Only the same durable head may fill that gap.
+  /// A real turn boundary, including one fetched later, always wins.
+  List<ChatEvent> resumeTruncatedTurn({required int throughSeq}) {
+    if (!_opened || _poisoned || throughSeq != cursor || !_hasMore ||
+        _truncatedTurn) {
+      return const [];
+    }
+    if (_records.values.any((record) =>
+        record['type'] == 'turn/start' || record['type'] == 'turn/end')) {
+      return const [];
+    }
+    _idle = false;
+    _truncatedTurn = true;
+    return _published?.running == true
+        ? const []
+        : _publish(forceSnapshot: true);
+  }
+
   /// A state read may trail follow; it cannot settle a newer presentation.
   /// Idle is not durable success and deliberately emits no turnComplete event.
   ///
@@ -164,6 +184,7 @@ class DshSessionProjection {
     if (!_opened || _poisoned || throughSeq < cursor || _idle) return const [];
     if (_retryInFlight) return const [];
     _idle = true;
+    _truncatedTurn = false;
     return _publish(forceSnapshot: true);
   }
 
@@ -328,6 +349,7 @@ class DshSessionProjection {
     _opened = true;
     _poisoned = false;
     _idle = false;
+    _truncatedTurn = false;
     return _publish(forceSnapshot: true);
   }
 
@@ -435,7 +457,7 @@ class DshSessionProjection {
 
   _View _view() {
     final surface = <int, Map<String, Object?>>{};
-    bool running = false;
+    bool running = _truncatedTurn;
     int? activeTurnStart;
     for (final entry in _records.entries) {
       final event = entry.value;

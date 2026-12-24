@@ -55,7 +55,10 @@ class _ComposerShareInboxState extends State<ComposerShareInbox> {
   }
 
   Set<String> _sharedIds() => {
-    for (final file in widget.controller.attachments)
+    for (final file in [
+      ...widget.controller.attachments,
+      for (final item in widget.controller.queuedSubmissions) ...item.attachments,
+    ])
       if (file.id.startsWith('shared:')) file.id.substring(7),
   };
 
@@ -113,6 +116,8 @@ class _ComposerShareInboxState extends State<ComposerShareInbox> {
     final revision = _revision;
     bool current() => _current && !widget.editing && _revision == revision && identical(widget.controller, controller);
     try {
+      await controller.queueReady;
+      if (!current() || controller.queueRestoreFailed) return;
       final raw = await sharedDraftChannel.invokeListMethod<Object?>('list', {'sessionId': session});
       if (!current() || raw == null) return;
       final rows = raw.map(SharedDraftFile.fromWire);

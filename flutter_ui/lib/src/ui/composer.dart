@@ -302,6 +302,8 @@ class _ComposerState extends State<Composer> {
               ),
             if (controller.attachmentMarkerSaveFailed)
               const Text('附件选择仅在本次运行有效，重启前请先处理。'),
+            if (controller.queueRestoreFailed)
+              const Text('待发队列未能读取，原文件已保留，请稍后重新进入原生聊天。'),
             if (state.queuedPrompts.isNotEmpty)
               _QueueTray(
                 controller: controller,

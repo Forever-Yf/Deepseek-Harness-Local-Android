@@ -25,6 +25,7 @@ class EngineProcess private constructor(
     /** PTY 跟踪的子进程 PID（su -c 模式下是 su 外壳；真正 node 在其子进程组） */
     val pid: Int get() = Pty.nativeChildPid()
 
+    internal val readyLine = EngineReadyLine(LocalPorts.web)
     private val pumpThread = Thread({ pumpLoop() }, "dsh-log-pump").apply {
         isDaemon = true
         start()
@@ -78,6 +79,7 @@ class EngineProcess private constructor(
                     cb.flip()
                     if (cb.hasRemaining()) {
                         val chunk = cb.toString()
+                        readyLine.accept(chunk)
                         Log.d(TAG, chunk.trim())
                         EngineLog.append(logFile, chunk)
                     }
@@ -406,3 +408,30 @@ class EngineProcess private constructor(
 }
 
 class EngineStartException(message: String) : Exception(message)
+
+/** Capture only complete announcements from this child's PTY, independently of log rotation. */
+internal class EngineReadyLine(private val port: Int) {
+    @Volatile var url: String? = null
+        private set
+    private var partial = ""
+
+    // A read may end in the middle of the URL. Never publish a partial line.
+    fun accept(chunk: String) {
+        if (url != null) return
+        val text = partial + chunk
+        val end = text.lastIndexOfAny(charArrayOf('\r', '\n'))
+        partial = text.substring(end + 1).takeLast(8192)
+        if (end < 0) return
+        val prefix = "dsh web: http://127.0.0.1:$port/?token="
+        for (line in text.substring(0, end).lineSequence()) {
+            val start = line.indexOf(prefix)
+            if (start < 0) continue
+            val value = line.substring(start + prefix.length).takeWhile { !it.isWhitespace() }
+            if (value.isNotEmpty()) {
+                url = prefix.removePrefix("dsh web: ") + value
+                partial = ""
+                return
+            }
+        }
+    }
+}

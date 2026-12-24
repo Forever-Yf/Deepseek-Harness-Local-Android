@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:dsh_native_chat/src/bridge/engine_sessions_native.dart';
 import 'package:dsh_native_chat/src/bridge/engine_sessions_stub.dart' as stub;
 import 'package:dsh_native_chat/src/bridge/host_bridge.dart';
+import 'package:dsh_native_chat/src/bridge/native_prompt_journal.dart';
 import 'package:dsh_native_chat/src/bridge/web_panel_shortcuts.dart';
 import 'package:dsh_native_chat/src/model/composer_model.dart';
+import 'package:dsh_native_chat/src/state/session_prompt_queue.dart';
 import 'package:dsh_native_chat/src/state/settings_controller.dart';
 import 'package:dsh_native_chat/src/transport/dsh_rpc_connection.dart';
 import 'package:dsh_native_chat/src/transport/native_session_transport.dart';
@@ -2712,6 +2714,71 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  test('601 queued drafts recover their files and ticket before manual dispatch', () async {
+    final disk = <String, Uint8List>{};
+    var reject = false;
+    nativeMessenger.setMockMethodCallHandler(nativeChannel, (call) async {
+      expect(call.method, 'queuedPrompt');
+      final args = call.arguments as Map;
+      expect(args['domain'], 'device');
+      expect(args['sessionId'], 'local');
+      if (args['action'] == 'list') return disk.keys.toList();
+      final id = args['id'] as String;
+      switch (args['action']) {
+        case 'save':
+          if (reject) return false;
+          disk[id] = args['payload'] as Uint8List;
+          return true;
+        case 'read':
+          return disk[id];
+        case 'remove':
+          expect(args['shared'], ['batch/0']);
+          disk.remove(id);
+          return true;
+        default:
+          throw StateError('Unexpected queue method');
+      }
+    });
+    SessionPromptQueue open() => SessionPromptQueue(
+      journal: NativePromptJournal('device', 'local'),
+    );
+    final first = open();
+    final item = PromptSubmission(
+      requestId: PromptSubmission.nextRequestId(),
+      text: '保留待发',
+      modelId: 'model',
+      reasoningEffort: 'high',
+      permission: ComposerPermission.readOnly,
+      applyPermission: false,
+      attachments: [
+        PromptAttachment(id: 'shared:batch/0', name: '记录.txt', bytes: Uint8List.fromList([1, 2, 3])),
+      ],
+    );
+    reject = true;
+    expect(await first.enqueue(item), isFalse);
+    expect(first.items, isEmpty);
+    reject = false;
+    expect(await first.enqueue(item), isTrue);
+    expect(disk, hasLength(1));
+    final second = open();
+    await second.ready;
+    final restored = second.items.single;
+    expect(second.sending, isFalse);
+    expect(restored.requestId, item.requestId);
+    expect(restored.asSteer().requestId, item.requestId);
+    expect(restored.text, item.text);
+    expect(restored.applyPermission, isFalse);
+    expect(restored.attachments.single.bytes, [1, 2, 3]);
+    expect(restored.attachments.single.name, '记录.txt');
+    expect(second.begin(), same(restored));
+    await second.finish(restored, error: 'unconfirmed');
+    expect(disk, hasLength(1));
+    expect(second.begin(), same(restored));
+    await second.finish(restored);
+    expect(disk, isEmpty);
+    expect(second.items, isEmpty);
+  });
 
   testWidgets(
     'a local queue follows its session through the drawer and lost receipts',

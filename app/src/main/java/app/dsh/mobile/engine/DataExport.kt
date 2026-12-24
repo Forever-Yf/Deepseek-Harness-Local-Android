@@ -16,7 +16,6 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.nio.file.StandardOpenOption
 import java.util.zip.CRC32
 import java.util.zip.Deflater
 import java.util.zip.ZipEntry
@@ -81,6 +80,7 @@ object DataExport {
 
     internal fun workspaceChoices(layout: BackupLayout): List<WorkspaceChoice> {
         val text = readRegistry(layout, ::ExportException)
+        layout.checkExportRegistry(text)
         val roots = layout.exportRoots(text, emptySet())
         return WorkspaceSelection(layout, roots, text, null).choices
     }
@@ -155,6 +155,7 @@ object DataExport {
         val destination = outputFile?.canonicalFile
         var skippedLinks = 0
         val registryText = readRegistry(layout, ::ExportException)
+        layout.checkExportRegistry(registryText)
         val originalRoots = layout.exportRoots(registryText, request?.selected)
         val current = WorkspaceSelection(layout, originalRoots, registryText, request?.selected)
         current.requireAvailable(request?.selected)
@@ -171,8 +172,11 @@ object DataExport {
         // BackupLayout enumerates sessions first. Collect references once, before walking
         // the shared attachment store. An empty selection must never fall back to all.
         val attachmentNames = hashSetOf<String>()
-        val required by lazy {
-            SelectedAttachments.collect(logStamps.keys.toList(), node, cacheDir)
+        val required = linkedMapOf<String, String>()
+        val candidates = mutableMapOf<String, MutableList<File>>()
+        fun defer(dir: File): Boolean {
+            candidates.getOrPut(dir.name) { mutableListOf() }.add(dir)
+            return true
         }
         for ((prefix, root) in roots) {
             val isProject = prefix.startsWith(WorkspaceBackup.PREFIX)
@@ -198,7 +202,7 @@ object DataExport {
                 skipDir = {
                     it.name == "node_modules" || filter?.traverse(it) == false ||
                         (chats && it.parentFile == root && it.name.startsWith(".trash-")) ||
-                        (chats && snapshot != null && it.parentFile?.parentFile == root && it.name !in snapshot.sessions)
+                        (chats && snapshot != null && it.parentFile?.parentFile == root && it.name !in snapshot.sessions && defer(it))
                 },
             ) { f, link ->
                 if (!link && filter?.include(f) == false) return@walkNoFollow
@@ -214,6 +218,8 @@ object DataExport {
                         if (!attachment) entries += Entry("$rel/", f)
                     }
                     f.isFile -> {
+                        if (chats && (f.name.startsWith(".dsh-prior-") || f.name.startsWith(".dsh-restore-")) &&
+                            f.name.endsWith(".part")) return@walkNoFollow
                         if (attachment) {
                             if (BackupAttachments.digest(rel) == null) return@walkNoFollow
                             if (snapshot != null && rel !in required) return@walkNoFollow
@@ -228,6 +234,25 @@ object DataExport {
                 }
             }
             if (!complete) throw ExportException("too many entries under $dir/")
+            if (chats) {
+                val relations = if (snapshot != null) SessionRelations() else null
+                required.putAll(SelectedAttachments.collect(logStamps.keys.toList(), node, cacheDir, relations))
+                if (snapshot != null && relations != null) {
+                    relations.expand(snapshot.sessions, registryText, candidates) { children ->
+                        for (child in children) {
+                            if (child == destination) throw ExportException("Backup destination is a session log")
+                            logStamps[child] = child.length() to child.lastModified()
+                        }
+                        required.putAll(SelectedAttachments.collect(children, node, cacheDir, relations))
+                        for (child in children) {
+                            val path = child.relativeTo(root).invariantSeparatorsPath
+                            entries += Entry("sessions/$path", child)
+                            n++
+                        }
+                        BackupLimits.checkIndex(entries.size)
+                    }
+                }
+            }
             counts[dir] = (counts[dir] ?: 0) + n
             trace(
                 "scan $dir: $n file(s) (path=${root.absolutePath}, " +
@@ -422,7 +447,8 @@ object DataExport {
      * 用户要的是「换手机后把旧数据带过来」。如果整目录替换，备份之后新产生的
      * 会话就没了 —— 那比不恢复更糟。所以：
      *  · 目标已有同名文件 → **跳过**（保留现有），计数报给 UI；
-     *  · 只写入目标不存在的文件。
+     *  · 只写入目标不存在的文件。旧版中断遗留的精确残件会另行保留后再修复，
+     *    仅限未写完一帧的日志或内容寻址附件，不能替换完整的本地会话。
      *
      * 例外是注册表 `storages/workspace.json`：必须**合并**而不是跳过，否则恢复出来的
      * 会话文件在磁盘上、但列表里看不见（v1.4.6 踩过：用户看到「已恢复 N 个」，
@@ -548,35 +574,16 @@ object DataExport {
                     dest == null -> skipped += name
                     else -> {
                         BackupSessionFormat.checkEntry(zf, e, name)
+                        // Reject duplicate physical identities even before decoding any
+                        // generation, including incompatible older ones.
                         if (!e.isDirectory) sessions.register(layout.sessions, name, dest)
                         val digest = BackupAttachments.digest(name)
                         if (digest != null) zf.getInputStream(e).use { BackupAttachments.verify(it, e.size, digest, buffer) }
-                        sessions.move(name)?.let { move ->
-                            val prior = layout.resolveInside(name, false)
-                            if (prior != dest && prior?.exists() == true) {
-                                throw ImportException("session already exists in its original workspace: ${move.id}")
-                            }
-                            if (!dest.exists()) moves[name] = move
-                        }
                         plan += e to dest
                     }
                 }
             }
 
-            sessions.checkLocal(layout.sessions)
-            val merged = merge(mapped)
-
-            // The cached ZIP is already on disk. Only charge missing files, including
-            // filesystem block rounding. Existing files will not be overwritten.
-            if (cacheDir != null) {
-                var missing = 0L
-                for ((entry, dest) in plan) {
-                    if (entry.isDirectory || dest.exists()) continue
-                    val rounded = BackupLimits.add(entry.size, 4095) / 4096 * 4096
-                    missing = BackupLimits.add(missing, rounded)
-                }
-                BackupLimits.checkSpace(missing, cacheDir.usableSpace)
-            }
             // ZipFile streams do not consistently check the central directory CRC.
             // Verify before creating *any* output, including unrelated earlier entries.
             for (entry in entries) {
@@ -604,9 +611,47 @@ object DataExport {
                     throw ImportException("backup_crc:" + leaf.ifBlank { "file" })
                 }
             }
+            val relations = if (sessions.moves.isEmpty()) null else SessionRelations()
             val recovered = BackupSessionFormat.validateLogs(
-                zf, plan, node, cacheDir, allowMissingAttachments, recoverTail,
+                zf, plan, node, cacheDir, allowMissingAttachments, recoverTail, relations,
             )
+            if (relations != null) sessions.inherit(relations, seen)
+            // Children may have moved with their parent. Rebuild the final index
+            // instead of treating a new mapping as a duplicate of its own source.
+            sessions.resetTargets()
+            val repairs = mutableMapOf<String, RestoreFile.Fragment>()
+            for (i in plan.indices) {
+                val (entry, initial) = plan[i]
+                if (entry.isDirectory) continue
+                val name = entry.name
+                val dest = if (relations != null && name.startsWith("sessions/")) {
+                    resolve(name) ?: throw ImportException("Invalid child session path")
+                } else initial
+                plan[i] = entry to dest
+                val fragment = RestoreFile.fragment(zf, entry, dest, recovered[name] ?: entry.size)
+                if (fragment != null) repairs[name] = fragment
+                sessions.register(layout.sessions, name, dest, fragment != null)
+                sessions.move(name)?.let { move ->
+                    val prior = layout.resolveInside(name, false)
+                    if (prior != dest && prior?.exists() == true) {
+                        throw ImportException("session already exists in its original workspace: ${move.id}")
+                    }
+                    if (!dest.exists() || fragment != null) moves[name] = move
+                }
+            }
+            sessions.checkLocal(layout.sessions)
+            val merged = merge(mapped)
+            // The cached ZIP is already on disk. Only charge missing files, including
+            // filesystem block rounding. Retained fragments also require room for a full replacement.
+            if (cacheDir != null) {
+                var missing = 0L
+                for ((entry, dest) in plan) {
+                    if (entry.isDirectory || (dest.exists() && entry.name !in repairs)) continue
+                    val rounded = BackupLimits.add(entry.size, 4095) / 4096 * 4096
+                    missing = BackupLimits.add(missing, rounded)
+                }
+                BackupLimits.checkSpace(missing, cacheDir.usableSpace)
+            }
             val patches = SessionHeaderMove.prepare(zf, moves, node, cacheDir)
             // ② 写入（合并式，不覆盖已存在的本地文件）。落盘前再次检查路径。
             val logs = mutableMapOf<String, File>()
@@ -630,45 +675,32 @@ object DataExport {
                 }
                 val session = name.startsWith("sessions/")
                 if (session) logs[name] = dest
-                if (dest.exists()) { overwritten++; continue }
-                dest.parentFile?.mkdirs()
+                val fragment = repairs[name]
+                if (fragment == null && dest.exists()) { overwritten++; continue }
                 zf.getInputStream(entry).use { input ->
-                    // Acquire before the cleanup block. If CREATE_NEW loses a race, the
-                    // existing file belongs to someone else. A failed close, on the other
-                    // hand, must not leave our partial file to be skipped on a retry.
-                    val created = Files.newOutputStream(dest.toPath(), StandardOpenOption.CREATE_NEW)
-                    try {
-                        created.use { output ->
-                            // Always consume and size-check the full ZIP entry. A confirmed
-                            // recovery can omit bytes from the destination only.
-                            var remaining = entry.size
-                            val discarded = entry.size - (recovered[name] ?: entry.size)
-                            patches[name]?.let { patch ->
-                                DataInputStream(input).readFully(buffer, 0, patch.skip)
-                                output.write(patch.bytes)
-                                remaining -= patch.skip
-                            }
-                            while (remaining > 0) {
-                                val n = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
-                                if (n <= 0) throw ImportException("source truncated: $name")
-                                val keep = minOf(n.toLong(), (remaining - discarded).coerceAtLeast(0L)).toInt()
-                                if (keep > 0) output.write(buffer, 0, keep)
-                                remaining -= n
-                            }
-                            if (input.read() != -1) throw ImportException("invalid entry size: $name")
+                    RestoreFile.install(zf, entry, dest, fragment, { resolve(name) == dest }) { output ->
+                        // Always consume and size-check the full ZIP entry. A confirmed
+                        // recovery can omit bytes from the destination only.
+                        var remaining = entry.size
+                        val discarded = entry.size - (recovered[name] ?: entry.size)
+                        patches[name]?.let { patch ->
+                            DataInputStream(input).readFully(buffer, 0, patch.skip)
+                            output.write(patch.bytes)
+                            remaining -= patch.skip
                         }
-                    } catch (error: IOException) {
-                        dest.delete()
-                        throw error
+                        while (remaining > 0) {
+                            val n = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                            if (n <= 0) throw ImportException("source truncated: $name")
+                            val keep = minOf(n.toLong(), (remaining - discarded).coerceAtLeast(0L)).toInt()
+                            if (keep > 0) output.write(buffer, 0, keep)
+                            remaining -= n
+                        }
+                        if (input.read() != -1) throw ImportException("invalid entry size: $name")
                     }
                 }
                 when {
                     session -> { sessionFiles++; newlyRestored += name }
-                    name.startsWith(BackupAttachments.PREFIX) -> {
-                        // The engine treats content-addressed objects and aliases as immutable.
-                        Files.setPosixFilePermissions(dest.toPath(), setOf(java.nio.file.attribute.PosixFilePermission.OWNER_READ))
-                        attachmentFiles++
-                    }
+                    name.startsWith(BackupAttachments.PREFIX) -> attachmentFiles++
                     else -> workspaceFiles++
                 }
             }

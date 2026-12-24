@@ -28,12 +28,13 @@ internal object SessionListCache {
 
     fun export(home: File, names: Sequence<Pair<String, File>>): Map<String, ByteArray> {
         val result = mutableMapOf<String, ByteArray>()
+        val directory = BackupStorage.root(home).resolve("session_projcache/sessions")
         var budget = MAX_SNAPSHOT
         for ((name, log) in names) {
             val id = logPath.matchEntire(name)?.groupValues?.get(1) ?: continue
             val path = "$DIR/$id.json"
             val bytes = optional {
-                val source = File(home, path)
+                val source = directory.resolve("$id.json")
                 if (!safeFile(source) || source.lastModified() < log.lastModified()) return@optional null
                 val size = source.length()
                 if (size !in 1..MAX_SOURCE.toLong()) return@optional null
@@ -60,10 +61,11 @@ internal object SessionListCache {
     ): Int {
         var restored = 0
         val missing = mutableListOf<File>()
+        val directory = BackupStorage.root(home).resolve("session_projcache/sessions")
         for ((name, log) in logs) {
             val id = logPath.matchEntire(name)?.groupValues?.get(1) ?: continue
             val path = "$DIR/$id.json"
-            val target = File(home, path)
+            val target = directory.resolve("$id.json")
             if (optional {
                     log.parentFile?.name == id && safeFile(log) &&
                         !Files.exists(target.toPath(), NOFOLLOW_LINKS) && target.canonicalFile == target
@@ -108,7 +110,7 @@ internal object SessionListCache {
     fun put(home: File, id: String, text: String, move: SessionHeaderMove.Move? = null): Boolean = optional {
         if (!key.matches(id) || text.length > MAX_RECORD) return@optional false
         val bytes = select(text, move) ?: return@optional false
-        val dest = File(home, "$DIR/$id.json")
+        val dest = BackupStorage.root(home).resolve("session_projcache/sessions/$id.json")
         if (dest.canonicalFile != dest) return@optional false
         dest.parentFile!!.mkdirs()
         if (dest.canonicalFile != dest) return@optional false

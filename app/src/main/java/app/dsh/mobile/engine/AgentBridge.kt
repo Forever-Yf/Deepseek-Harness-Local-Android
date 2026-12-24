@@ -1101,6 +1101,35 @@ object AgentBridge {
      */
     private fun extCheck(ctx: Context): Pair<Int, String> {
         return try {
+            if (EngineModeSelector.isLinuxEnabled(ctx)) {
+                // Match ExtensionStoreActivity.runLinuxHealthCheck. Native markers
+                // cannot tell us whether a package exists in this distribution.
+                val (status, payload) = extList(ctx)
+                if (status != 200) return status to payload
+                val rows = org.json.JSONArray(payload)
+                val broken = org.json.JSONArray()
+                var installed = 0
+                var complete = 0
+                for (i in 0 until rows.length()) {
+                    val item = rows.getJSONObject(i)
+                    val ready = item.optString("state") == "green"
+                    val partial = item.optString("state") == "yellow"
+                    if (ready || partial) installed++
+                    if (ready) complete++
+                    if (partial) broken.put(item.getString("id"))
+                    item.put("installed", ready || partial).put("active", ready)
+                        .put("ok", ready).put("reason", when {
+                            ready -> ""
+                            partial -> "incomplete package set"
+                            else -> item.optString("note", "not installed")
+                        })
+                        .put("binsMissing", org.json.JSONArray()).put("danglingLinks", 0)
+                        .put("blockedDirs", org.json.JSONArray())
+                }
+                return 200 to JSONObject().put("scope", "linux-packages")
+                    .put("installed", installed).put("healthy", complete)
+                    .put("broken", broken).put("all", rows).toString()
+            }
             val mgr = ExtensionManager(ctx)
             val list = mgr.checkHealth()
             val arr = org.json.JSONArray()
@@ -1740,7 +1769,11 @@ object AgentBridge {
             val family = LinuxExtensionBridge.activeFamily(ctx)
             // Linux 模式下装了什么包只有容器知道，一次取全表（每条都现查会 fork 20+ 次）
             val linuxInstalled = if (linuxMode) {
-                runCatching { LinuxPackageManager.get(ctx).installed() }.getOrNull()
+                val inventory = LinuxPackageManager.get(ctx).installed()
+                if (inventory.isEmpty() || family != LinuxExtensionBridge.activeFamily(ctx)) {
+                    return 503 to """{"ok":false,"error":"Linux package inventory is not ready; retry shortly"}"""
+                }
+                inventory
             } else null
             val arr = org.json.JSONArray()
             mgr.loadCatalog().forEach { e ->
@@ -1785,7 +1818,7 @@ object AgentBridge {
                         .put("name", e.name)
                         .put("category", e.category)
                         .put("state", st)
-                        .put("version", mgr.installedVersion(e.id) ?: "")
+                        .put("version", if (linuxMode) installedVid.orEmpty() else mgr.installedVersion(e.id).orEmpty())
                         .put("installing", mgr.isInstalling(e.id))
                         .put("available", note == null)
                         .put("mode", if (linuxMode) "linux" else "native")

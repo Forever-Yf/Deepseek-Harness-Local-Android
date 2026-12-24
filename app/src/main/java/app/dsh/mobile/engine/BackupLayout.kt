@@ -41,7 +41,16 @@ internal class BackupLayout(
         checked(File(storageRoot, "$DOWNLOAD/$DEFAULT"))
     } else null
 
-    val registry: File get() = checked(File(home, REGISTRY))
+    private val storageLocation = BackupStorage.root(this.home)
+    val registry: File get() {
+        val file = BackupStorage.registry(home)
+        if (file.parentFile != storageLocation) throw IOException("Workspace storage changed; retry")
+        return file
+    }
+
+    fun checkExportRegistry(text: String?) {
+        if (text == null && storageLocation != home.resolve("storages")) throw IOException(BackupStorage.UNAVAILABLE)
+    }
     val expiredWorkspaces get() = grants.expired
 
     fun exportRoots(registryText: String?, selected: Set<String>? = null): Map<String, File> = buildMap {

@@ -22,7 +22,7 @@ import java.io.File
  * 这是一个**无界面**的转发 Activity：
  * 1. 把 `content://` 流复制进 App 私有目录 `files/inbox/`（外部 URI 的
  *    授权是临时的，复制一份才不会被回收；同时避免 WebView 侧再去拿权限）。
- * 2. 把落地路径写进一个待消费队列 `files/inbox/pending.json`。
+ * 2. 把落地路径写进一个待消费队列 `no_backup/web-inbox/pending.json`。
  * 3. 拉起 [MainActivity]，由它把路径注入 WebUI 输入框。
  *
  * ## 为什么不用 `android:launchMode` 的 singleTop 直接复用 MainActivity
@@ -176,12 +176,16 @@ class ShareInboxActivity : Activity() {
      */
     private fun copyIn(uri: Uri): File? {
         val dir = EngineConfig.inboxDir(this)
-        val name = resolveName(uri)
-        val target = uniqueFile(dir, name)
-        val input = contentResolver.openInputStream(uri) ?: return null
+        val name = webInboxFileName(resolveName(uri))
+        var target = uniqueFile(dir, name)
+        if (!target.createNewFile()) {
+            target = File(dir, "${java.util.UUID.randomUUID()}-$name")
+            check(target.createNewFile())
+        }
         return try {
+            val input = contentResolver.openInputStream(uri) ?: run { target.delete(); return null }
             input.use { src -> target.outputStream().use { dst -> src.copyTo(dst, 64 * 1024) } }
-            target.takeIf { it.length() > 0 }
+            if (target.length() > 0) target else { target.delete(); null }
         } catch (e: Exception) {
             runCatching { target.delete() }
             throw e
@@ -241,3 +245,7 @@ class ShareInboxActivity : Activity() {
         private const val TAG = "ShareInbox"
     }
 }
+
+// Keep the old names reserved during migration and when opening files with older builds.
+internal fun webInboxFileName(name: String): String =
+    if (name == "pending.json" || name == "pending.json.tmp") "shared-$name" else name

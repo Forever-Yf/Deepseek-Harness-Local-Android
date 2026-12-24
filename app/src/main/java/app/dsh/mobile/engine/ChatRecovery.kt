@@ -35,7 +35,6 @@ import java.util.Locale
 object ChatRecovery {
 
     private const val TAG = "ChatRecovery"
-    private const val REGISTRY = "storages/workspace.json"
     private const val SESSION_FILE = "session.v4.jsonl.zstd"
 
     /** 磁盘上一个尚未登记的会话。 */
@@ -80,7 +79,7 @@ object ChatRecovery {
         // EngineConfig can externalise sessions/ through an app-managed link.
         // Resolve that root once and never follow links within the project tree.
         val sessionsRoot = File(home, "sessions").canonicalFile
-        val cache = File(home, "storages/session_projcache/sessions")
+        val cache = BackupStorage.root(home).resolve("session_projcache/sessions")
         val orphans = mutableListOf<Orphan>()
         var total = 0
 
@@ -95,7 +94,11 @@ object ChatRecovery {
             val meta = ChatProjectionMetadata.read(cache, id)
             // A v7 title-only checkpoint (including old Android backups) says
             // nothing about ownership. Never infer a v3 environment from its cwd.
-            if (!legacy && meta?.legacy != true && file.name == SESSION_FILE &&
+            if (replay != null && file.name == SESSION_FILE && !legacy && meta?.legacy != true) {
+                // A fresh environment checkpoint still cannot identify a hidden
+                // subagent. Re-read the header before offering a conversation.
+                pending += file
+            } else if (!legacy && meta?.legacy != true && file.name == SESSION_FILE &&
                 ((meta?.environmentId == null && meta?.standalone != true) ||
                     File(cache, "$id.json").lastModified() < file.lastModified())) {
                 pending += file
@@ -136,7 +139,7 @@ object ChatRecovery {
 
     internal fun preview(ctx: Context): Preview {
         val found = scan(ctx).orphans
-        val file = File(EngineConfig.dshHome(ctx), REGISTRY)
+        val file = BackupStorage.registry(EngineConfig.dshHome(ctx))
         val root = if (file.exists()) JSONObject(file.readText()) else newRegistry()
         return preview(root, found) { EngineConfig.guestToHost(ctx, it) }
     }
@@ -167,7 +170,7 @@ object ChatRecovery {
         val confirmed = stillEligible(orphans, scan(ctx).orphans)
         if (confirmed.isEmpty()) return 0
         val home = EngineConfig.dshHome(ctx)
-        val registryFile = File(home, REGISTRY)
+        val registryFile = BackupStorage.registry(home)
         val root: JSONObject
         if (registryFile.isFile) {
             root = runCatching { JSONObject(registryFile.readText()) }.getOrElse {
@@ -176,7 +179,7 @@ object ChatRecovery {
         } else {
             // 注册表不存在：按引擎的最小结构新建
             root = newRegistry()
-            File(home, "storages").mkdirs()
+            registryFile.parentFile!!.mkdirs()
         }
 
         val added = runCatching {
@@ -306,7 +309,7 @@ object ChatRecovery {
     }
 
     private fun readRegistry(home: File): JSONObject? {
-        val f = File(home, REGISTRY)
+        val f = BackupStorage.registry(home)
         if (!f.isFile) return null
         return runCatching { JSONObject(f.readText()) }.getOrNull()
     }
