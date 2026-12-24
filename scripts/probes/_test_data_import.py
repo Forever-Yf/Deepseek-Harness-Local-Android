@@ -41,7 +41,14 @@ limits = io.open(os.path.join(os.path.dirname(SRC), "BackupLimits.kt"), encoding
 check("解包前检查索引内存", 0 < src.find("BackupLimits.checkIndex(zf.size())") < src.find("zf.entries()"))
 check("单项精确流式校验", "e.size < 0" in src and "var remaining = entry.size" in src and "invalid entry size" in src)
 check("累计溢出防护", "BackupLimits.add(totalUnpacked, e.size)" in src and "Long.MAX_VALUE - size" in limits)
-check("恢复写入前检查实际空间", 0 < src.find("BackupLimits.checkSpace(missing,") < src.find("Files.newOutputStream("))
+install = src.find("RestoreFile.install(")
+restore = io.open(os.path.join(os.path.dirname(SRC), "RestoreFile.kt"), encoding="utf-8").read()
+check("恢复写入前检查实际空间", 0 < src.find("BackupLimits.checkSpace(missing,") < install
+      and "dest.exists() && entry.name !in repairs" in src[:install])
+check("同目录暂存、刷盘再提交", 0 < restore.find('File.createTempFile(".dsh-restore-", ".part", parent)')
+      < restore.find('tmp.outputStream().use') < restore.find('output.fd.sync()') < restore.find('publish(tmp, dest)')
+      and "Files.createLink(dest.toPath(), file.toPath())" in restore
+      and "Files.move(file.toPath(), dest.toPath())" in restore)
 
 print("\n=== 2. 安全判定 ===")
 check("拒绝 .. 穿越", 'part == ".."' in paths)
@@ -55,11 +62,18 @@ check("路径白名单（sessions/workspaces）",
 check("非白名单条目被跳过（profiles/engine 不写入）", "else -> return null" in paths and "dest == null -> skipped" in src)
 
 print("\n=== 3. 合并语义（不覆盖现有数据） ===")
-check("目标已存在则跳过并计数", "if (dest.exists()) { overwritten++; continue }" in src)
+check("已存在且非残件则跳过并计数",
+      0 < src.find("if (fragment == null && dest.exists()) { overwritten++; continue }") < install
+      and "val fragment = repairs[name]" in src[:install])
+check("仅修复已核对相同前缀的残件，保留原文件和完整日志帧",
+      "stamp.length >= size" in restore and "(!attachment && !log)" in restore
+      and "BackupSessionFormat.isFrameBoundary(" in restore and restore.count("!samePrefix(") >= 2
+      and 0 < restore.find('File.createTempFile(".dsh-prior-"') < restore.find("Files.move(dest.toPath(), old.toPath()")
+      < restore.find("publish(tmp, dest)"))
 check("按本地优先顺序合并工作区", "listOfNotNull(localText, backupText)" in merge
       and "if (order.add(id)) workspaces.put(" in merge)
 check("补齐同 ID 缺失会话，不重复认领", "if (claimed.add(session)) destination.put(session)" in merge)
-check("登记预检先于文件写入", 0 < src.find("WorkspaceRegistryMerge.merge(") < src.find("Files.newOutputStream("))
+check("登记预检先于文件写入", 0 < src.find("WorkspaceRegistryMerge.merge(") < src.find("val merged = merge(mapped)") < install)
 check("先全量校验后写入（先校验注释 + 两段循环）",
       "全量校验" in src and "写入（合并式" in src)
 

@@ -133,9 +133,20 @@ def main() -> int:
         "D3 state === undefined 时直接返回（boot 早期不插手）",
         re.search(r'state\.getSnapshot\(\)\s*===\s*undefined', js) is not None,
     )
+    # A standalone positive OR term must short-circuit before the probe.
+    # A negated flag, an AND condition or an unrelated reference is insufficient.
+    guard = re.search(
+        r"function\s+checkAndReconnect\s*\([^)]*\)\s*\{\s*"
+        r"if\s*\(([^()]+)\)\s*return\b",
+        js,
+    )
     check(
         "D4 幂等：probing 期间不重复探活",
-        re.search(r"if\s*\(\s*probing\s*\)\s*return", js) is not None,
+        guard is not None
+        and "probing" in [term.strip() for term in guard.group(1).split("||")]
+        and re.search(r"probing\s*=\s*true\s*;\s*return\s+serverAlive\(\)", js) is not None
+        and re.search(r"\.finally\(function\s*\(\)\s*\{\s*probing\s*=\s*false\s*;", js) is not None,
+        "探活前需要单独检查 probing，启动时置位，在 finally 中释放",
     )
     check(
         "D5 幂等：最小间隔限制",

@@ -221,7 +221,14 @@ def main():
         check('[%s] fun %s exists' % (label, fn), body is not None)
         if body is None:
             continue
-        check('[%s] %s dispatches via isApt()' % (label, fn), 'isApt()' in body)
+        if fn == 'installed':
+            check('[B3] installed dispatches with one captured distro and checks for switches',
+                  'val selected = option()' in body and
+                  'val apt = selected.pkgManager == LinuxRootfsCatalog.PackageManager.APT' in body and
+                  'if (apt) {' in body and body.count('option = selected') >= 2 and
+                  'if (selected != option()) return emptyMap()' in body)
+        else:
+            check('[%s] %s dispatches via isApt()' % (label, fn), 'isApt()' in body)
 
     # ---- [C] apt install must delegate to the two-step helper ----
     inst = body_of(pm, 'install') or ''
@@ -264,7 +271,9 @@ def main():
     check('[D4] apk dash parser stays in apk branch (two lastIndexOf, none in apt)',
           ib.count('lastIndexOf') == 2,
           'got %d' % ib.count('lastIndexOf'))
-    apt_part = ib.split('isApt()')[1].split('val r = runner.run')[0] if 'isApt()' in ib else ''
+    apt_part = ib.partition('if (apt) {')[2].partition('} else {')[0]
+    check('[D3b] exclude removed, unpacked and half-configured rows',
+          'db:Status-Status' in apt_part and 'row[2] == "installed"' in apt_part)
     check('[D4b] apt branch does not use dash-splitting',
           'lastIndexOf' not in apt_part)
 

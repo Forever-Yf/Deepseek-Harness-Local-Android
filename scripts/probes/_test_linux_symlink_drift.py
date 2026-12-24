@@ -113,7 +113,8 @@ check("L6a apt install verifies against dpkg database before reporting success",
 check("L6b verification uses dpkg Status field, not exit code",
       "private fun verifyAptInstalled" in envmgr
       and "dpkg-query" in envmgr.split("private fun verifyAptInstalled")[1][:600]
-      and 'endsWith(" installed")' in envmgr.split("private fun verifyAptInstalled")[1][:1400])
+      and '${Status}' in envmgr.split("private fun verifyAptInstalled")[1][:600]
+      and 'endsWith(" ok installed")' in envmgr.split("private fun verifyAptInstalled")[1][:1400])
 check("L6c bootstrap marker requires probe files actually present",
       "val filesOk = BOOTSTRAP_PROBE_FILES.all" in envmgr
       and "if (ok && filesOk)" in envmgr)

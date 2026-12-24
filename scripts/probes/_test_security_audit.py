@@ -85,14 +85,18 @@ sup = read("app", "src", "main", "java", "app", "dsh", "mobile", "engine", "Engi
 _h2 = re.search(r"if \(code in 200\.\.499\)([\s\S]{0,700}?)delay\(", sup)
 _h2b = _h2.group(1) if _h2 else ""
 check("H2: 健康判定要求同时拿到带 token 的 URL",
-      # ⚠️ 不能写成 `extractTokenUrl\(\)`：v1.6.20 给它加了 attempts 形参
-      # （pollHealth 里传 attempts = 2 缩短内层睡眠），空括号断言会假红。
-      # 断言改为「无参/带参调用均可 + 结果真的被判空」——
-      # 三件事同时成立才等于「端口响应 + 拿到了 token」。
-      "extractTokenUrl(" in _h2b
-      and "isNullOrBlank()" in _h2b
-      and "return@withContext true" in _h2b,
+      re.search(r"val readyUrl = proc\.readyLine\.url\s+"
+                r"if \(readyUrl != null && !proc\.exitFuture\.isDone\) return@withContext readyUrl",
+                _h2b) is not None,
       "只认证端口有响应 = 任何进程都能冒充引擎（同源钓鱼拿 API key）")
+process = read("app/src/main/java/app/dsh/mobile/engine/EngineProcess.kt")
+check("H2: 只接收本次进程带本地端口及非空 token 的完整就绪行",
+      "val readyLine = EngineReadyLine(LocalPorts.web)" in process
+      and "readyLine.accept(chunk)" in process
+      and 0 < process.find("if (end < 0) return")
+      < process.find('val prefix = "dsh web: http://127.0.0.1:$port/?token="')
+      < process.find('if (value.isNotEmpty())', process.find("internal class EngineReadyLine"))
+      < process.find('url = prefix.removePrefix("dsh web: ") + value'))
 check("H2: 拿不到 tokenUrl 时 webUrl() 返回空而不是裸地址",
       'is State.Healthy -> s.tokenUrl.orEmpty()' in sup
       and 'is State.SafeMode -> s.tokenUrl.orEmpty()' in sup,
@@ -102,7 +106,12 @@ check("H2: 提供 hasLoadableUrl() 供 UI 判断",
 
 main_act = read("app", "src", "main", "java", "app", "dsh", "mobile", "MainActivity.kt")
 check("H2: UI 加载前判空（不把空 URL 交给 WebView）",
-      main_act.count("if (u.isNotEmpty()) loadLocalUrl(u)") >= 2,
+      main_act.count("loadEngineDocument(state)") >= 2
+      and 0 < main_act.find("private fun loadEngineDocument(")
+      < main_act.find("val url = engine.webUrl().takeIf { it.isNotEmpty() } ?: return")
+      < main_act.find("urlLoaded = true", main_act.find("private fun loadEngineDocument("))
+      < main_act.find("loadLocalUrl(url)", main_act.find("private fun loadEngineDocument("))
+      and "engine.webUrl().takeIf { it.isNotEmpty() }?.let(::loadLocalUrl)" in main_act,
       "加载空 URL 会让 WebView 停在 about:blank 且 urlLoaded 卡死")
 
 # ══════════════════════════════════════════════════════════════════

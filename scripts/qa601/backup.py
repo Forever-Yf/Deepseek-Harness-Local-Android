@@ -211,6 +211,66 @@ def import_zip(path,live=False,mode="normal"):
         time.sleep(0.6)
     raise AssertionError(('Import did not finish', screen(nodes()),logs[-600:]))
 
+def stage_subagent(root,expected):
+    # A selected session owns a hidden subagent. Only its log refers to this
+    # file. Another unregistered child in the same directory lacks a catalog
+    # entry and must stay out of a selective backup.
+    parent=expected['sessions'][0]
+    source=root/parent['log']
+    rows=[json.loads(line) for line in sp.check_output(['zstd','-dcq'],input=source.read_bytes()).splitlines()]
+    header,*events=rows
+    child='session-593fd4c5-af16-47b4-b7dc-6c24dd4e5674'
+    other='session-593fd4c5-af16-47b4-b7dc-6c24dd4e5675'
+    created=events[-1]['time']+1
+    edge=dict(version=3,childId=child,childCreatedAt=created,mode='continuable',label='task',name='task')
+    seq=parent['seq']+1
+    assert seq==len(events)
+    event=dict(type='subagent/catalog',seq=seq,time=created,data=edge)
+    source.write_bytes(source.read_bytes()+seed593.frame(seed593.encode(event)))
+    parent.update(sha256=seed593.sha(source.read_bytes()),seq=seq)
+    cache=root/parent['cache']
+    checkpoint=json.loads(cache.read_bytes())
+    for row in checkpoint['record']['rows'].values():
+        row['seq']=seq
+    cache.write_bytes(seed593.encode(checkpoint))
+
+    data=b'only the selected subagent refers to this object'
+    name='child 601.txt'
+    digest=seed593.sha(data)
+    for suffix in (f'file-objects/{digest[:2]}/{digest}',f'files/{digest[:2]}/{digest}/{name}'):
+        rel='attachments/v1/'+suffix
+        (root/rel).parent.mkdir(parents=True,exist_ok=True)
+        (root/rel).write_bytes(data)
+        expected['attachments'][rel]=digest
+    header.update(id=child,origin='subagent',parentSession=parent['id'],delegationDepth=1,createdAt=created)
+    for entry in events:
+        entry['time']=created+entry['seq']+1
+        if entry['type']=='user/message':
+            attachment=dict(attachmentId='sha256:'+digest,name=name,bytes=len(data))
+            entry['data']['content']=[dict(type='text',text='subagent 601'),dict(type='file',attachment=attachment)]
+        if entry['type']=='session/title':
+            entry['data']['title']='Hidden subagent 601'
+    log=parent['log'].replace(parent['id'],child)
+    other_log=parent['log'].replace(parent['id'],other)
+    for rel in (log,other_log):
+        (root/rel).parent.mkdir(parents=True,exist_ok=True)
+    raw=seed593.frame(seed593.encode(header))+seed593.frame(b''.join(map(seed593.encode,events)))
+    (root/log).write_bytes(raw)
+    (root/other_log).write_bytes(seed593.frame(seed593.encode(dict(header,id=other))))
+    expected['child']=(child,log,seed593.sha(raw),other,other_log)
+
+
+def check_subagent(expected,registry,reader,contains,before_clear=False):
+    child,log,digest,other,other_log=expected['child']
+    assert seed593.sha(reader(log))==digest,log
+    assert contains(other_log)==before_clear,other_log
+    for row in registry['tables']['workspaces'].values():
+        assert not {child,other}.intersection(row['sessionIds'])
+    for key in ('pinnedSessionIds','archivedSessionIds'):
+        assert not {child,other}.intersection(registry['global'][key])
+    print('PASS matching child and exclusive attachments, no top-level registration, unrelated log scoped')
+
+
 def stage(root):
     uid = shell('stat -c %u ' + DATA)
     assert uid.isdigit() and int(uid)>=10000
@@ -222,6 +282,8 @@ def stage(root):
         assert session_dir==EXTERNAL+'/sessions', 'Expected the app to make the managed link itself'
     expected=seed593.build(root,HOME,WS,omit_second_title=SCENARIO=='rebuild',template=real_template())
     stage_private(root,uid)
+    if SCENARIO=='partial':
+        stage_subagent(root,expected)
     pref = ET.fromstring(read(PREF)) if exists(PREF) else ET.Element('map')
     for node in list(pref):
         if node.get('name') in ('mode','fixture_unlisted'): pref.remove(node)
@@ -252,6 +314,8 @@ def verify_disk(expected, work, *, before_clear=False):
     else:
         check_private(registry)
     seed593.verify(expected,lambda rel:read(HOME+'/'+rel),allow_existing=MERGE)
+    if SCENARIO=='partial':
+        check_subagent(expected,registry,lambda n:read(HOME+'/'+n),lambda n:exists(HOME+'/'+n),before_clear)
     if MERGE:
         current=expected['local_default']
         assert current==registry['global']['defaultWorkspaceId']
@@ -397,6 +461,43 @@ def real_template():
     return [json.loads(line) for line in sp.check_output(['zstd','-dcq'],input=read(name)).splitlines()]
 
 
+def check_interrupted_retry(backup,raw,expected):
+    # The app is stopped. Reproduce pre-601 imports killed in the middle of
+    # existing writes. Touch only previously verified synthetic files here.
+    import io
+    log=expected['sessions'][1]['log']
+    image=next(name for name in expected['attachments'] if '/objects/' in name)
+    doc=next(name for name in expected['attachments'] if '/file-objects/' in name)
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        private=next(n for n in z.namelist() if n.endswith('593fd4c5-af16-47b4-b7dc-6c24dd4e5673/session.v4.jsonl.zstd'))
+        alias=next(n for n in z.namelist() if n.endswith('/excluded-alias.txt'))
+        original={name:z.read(name) for name in (log,image,doc,private,alias)}
+    header=sp.check_output(['zstd','-dcq'],input=original[private]).splitlines(keepends=True)[0]
+    complete=seed593.frame(header)
+    assert original[private].startswith(complete) and len(complete)<len(original[private])
+    repair={log:original[log][:-7],image:b'',doc:original[doc][:11]}
+    keep={private:complete,alias:b'local edit'}
+    assert not original[alias].startswith(keep[alias])
+    for name,block in {**repair,**keep}.items():
+        path=HOME+'/'+name
+        assert exists(path) and read(path)==original[name],name
+        write(path,block)
+        assert exists(path) and read(path)==block,name
+    import_zip(backup)
+    assert read(backup)==raw
+    for name in original:
+        path=HOME+'/'+name
+        assert read(path)==keep.get(name,original[name]),name
+        parent=path.rsplit('/',1)[0]
+        assert not shell('find '+q(parent)+" -maxdepth 1 -name '.dsh-restore-*.part'"),name
+        prior=shell('find '+q(parent)+" -maxdepth 1 -name '.dsh-prior-*.part'").splitlines()
+        if name in repair:
+            assert len(prior)==1 and read(prior[0])==repair[name],(name,prior)
+        else:
+            assert prior==[],(name,prior)
+    print('PASS repaired interrupted log and objects, preserved original bytes, complete local frame and differing alias')
+
+
 def verify_recovery(backup,raw,expected):
     import io
     log=expected['sessions'][0]['log']
@@ -434,7 +535,7 @@ def verify_recovery(backup,raw,expected):
     idle()
     write(backup,raw)
     assert read(backup)==raw
-    import_zip(backup)
+    check_interrupted_retry(backup,raw,expected)
     assert read(HOME+'/'+logical)==seed593.FILE and read(HOME+'/'+log)==good
     print('PASS clean retry fills the missing attachment without modifying the recovered log')
 
@@ -557,6 +658,8 @@ def main():
         assert any(k.endswith('/excluded-alias.txt') for k in z.namelist())==(SCENARIO!='partial')
         print('PASS alias and literal checksum scope',SCENARIO)
         seed593.verify(expected, z.read, archive=True)
+        if SCENARIO=='partial':
+            check_subagent(expected,registry,z.read,lambda n:n in z.namelist())
         if SCENARIO=='rebuild':
             assert expected['sessions'][1]['cache'] not in z.namelist()
             print('PASS intentionally absent archive cache in ZIP')
