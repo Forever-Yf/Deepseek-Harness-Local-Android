@@ -1301,7 +1301,7 @@ jobs:
           grep -F 'certificate SHA-256 digest: 0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443' previous-cert.txt
           "$tools/aapt" dump badging previous.apk > previous-info.txt
           grep -F "package: name='app.dsh.mobile' versionCode='599'" previous-info.txt
-          echo "VERIFY_ENGINE_PATCH=1" >> "$GITHUB_ENV"
+          echo "VERIFY_ENGINE_PATCH=599" >> "$GITHUB_ENV"
           echo "VERIFY_WORKSPACE_04=from597" >> "$GITHUB_ENV"
       - name: Verify the signed build 600 on the 0.4 integration branch
         if: matrix.install == 'from600'
@@ -1317,7 +1317,7 @@ jobs:
           grep -F 'certificate SHA-256 digest: 0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443' previous-cert.txt
           "$tools/aapt" dump badging previous.apk > previous-info.txt
           grep -F "package: name='app.dsh.mobile' versionCode='600'" previous-info.txt
-          echo "VERIFY_ENGINE_PATCH=1" >> "$GITHUB_ENV"
+          echo "VERIFY_ENGINE_PATCH=600" >> "$GITHUB_ENV"
           echo "VERIFY_WORKSPACE_04=from597" >> "$GITHUB_ENV"
       - name: Verify the signed rc.6 build 579 emulator artifact
         if: matrix.install == 'rc6'
