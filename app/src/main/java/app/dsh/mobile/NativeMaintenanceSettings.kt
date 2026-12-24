@@ -92,7 +92,7 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
             "backupRecover" -> background(result) {
                 val orphans = checkNotNull(recovery)
                 recovery = null
-                if (orphans.isEmpty()) 0 else withEngineStopped { ChatRecovery.recover(activity, orphans) }
+                if (orphans.isEmpty()) 0 else app.withEngineStopped { ChatRecovery.recover(activity, orphans) }
             }
             "backupReadConfig" -> background(result) { readConfig(configFile(call.argument<String>("id"))) }
             "backupConfigPath" -> background(result) { configFile(call.argument<String>("id")).absolutePath }
@@ -102,7 +102,7 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
                 val text = checkNotNull(call.argument<String>("text"))
                 require(text.toByteArray(Charsets.UTF_8).size <= MAX_CONFIG_BYTES)
                 JSONObject(text)
-                withEngineStopped {
+                app.withEngineStopped {
                     check(readConfig(file) == original) { "Configuration changed. Reload it before saving." }
                     val temp = File.createTempFile(".dsh-config-", ".tmp", file.parentFile)
                     try {
@@ -225,20 +225,6 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
             .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
     }
 
-    private fun <T> withEngineStopped(operation: () -> T): T {
-        val supervisor = app.supervisor
-        val resume = !supervisor.isUserStopped()
-        var stopped = false
-        try {
-            return supervisor.withStoppedEngineForMaintenance {
-                stopped = true
-                operation()
-            }
-        } finally {
-            if (stopped && resume) supervisor.start(app.appScope)
-        }
-    }
-
     @Suppress("DEPRECATION")
     private fun pick(action: String?, result: MethodChannel.Result) {
         if (action !in setOf("export", "import") || picker != null || workspacePicker.busy) {
@@ -314,7 +300,7 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
             checkNotNull(activity.contentResolver.openInputStream(uri)).use { input ->
                 BackupLimits.cache(input, temp)
             }
-            val summary = withEngineStopped { DataExport.import(activity, temp, ::updateProgress) }
+            val summary = app.withEngineStopped { DataExport.import(activity, temp, ::updateProgress) }
             return mapOf("status" to "done", "sessions" to summary.sessionFiles, "workspaces" to summary.workspaceFiles,
                 "attachmentFiles" to summary.attachmentFiles, "titleFiles" to summary.titleFiles,
                 "kept" to summary.overwritten, "preferences" to summary.preferenceCount,

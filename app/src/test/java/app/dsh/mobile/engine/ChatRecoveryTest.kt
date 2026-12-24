@@ -61,6 +61,48 @@ class ChatRecoveryTest {
         assertEquals("Earlier", ChatProjectionMetadata.read(cache, "legacy")?.title)
     }
 
+    @Test fun restoredTitleOnlyAndMissingCachesUseLatestLoggedOwnerWithoutPathGuessing() {
+        val root = ChatRecovery.newRegistry()
+        val external = home.resolve("storage/Documents/dshdata/sessions").apply { mkdirs() }
+        java.nio.file.Files.createSymbolicLink(home.resolve("sessions").toPath(), external.toPath())
+        val wrong = add(root, "wrong", "/shared")
+        val right = add(root, "right", "/moved")
+        val env = right.getString("defaultEnvironmentId")
+        home.resolve("storages/workspace.json").apply { parentFile!!.mkdirs(); writeText(root.toString()) }
+        val cache = home.resolve("storages/session_projcache/sessions")
+        fun write(id: String, owner: String?, title: Boolean) {
+            val log = home.resolve("sessions/--shared--/$id/session.v4.jsonl.zstd")
+            log.parentFile!!.mkdirs()
+            val header = """{"type":"session","version":4,"id":"$id","createdAt":1,"cwd":"/shared","isSeeded":false,"delegationDepth":0}"""
+            val events = mutableListOf("""{"type":"turn/start","seq":0,"time":2,"data":{"turn":1}}""")
+            if (owner != null) {
+                events += """{"type":"environment/change","seq":1,"time":3,"data":{"id":"stale"}}"""
+                events += """{"type":"environment/change","seq":2,"time":4,"data":{"id":"$owner"}}"""
+            }
+            log.writeBytes(testSessionFrame("$header\n") + testSessionFrame(events.joinToString("\n", postfix = "\n")))
+            if (title) assertTrue(SessionListCache.put(home, id, """{"version":7,
+                "record":{"identity":{"formatVersion":4,"createdAt":1,"cwd":"/shared"},
+                "rows":{"title":{"ver":1,"seq":0,"val":"Saved"},
+                "environment":{"ver":1,"seq":0,"val":{"id":"untrusted"}}}}}"""))
+        }
+        write("moved", env, true)
+        write("removed", "gone", false)
+        write("standalone", null, true)
+        val title = cache.resolve("moved.json").readText()
+        assertFalse(title.contains("untrusted"))
+        assertTrue(ChatRecovery.scan(home).orphans.isEmpty())
+        val node = verificationNode()
+        val scan = ChatRecovery.scan(home) { logs ->
+            SessionListRebuild.inspect(node, home.canonicalFile, home, logs)
+        }
+        assertEquals(setOf("moved", "removed"), scan.orphans.map { it.sessionId }.toSet())
+        assertEquals(1, ChatRecovery.attachOrphans(root, scan.orphans) { null })
+        assertEquals(listOf("moved"), WorkspaceRegistrySchema.ids(right, "sessionIds"))
+        assertEquals(0, wrong.getJSONArray("sessionIds").length())
+        assertEquals(title, cache.resolve("moved.json").readText())
+        assertFalse(cache.resolve("removed.json").exists())
+    }
+
     @Test fun recoveryUsesEnvironmentOverCwdAndNeverGuessesBetweenSharedPaths() {
         val root = ChatRecovery.newRegistry()
         val a = add(root, "a", "/shared")

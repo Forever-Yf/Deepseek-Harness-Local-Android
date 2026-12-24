@@ -169,6 +169,9 @@ class WorkspaceRegistryMergeTest {
             WorkspaceRegistryMerge.merge(current.toString(), different.toString())
         }
         different.rows.getJSONObject("same").put("sessionIds", JSONArray().put("kept"))
+        assertThrows(IllegalArgumentException::class.java) {
+            WorkspaceRegistryMerge.merge(current.toString(), different.toString(), newLogs = setOf("kept"))
+        }
         val again = WorkspaceRegistryMerge.merge(current.toString(), different.toString())
         assertEquals(listOf("kept"), again.sessions("same"))
         assertEquals("local", again.rows.getJSONObject("same").getString("defaultEnvironmentId"))

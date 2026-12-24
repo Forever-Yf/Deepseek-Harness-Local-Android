@@ -300,18 +300,20 @@ class BackupActivity : ThemedActivity() {
         importSub?.text = getString(R.string.import_preparing)
         Thread({
             val result = runCatching {
-                val cache = java.io.File(cacheDir, "restore-${System.currentTimeMillis()}.zip")
+                val cache = java.io.File.createTempFile("restore-", ".zip", cacheDir)
                 try {
                     contentResolver.openInputStream(uri)?.use { ins ->
                         BackupLimits.cache(ins, cache)
                     } ?: throw java.io.IOException("cannot open $uri")
                     var lastShown = 0L
-                    app.dsh.mobile.engine.DataExport.import(this, cache) { done, total ->
-                        val now = System.currentTimeMillis()
-                        if (done == total || now - lastShown >= 200) {
-                            lastShown = now
-                            runOnUiThread {
-                                importSub?.text = getString(R.string.import_progress, done, total)
+                    (application as DshApp).withEngineStopped {
+                        app.dsh.mobile.engine.DataExport.import(this, cache) { done, total ->
+                            val now = System.currentTimeMillis()
+                            if (done == total || now - lastShown >= 200) {
+                                lastShown = now
+                                runOnUiThread {
+                                    importSub?.text = getString(R.string.import_progress, done, total)
+                                }
                             }
                         }
                     }
@@ -337,10 +339,7 @@ class BackupActivity : ThemedActivity() {
                         app.dsh.mobile.ui.DshDialog(this)
                             .title(R.string.import_done_title)
                             .message(body + details)
-                            .positive(R.string.import_done_restart) {
-                                (application as DshApp).supervisor.restart()
-                            }
-                            .negative(R.string.action_cancel)
+                            .positive(R.string.ob_got_it)
                             .show()
                     }
                 }.onFailure { e ->

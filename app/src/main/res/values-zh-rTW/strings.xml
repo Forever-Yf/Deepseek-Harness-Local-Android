@@ -216,6 +216,8 @@
     <string name="ob_wizard_start">開始使用</string>
     <string name="status_degraded">引擎降級運作 · %1$d 項無法使用</string>
     <string name="backup_choose_title">選擇備份工作區</string>
+    <string name="plugin_dsh_incompatible">此版本與 DSH %1$s 不相容</string>
+    <string name="backup_directory_missing">目錄不存在或未授權，請重新選擇：%1$s</string>
     <string name="backup_choose_hint">預設備份所選工作區的檔案、相關對話和附件。每次備份都會儲存部分應用程式偏好設定。</string>
     <string name="backup_choose_empty">目前沒有可選的工作區。將備份全部對話、附件、工作區登記資訊和部分應用程式偏好設定。</string>
     <string name="backup_choose_all_chats">包含全部對話、附件和工作區登記資訊</string>

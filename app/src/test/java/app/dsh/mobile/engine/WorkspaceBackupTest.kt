@@ -79,6 +79,66 @@ class WorkspaceBackupTest {
         assertEquals(2, plan().exportRoots(merged, false).size)
     }
 
+    @Test fun reorderedSharedDirectoriesKeepTheirOriginalPrivateCopies() {
+        val a = storage.resolve("Documents/A").dir()
+        val b = storage.resolve("Documents/B").dir()
+        fun registryOf(vararg dirs: File): String {
+            val doc = JSONObject(registry("project" to a))
+            val tables = doc.getJSONObject("tables")
+            val row = tables.getJSONObject("workspaces").getJSONObject("project")
+            row.remove("path")
+            row.put("defaultEnvironmentId", "e")
+            doc.put("unit", JSONObject().put("name", "workspace").put("version", 3))
+            val resources = JSONArray()
+            for (dir in dirs) resources.put(JSONObject().put("kind", "dir").put("path", dir.path))
+            tables.put("environments", JSONObject().put("e", JSONObject()
+                .put("createdAt", "c").put("updatedAt", "u").put("resources", resources)))
+            doc.getJSONObject("global").put("initialized", true)
+            return doc.toString()
+        }
+        val source = BackupLayout(home, storage, null, legacy, BackupWorkspaceGrants(setOf(a.path, b.path)))
+        val other = tmp.root.canonicalFile.resolve("new/files/dsh-home")
+        val target = BackupLayout(other, tmp.root.resolve("new/storage"), null, other.resolve("workspaces"))
+        fun transfer(vararg dirs: File) {
+            source.registry.parentFile!!.mkdirs()
+            source.registry.writeText(registryOf(*dirs))
+            val zip = tmp.newFile()
+            zip.outputStream().use { DataExport.exportTo(source, it, "app", "engine") }
+            DataExport.importFrom(target, zip)
+        }
+        a.resolve("initial").writeText("A")
+        b.resolve("initial").writeText("B")
+        transfer(a, b)
+        val doc = JSONObject(target.registry.readText())
+        val row = doc.getJSONObject("tables").getJSONObject("workspaces").getJSONObject("project")
+        val (first, second) = WorkspaceRegistrySchema.paths(doc, row).map(::File)
+        assertEquals("A", first.resolve("initial").readText())
+        assertEquals("B", second.resolve("initial").readText())
+        a.resolve("new-a").writeText("A")
+        b.resolve("new-b").writeText("B")
+        transfer(b, a)
+        assertEquals("A", first.resolve("new-a").readText())
+        assertEquals("B", second.resolve("new-b").readText())
+        assertFalse(second.resolve("new-a").exists() || first.resolve("new-b").exists())
+
+        // A literal suffix of a shared path can resemble an unrelated local private project.
+        val similar = storage.resolve("Documents/files/native-workspaces/unrelated").dir()
+        val privateDir = other.parentFile!!.resolve("native-workspaces/unrelated")
+        val archive = registryOf(similar)
+        val key = plan(similar).exportRoots(archive, false).keys.single() + "/"
+        assertThrows(IOException::class.java) {
+            target.projects.restore(registryOf(privateDir), archive, sequenceOf(key))
+        }
+
+        // A 597 ordinal-only private copy cannot be identified after a reorder.
+        target.registry.writeText(registryOf(other.parentFile!!.resolve("native-workspaces/Restored/cHJvamVjdA"),
+            other.parentFile!!.resolve("native-workspaces/Restored/cHJvamVjdA.1")))
+        val original = target.registry.readText()
+        assertThrows(IOException::class.java) { transfer(b, a) }
+        assertEquals(original, target.registry.readText())
+        assertFalse(other.parentFile!!.resolve("native-workspaces/Restored/cHJvamVjdA").exists())
+    }
+
     @Test fun movedLocalWorkspaceOfTheSameIdReceivesItsFiles() {
         val old = native.resolve("old").dir()
         val local = native.resolve("renamed").dir()
@@ -203,7 +263,7 @@ class WorkspaceBackupTest {
         val latest = registry("p" to b)
         layout.registry.writeText(registry("p" to a))
         assertThrows(IOException::class.java) {
-            DataExport.importFrom(layout, zip, onProgress = { done, _ ->
+            DataExport.importFrom(layout, zip, node = verificationNode(), cacheDir = tmp.root, onProgress = { done, _ ->
                 if (done == 1) layout.registry.writeText(latest)
             })
         }
@@ -211,7 +271,7 @@ class WorkspaceBackupTest {
         assertFalse(a.resolve("note").exists())
         assertFalse(b.resolve("note").exists())
         assertFalse(title.exists())
-        val retry = DataExport.importFrom(layout, zip)
+        val retry = DataExport.importFrom(layout, zip, node = verificationNode(), cacheDir = tmp.root)
         assertEquals(b.path, layout.registry.readText().path("p"))
         assertEquals("saved", b.resolve("note").readText())
         assertEquals(1, retry.titleFiles)

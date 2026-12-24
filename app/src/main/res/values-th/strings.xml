@@ -167,6 +167,8 @@
     <string name="import_err_not_zip">ไฟล์นี้ไม่ใช่ .zip สำรองที่ถูกต้อง รองรับเฉพาะ .zip เท่านั้น</string>
     <string name="import_err_encrypted">ไม่รองรับไฟล์สำรองที่เข้ารหัส กรุณาแตกไฟล์และสร้างใหม่โดยไม่มีรหัสผ่าน</string>
     <string name="backup_choose_title">เลือกพื้นที่ทำงาน</string>
+    <string name="plugin_dsh_incompatible">เวอร์ชันนี้ใช้กับ DSH %1$s ไม่ได้</string>
+    <string name="backup_directory_missing">ไม่พบโฟลเดอร์หรือไม่ได้รับอนุญาต: %1$s</string>
     <string name="backup_choose_hint">ระบบจะสำรองไฟล์ แชต และไฟล์แนบของพื้นที่ทำงานที่เลือก พร้อมการตั้งค่าแอปบางส่วนเสมอ</string>
     <string name="backup_choose_empty">ไม่มีพื้นที่ทำงานให้เลือก ระบบจะสำรองแชต ไฟล์แนบ และข้อมูลลงทะเบียนพื้นที่ทำงานทั้งหมด พร้อมการตั้งค่าแอปบางส่วน</string>
     <string name="backup_choose_all_chats">รวมแชต ไฟล์แนบ และข้อมูลลงทะเบียนพื้นที่ทำงานทั้งหมด</string>
@@ -180,10 +182,10 @@
     <string name="import_progress">กำลังกู้คืนไฟล์ %1$d / %2$d...</string>
     <string name="import_done">กู้คืนไฟล์การสนทนา %1$d ไฟล์ และไฟล์พื้นที่ทำงาน %2$d ไฟล์ (เก็บไฟล์เดิมไว้ %3$d ไฟล์)</string>
     <string name="import_skipped">ข้าม %1$d รายการเนื่องจากเส้นทางไม่ปลอดภัยหรือไม่รองรับ</string>
-    <string name="import_registry_changed">อัปเดตรายการพื้นที่ทำงานแล้ว โปรดรีสตาร์ทเอนจินเพื่อใช้การเปลี่ยนแปลง</string>
+    <string name="import_registry_changed">อัปเดตรายการพื้นที่ทำงานแล้ว</string>
     <string name="import_failed">การนำเข้าล้มเหลว: %1$s</string>
     <string name="import_done_title">คืนค่าเสร็จสมบูรณ์</string>
-    <string name="import_done_body">กู้คืนแล้ว %1$d ไฟล์ โปรดรีสตาร์ทเอนจินเพื่อใช้การเปลี่ยนแปลง</string>
+    <string name="import_done_body">กู้คืนแล้ว %1$d ไฟล์</string>
     <string name="import_done_restart">เริ่มต้นใหม่ตอนนี้</string>
     <string name="plugin_center_title">ปลั๊กอินชุมชน</string>
     <string name="plugin_center_sub">คลิกเดียวติดตั้งปลั๊กอินระบบนิเวศ dsh (npm)</string>

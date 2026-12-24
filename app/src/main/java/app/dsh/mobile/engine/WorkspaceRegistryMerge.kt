@@ -5,7 +5,7 @@ import org.json.JSONObject
 
 /** Combine the two DSH workspace snapshots entirely in memory before the importer writes anything. */
 internal object WorkspaceRegistryMerge {
-    fun merge(localText: String?, backupText: String): JSONObject {
+    fun merge(localText: String?, backupText: String, newLogs: Set<String> = emptySet()): JSONObject {
         val sources = listOfNotNull(localText, backupText).map { text ->
             val input = org.json.JSONTokener(text)
             val root = input.nextValue() as? JSONObject ?: error("Invalid workspace registry")
@@ -78,7 +78,11 @@ internal object WorkspaceRegistryMerge {
                     } else if (kept.getString("defaultEnvironmentId") != envId) {
                         // Independently upgraded v2 copies can have different IDs. DSH drops
                         // unowned environments, and a recorded environment/change never rebinds.
-                        require(sessions.all { it in claimed }) { "Conflicting environment for restored sessions" }
+                        // A local membership without a physical log is insufficient: restoring
+                        // the incoming log would strand it in the discarded environment.
+                        require(sessions.all { it in claimed && it !in newLogs }) {
+                            "Conflicting environment for restored sessions"
+                        }
                     }
                 }
                 val destination = kept.getJSONArray("sessionIds")

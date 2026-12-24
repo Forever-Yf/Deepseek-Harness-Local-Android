@@ -73,22 +73,22 @@ class BackupLayoutTest {
         val ws = appExternal.resolve("dshdata/workspaces").apply { mkdirs() }
         link(home.resolve("sessions"), docs)
         link(legacy, ws)
-        val body = testSessionFrame("body")
-        val a = docs.resolve("project/a/session.v4.jsonl.zstd").apply {
+        val body = testSessionFrame("""{"type":"session","version":4,"id":"a","createdAt":1,"isSeeded":false,"delegationDepth":0}""" + "\n")
+        val a = docs.resolve("_no-cwd/a/session.v4.jsonl.zstd").apply {
             parentFile.mkdirs()
             writeBytes(body)
         }
         val b = ws.resolve("p/note.md").put("project")
         val zip = export(layout())
         assertTrue(a.delete() && b.delete())
-        val result = DataExport.importFrom(layout(), zip)
+        val result = DataExport.importFrom(layout(), zip, node = verificationNode(), cacheDir = tmp.root)
         assertEquals(1, result.sessionFiles)
         assertEquals(1, result.workspaceFiles)
         assertTrue(result.skipped.isEmpty())
         assertArrayEquals(body, a.readBytes())
         assertEquals("project", b.readText())
         b.writeText("local")
-        assertEquals(2, DataExport.importFrom(layout(), zip).overwritten)
+        assertEquals(2, DataExport.importFrom(layout(), zip, node = verificationNode(), cacheDir = tmp.root).overwritten)
         assertEquals("local", b.readText())
     }
 

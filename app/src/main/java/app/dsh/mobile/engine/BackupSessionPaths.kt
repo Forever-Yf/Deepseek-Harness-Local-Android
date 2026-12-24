@@ -1,6 +1,9 @@
 package app.dsh.mobile.engine
 
+import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 
 /**
  * DSH checks both the header's working directory and the enclosing project key.
@@ -14,6 +17,11 @@ internal class BackupSessionPaths(
     private val prefixes = mutableMapOf<String, String>()
     private val log = Regex("""sessions/[^/]+/([A-Za-z0-9_-]+)/session\.v4\.jsonl(?:\.zstd)?""")
     private val keys = mutableMapOf<String, String>()
+
+    private data class Target(val source: String, val destination: File)
+    private val targets = mutableMapOf<String, Target>()
+    private val escaped = Regex("~([0-9A-F]{4})")
+    val newLogs = mutableSetOf<String>()
 
     // Same UTF-16 escaping and 255-byte component limit as DSH's projectKey().
     private fun key(path: String): String = keys.getOrPut(path) {
@@ -51,6 +59,43 @@ internal class BackupSessionPaths(
             val target = "sessions/${key(move.to)}/$id/"
             if (!name.startsWith(source)) throw IOException("Unexpected session location: $id")
             prefixes[source] = target
+        }
+    }
+
+    // A JSONL id is global. Test the physical session directory, not only the
+    // old/new v4 filenames: other generations and old cwd slugs count as well.
+    fun register(root: File, name: String, dest: File) {
+        if (!name.startsWith("sessions/") || !BackupSessionFormat.isGeneration(dest.name)) return
+        val dir = dest.parentFile ?: return
+        if (dir.parentFile?.parentFile != root) return
+        val target = Target(name.substringBeforeLast('/'), dir)
+        val other = targets.putIfAbsent(dir.name, target)
+        if (other != null && other != target) {
+            throw DataExport.ImportException("Duplicate session in backup: ${dir.name}")
+        }
+        // Registry membership uses the unescaped id. Never use this value as a path.
+        if (!dest.exists()) newLogs += escaped.replace(dir.name) { it.groupValues[1].toInt(16).toChar().toString() }
+    }
+
+    fun checkLocal(root: File) {
+        if (targets.isEmpty() || Files.notExists(root.toPath(), NOFOLLOW_LINKS)) return
+        if (!Files.isDirectory(root.toPath(), NOFOLLOW_LINKS)) throw IOException("Invalid session directory")
+        Files.newDirectoryStream(root.toPath()).use { projects ->
+            for (project in projects) {
+                if (!Files.isDirectory(project, NOFOLLOW_LINKS)) continue
+                Files.newDirectoryStream(project).use { children ->
+                    for (dir in children) {
+                        val id = dir.fileName.toString()
+                        val target = targets[id] ?: continue
+                        if (dir == target.destination.toPath() || !Files.isDirectory(dir, NOFOLLOW_LINKS)) continue
+                        val conflict = Files.newDirectoryStream(dir).use { entries ->
+                            entries.any { BackupSessionFormat.isGeneration(it.fileName.toString()) &&
+                                Files.isRegularFile(it, NOFOLLOW_LINKS) }
+                        }
+                        if (conflict) throw DataExport.ImportException("Session already exists in another project: $id")
+                    }
+                }
+            }
         }
     }
 

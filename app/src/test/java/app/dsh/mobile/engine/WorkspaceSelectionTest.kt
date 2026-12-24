@@ -221,4 +221,63 @@ class WorkspaceSelectionTest {
         }
         layout.exportRoots(registry, setOf(choices.getValue("Second").id))
     }
+
+    @Test fun missingOrUngrantableV3DirectoryIsVisibleAndBlocksOnlySelectedRows() {
+        val layout = newLayout("no-grant")
+        val native = layout.home.parentFile!!.resolve("native-workspaces")
+        val a = native.resolve("common").apply { mkdirs() }
+        val c = native.resolve("accessible").apply { mkdirs() }
+        val b = tmp.root.resolve("storage/Documents/secondary")
+        b.resolve("ungranted").save(byteArrayOf(1))
+        layout.registry.save(v3(a, b, c).toByteArray())
+        val choices = DataExport.workspaceChoices(layout).associateBy { it.label }
+        assertEquals(listOf(b.path), choices.getValue("First").unavailable)
+        assertTrue(choices.getValue("First").path.contains(b.path))
+        val ids = choices.values.map { it.id }.toSet()
+        fun export(request: WorkspaceExportRequest?) = DataExport.exportTo(layout,
+            java.io.ByteArrayOutputStream(), "test", "test", request = request)
+        assertThrows(java.io.IOException::class.java) { export(null) }
+        assertThrows(java.io.IOException::class.java) { export(WorkspaceExportRequest(ids, ids, true)) }
+        assertEquals(0, export(WorkspaceExportRequest(setOf(choices.getValue("Second").id), ids, true)).workspaceFiles)
+    }
+
+    @Test fun directoryDisappearingAfterPickerOrDuringWritePreventsSuccess() {
+        val layout = newLayout("disappearing")
+        val native = layout.home.parentFile!!.resolve("native-workspaces")
+        val a = native.resolve("main").apply { mkdirs() }
+        val b = native.resolve("secondary").apply { mkdirs() }
+        val c = native.resolve("third").apply { mkdirs() }
+        layout.registry.save(v3(a, b, c).toByteArray())
+        val ids = DataExport.workspaceChoices(layout).map { it.id }.toSet()
+        val request = WorkspaceExportRequest(ids, ids, true)
+        fun export() = DataExport.exportTo(layout, java.io.ByteArrayOutputStream(), "test", "test",
+            request = request, onProgress = { done, _ -> if (done == 0) assertTrue(b.delete()) })
+        assertThrows(java.io.IOException::class.java) { export() }
+        assertThrows(java.io.IOException::class.java) { export() }
+    }
+
+    @Test fun fullExportRejectsNewMembershipAndLateLogChanges() {
+        val layout = newLayout("concurrent")
+        val native = layout.home.parentFile!!.resolve("native-workspaces")
+        val a = native.resolve("main").apply { mkdirs() }
+        val b = native.resolve("secondary").apply { mkdirs() }
+        val c = native.resolve("third").apply { mkdirs() }
+        val registry = v3(a, b, c)
+        layout.registry.save(registry.toByteArray())
+        val log = layout.home.resolve(logPath(a, "saved"))
+        log.save(testSessionFrame("first"))
+        for (change in listOf("membership", "log")) {
+            layout.registry.writeText(registry)
+            assertThrows(DataExport.ExportException::class.java) {
+                DataExport.exportTo(layout, java.io.ByteArrayOutputStream(), "app", "engine",
+                    onProgress = { done, total ->
+                        if (change == "membership" && done == 0) {
+                            layout.registry.writeText(registry.replace("[\"saved\"]", "[\"saved\",\"new\"]"))
+                        } else if (change == "log" && done == total) {
+                            log.appendBytes(testSessionFrame("updated"))
+                        }
+                    })
+            }
+        }
+    }
 }

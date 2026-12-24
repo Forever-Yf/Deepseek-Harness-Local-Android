@@ -5,8 +5,8 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
 
-/** Older archives have no list projections. Replay only the two summary rows, from
- * the selected local logs, in one bounded process. An absent runtime or an invalid
+/** Replay list rows and the last environment id from selected installed logs
+ * in one bounded process. An absent runtime or an invalid
  * log can delay a title until the session opens, but must never abort a restore. */
 internal object SessionListRebuild {
     fun run(ctx: Context, logs: List<File>): Int = try {
@@ -15,7 +15,20 @@ internal object SessionListRebuild {
         0
     }
 
-    internal fun rebuild(node: File, home: File, cacheDir: File, logs: List<File>): Int {
+    // Environment is a host-only projection. Do not install a ZIP's claim about
+    // workspace access. Read the actual last environment/change on demand instead.
+    internal fun inspect(node: File, home: File, cacheDir: File, logs: List<File>): Map<File, ChatProjectionMetadata> {
+        val result = mutableMapOf<File, ChatProjectionMetadata>()
+        rebuild(node, home, cacheDir, logs) { file, text ->
+            ChatProjectionMetadata.parse(text)?.let { result[file] = it }
+        }
+        return result
+    }
+
+    internal fun rebuild(
+        node: File, home: File, cacheDir: File, logs: List<File>,
+        inspect: ((File, String) -> Unit)? = null,
+    ): Int {
         if (logs.isEmpty() || !node.canExecute()) return 0
         // File redirection keeps waitFor's timeout effective even if a decoder hangs.
         val requests = File.createTempFile("dsh-logs-", ".tmp", cacheDir)
@@ -50,8 +63,11 @@ internal object SessionListRebuild {
                 // Each complete line is independent, including those before a timeout.
                 summaries.forEachLine { row ->
                     val index = row.substringBefore('\t').toIntOrNull() ?: return@forEachLine
-                    val id = logs.getOrNull(index)?.parentFile?.name ?: return@forEachLine
-                    if (SessionListCache.put(home, id, row.substringAfter('\t'))) restored++
+                    val file = logs.getOrNull(index) ?: return@forEachLine
+                    val id = file.parentFile?.name ?: return@forEachLine
+                    val record = row.substringAfter('\t')
+                    if (inspect != null) inspect(file, record)
+                    else if (SessionListCache.put(home, id, record)) restored++
                 }
             } finally {
                 summaries.delete()
@@ -80,7 +96,7 @@ async function project(file) {
   const decoder = compressed && zlib.createZstdDecompress({
     params: { [zlib.constants.ZSTD_d_windowLogMax]: 25 }
   });
-  let header, inherited, title = null, seq = -1;
+  let header, inherited, title = null, environment = null, seq = -1;
   const metadata = { blank: true, lastPromptAt: null };
   function accept(line) {
     check(line.length <= 4 * MB);
@@ -93,6 +109,10 @@ async function project(file) {
       return;
     }
     check(e.seq === ++seq && typeof e.type === 'string');
+    if (e.type === 'environment/change') {
+      check(typeof e.data.id === 'string' && e.data.id.trim() && e.data.id.length <= 4096);
+      environment = { id: e.data.id };
+    }
     if (e.type === 'session/title') {
       check(typeof e.data.title === 'string' && e.data.title.length <= 4096);
       title = e.data.title;
@@ -123,7 +143,7 @@ async function project(file) {
   const identity = { formatVersion: 4, createdAt: header.createdAt, cwd: header.cwd,
     isSeeded: header.isSeeded, inheritedEventCount: inherited ?? 0 };
   const row = val => ({ ver: 1, seq, val });
-  return { version: 7, record: { identity, rows: { title: row(title), sessionListMetadata: row(metadata) } } };
+  return { version: 7, record: { identity, rows: { title: row(title), environment: row(environment), sessionListMetadata: row(metadata) } } };
 }
 let output = 0;
 for await (const line of createInterface({ input: process.stdin })) {

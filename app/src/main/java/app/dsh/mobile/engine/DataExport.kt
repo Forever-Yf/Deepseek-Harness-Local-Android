@@ -155,8 +155,9 @@ object DataExport {
         var skippedLinks = 0
         val registryText = readRegistry(layout, ::ExportException)
         val originalRoots = layout.exportRoots(registryText, request?.selected)
+        val current = WorkspaceSelection(layout, originalRoots, registryText, request?.selected)
+        current.requireAvailable(request?.selected)
         val selection = request?.let {
-            val current = WorkspaceSelection(layout, originalRoots, registryText, it.selected)
             if (current.choices.map { row -> row.id }.toSet() != it.candidates ||
                 (it.scoped && it.selected.isEmpty())) {
                 throw ExportException("Workspace selection changed before export; retry")
@@ -215,7 +216,7 @@ object DataExport {
                             val hash = BackupAttachments.digest(rel) ?: return@walkNoFollow
                             if (snapshot != null && hash !in selectedDigests) return@walkNoFollow
                         }
-                        if (snapshot != null && chats && f.name.startsWith("session.") &&
+                        if (chats && f.name.startsWith("session.") &&
                             (f.name.endsWith(".jsonl.zstd") || f.name.endsWith(".jsonl"))) {
                             logStamps[f] = f.length() to f.lastModified()
                         }
@@ -337,14 +338,27 @@ object DataExport {
             }
             zip.closeEntry()
         }
-        // 登记表由引擎原子替换。允许会话列表变化，但不能让新项目只进登记表、不进备份。
+        // Never combine a freshly updated membership list with the old set of logs.
+        // The engine may still initialise an empty registry during the first export.
         val latest = readRegistry(layout, ::ExportException)
-        if ((latest == null) != (registryText == null) || (latest != registryText &&
-            (request?.partial == true || layout.exportRoots(latest, request?.selected) != originalRoots))) {
-            throw ExportException("workspace selection changed during export; retry")
+        if (latest != registryText && (latest == null || registryText == null || request?.partial == true ||
+            JSONObject(latest).getJSONObject("tables").toString() !=
+                JSONObject(registryText).getJSONObject("tables").toString())) {
+            throw ExportException("Workspace or session changed during export; retry")
         }
         val archivedRegistry = if (snapshot != null) snapshot.registry else latest
         if (archivedRegistry != null) writeJson(REGISTRY, archivedRegistry.toByteArray())
+        // Also catch edits after a log was written, including the final progress callback.
+        if (latest != readRegistry(layout, ::ExportException) ||
+            logStamps.any { (file, stamp) ->
+                !file.isFile || file.canonicalFile != file ||
+                    file.length() != stamp.first || file.lastModified() != stamp.second
+            }) {
+            throw ExportException("Session changed during export; retry")
+        }
+        val currentRoots = layout.exportRoots(latest, request?.selected)
+        if (currentRoots != originalRoots) throw ExportException("Workspace changed during export; retry")
+        WorkspaceSelection(layout, currentRoots, latest, request?.selected).requireAvailable(request?.selected)
         zip.finish()
         zip.flush()
 
@@ -498,13 +512,12 @@ object DataExport {
                 }
                 return updated
             }
+            val sessions = BackupSessionPaths(mapped.sessionMoves, mapped.environments).apply { index(seen) }
             fun merge(mapping: WorkspaceBackup.Restore) = mapping.registry?.let {
-                val text = WorkspaceRegistryMerge.merge(mapping.local, it).toString()
+                val text = WorkspaceRegistryMerge.merge(mapping.local, it, sessions.newLogs).toString()
                 if (text.toByteArray().size > MAX_REGISTRY_BYTES) throw ImportException("merged workspace registry too large")
                 text
             }
-            val merged = merge(mapped)
-            val sessions = BackupSessionPaths(mapped.sessionMoves, mapped.environments).apply { index(seen) }
             val moves = mutableMapOf<String, SessionHeaderMove.Move>()
             fun resolve(name: String): File? = when {
                 name.startsWith(WorkspaceBackup.PREFIX) -> mapped.resolve(name)
@@ -525,6 +538,7 @@ object DataExport {
                     dest == null -> skipped += name
                     else -> {
                         BackupSessionFormat.checkEntry(zf, e, name)
+                        if (!e.isDirectory) sessions.register(layout.sessions, name, dest)
                         val digest = BackupAttachments.digest(name)
                         if (digest != null) zf.getInputStream(e).use { BackupAttachments.verify(it, e.size, digest, buffer) }
                         sessions.move(name)?.let { move ->
@@ -539,6 +553,9 @@ object DataExport {
                 }
             }
 
+            sessions.checkLocal(layout.sessions)
+            val merged = merge(mapped)
+
             // The cached ZIP is already on disk. Only charge missing files, including
             // filesystem block rounding. Existing files will not be overwritten.
             if (cacheDir != null) {
@@ -550,6 +567,7 @@ object DataExport {
                 }
                 BackupLimits.checkSpace(missing, cacheDir.usableSpace)
             }
+            BackupSessionFormat.validateHeaders(zf, plan, node, cacheDir)
             val patches = SessionHeaderMove.prepare(zf, moves, node, cacheDir)
             // ② 写入（合并式，不覆盖已存在的本地文件）。落盘前再次检查路径。
             val logs = mutableMapOf<String, File>()
@@ -560,7 +578,10 @@ object DataExport {
                 if (!entry.isDirectory) {
                     onProgress(++done, total)
                     // Preparing compressed session headers can take time. Recheck before writing data.
-                    if (done == 1 && incoming != null) checkedProjects(readRegistry(layout, ::ImportException))
+                    if (done == 1) {
+                        sessions.checkLocal(layout.sessions)
+                        if (incoming != null) checkedProjects(readRegistry(layout, ::ImportException))
+                    }
                 }
                 val name = entry.name
                 if (resolve(name) != dest) throw ImportException("restore path changed: $name")

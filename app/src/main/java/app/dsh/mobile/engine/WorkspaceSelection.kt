@@ -6,7 +6,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 
-internal data class WorkspaceChoice(val id: String, val label: String, val path: String) {
+internal data class WorkspaceChoice(val id: String, val label: String, val path: String, val unavailable: List<String> = emptyList()) {
     companion object {
         // Bind the selection to the exact ordered resources shown in the picker.
         // Identical directories can belong to different v3 workspaces.
@@ -43,7 +43,16 @@ internal class WorkspaceSelection(
     private val includeLoose = selected == null || (loose != null && loose in selected)
     private val kept = linkedSetOf<String>()
     private val directories = linkedMapOf<String, File>()
+    private val unavailable = linkedMapOf<String, List<String>>()
     val choices: List<WorkspaceChoice>
+
+    fun requireAvailable(selected: Set<String>?) {
+        for ((key, paths) in unavailable) {
+            if (selected == null || key in selected) {
+                throw IOException("Workspace missing or not granted. Select the directory again: " + paths.joinToString())
+            }
+        }
+    }
 
     init {
         val projectDirs = roots.filterKeys {
@@ -93,12 +102,19 @@ internal class WorkspaceSelection(
                 val row = rows.getJSONObject(id)
                 val paths = WorkspaceRegistrySchema.paths(doc, row)
                 val dirs = paths.mapIndexedNotNull { i, path -> authorized(path)?.let { i to it } }
-                if (dirs.isEmpty()) continue
-                val primary = dirs.first().second
+                val v3 = WorkspaceRegistrySchema.version(doc) == 3
+                if (dirs.isEmpty() && (!v3 || paths.isEmpty())) continue
+                val primary = dirs.firstOrNull()?.second ?: File(paths.first())
                 val title = row.optString("title").ifBlank { primary.name }
-                val choice = if (WorkspaceRegistrySchema.version(doc) == 3) {
+                val choice = if (v3) {
                     val key = WorkspaceChoice.environment(id, row, paths)
-                    add(WorkspaceChoice(key, title, dirs.joinToString("\n") { it.second.path }))
+                    // Display all requested paths, without probing or granting access to unknown roots.
+                    val resolved = dirs.toMap()
+                    val missing = paths.filterIndexed { i, path -> i !in resolved || path in layout.expiredWorkspaces }
+                    if (missing.isNotEmpty()) unavailable[key] = missing
+                    add(WorkspaceChoice(key, title, paths.mapIndexed { i, path ->
+                        resolved[i]?.path ?: path
+                    }.joinToString("\n"), missing))
                     dirs.mapTo(grouped) { it.second }
                     key
                 } else primary.path

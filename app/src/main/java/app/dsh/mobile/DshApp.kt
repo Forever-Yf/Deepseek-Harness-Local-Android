@@ -20,6 +20,19 @@ class DshApp : Application() {
     /** 全局唯一扩展管理器单例：扩展中心 UI 与 AI 通道（AgentBridge）共享下载任务状态 */
     val extensionManager: ExtensionManager by lazy { ExtensionManager(this) }
 
+    internal fun <T> withEngineStopped(operation: () -> T): T {
+        val resume = !supervisor.isUserStopped()
+        var stopped = false
+        try {
+            return supervisor.withStoppedEngineForMaintenance {
+                stopped = true
+                operation()
+            }
+        } finally {
+            if (stopped && resume) supervisor.start(appScope)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         // 动态取色：官方推荐在 Application 里注册一次，由 ActivityLifecycleCallbacks

@@ -813,6 +813,8 @@
     <string name="import_err_not_zip">Este arquivo não é um backup .zip válido. Somente arquivos .zip são aceitos.</string>
     <string name="import_err_encrypted">Arquivos compactados criptografados não são aceitos. Extraia o backup e compacte-o novamente sem senha.</string>
     <string name="backup_choose_title">Selecionar espaços de trabalho</string>
+    <string name="plugin_dsh_incompatible">Esta versão é incompatível com o DSH %1$s</string>
+    <string name="backup_directory_missing">Pasta ausente ou sem permissão: %1$s</string>
     <string name="backup_choose_hint">O backup inclui os arquivos, conversas e anexos dos espaços selecionados. Algumas preferências do app sempre são salvas.</string>
     <string name="backup_choose_empty">Nenhum espaço disponível. Serão salvos todas as conversas, anexos, registros dos espaços e algumas preferências do app.</string>
     <string name="backup_choose_all_chats">Incluir todas as conversas, anexos e registros dos espaços</string>
@@ -826,10 +828,10 @@
     <string name="import_progress">Restaurando %1$d / %2$d arquivos…</string>
     <string name="import_done">%1$d arquivos de conversa e %2$d arquivos do espaço de trabalho restaurados (%3$d arquivos existentes mantidos)</string>
     <string name="import_skipped">%1$d itens ignorados por terem caminhos inseguros ou sem suporte.</string>
-    <string name="import_registry_changed">A lista de espaços de trabalho foi atualizada. Reinicie o motor para aplicar as alterações.</string>
+    <string name="import_registry_changed">A lista de espaços de trabalho foi atualizada.</string>
     <string name="import_failed">Falha na importação: %1$s</string>
     <string name="import_done_title">Restauração concluída</string>
-    <string name="import_done_body">%1$d arquivo(s) restaurado(s). Reinicie o motor para aplicar as alterações.</string>
+    <string name="import_done_body">%1$d arquivo(s) restaurado(s).</string>
     <string name="import_done_restart">Reiniciar agora</string>
     <string name="plugin_engine_too_old_body">Este plugin requer o motor dsh >= %1$s, mas este app inclui a versão %2$s. O plugin não tem problema — nosso motor integrado é apenas mais antigo do que a versão exigida pelo plugin. Ele funcionará após uma atualização do app que inclua um motor mais recente.</string>
     <string name="plugin_engine_old_title">O plugin precisa de um motor mais recente</string>

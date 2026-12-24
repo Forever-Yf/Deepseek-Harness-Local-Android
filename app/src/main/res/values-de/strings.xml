@@ -190,6 +190,8 @@
     <string name="import_err_not_zip">Das ist kein gültiges .zip-Backup. Es werden nur zip-Archive unterstützt.</string>
     <string name="import_err_encrypted">Verschlüsselte Archive werden nicht unterstützt. Bitte entpacken und ohne Passwort neu packen.</string>
     <string name="backup_choose_title">Arbeitsbereiche auswählen</string>
+    <string name="plugin_dsh_incompatible">Diese Version ist mit DSH %1$s nicht kompatibel</string>
+    <string name="backup_directory_missing">Verzeichnis fehlt oder Zugriff verweigert: %1$s</string>
     <string name="backup_choose_hint">Gesichert werden die Dateien, Chats und Anhänge der ausgewählten Arbeitsbereiche. Einige App-Einstellungen sind immer enthalten.</string>
     <string name="backup_choose_empty">Keine Arbeitsbereiche verfügbar. Alle Chats, Anhänge, Arbeitsbereichseinträge und einige App-Einstellungen werden gesichert.</string>
     <string name="backup_choose_all_chats">Alle Chats, Anhänge und Arbeitsbereichseinträge einschließen</string>
@@ -203,10 +205,10 @@
     <string name="import_progress">%1$d / %2$d Dateien werden wiederhergestellt…</string>
     <string name="import_done">%1$d Gesprächsdateien und %2$d Arbeitsbereichsdateien wiederhergestellt (%3$d vorhandene Dateien behalten)</string>
     <string name="import_skipped">%1$d Einträge mit unsicheren oder nicht unterstützten Pfaden übersprungen.</string>
-    <string name="import_registry_changed">Die Arbeitsbereichsliste wurde aktualisiert. Starte die Engine neu, um die Änderungen zu übernehmen.</string>
+    <string name="import_registry_changed">Die Arbeitsbereichsliste wurde aktualisiert.</string>
     <string name="import_failed">Import fehlgeschlagen: %1$s</string>
     <string name="import_done_title">Wiederherstellung abgeschlossen</string>
-    <string name="import_done_body">%1$d Datei(en) wiederhergestellt. Starte die Engine neu, um die Änderungen zu übernehmen.</string>
+    <string name="import_done_body">%1$d Datei(en) wiederhergestellt.</string>
     <string name="import_done_restart">Jetzt neu starten</string>
 <string name="plugin_center_title">Community-Plugins</string>
     <string name="plugin_center_sub">dsh-Ökosystem-Plugins mit einem Klick installieren (npm)</string>

@@ -4,6 +4,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.Base64
 
 /**
@@ -170,6 +171,15 @@ internal class WorkspaceBackup(
         return if (valid(relative)) native.resolve(relative) else null
     }
 
+    // The ZIP key contains the position in one snapshot. It must never identify a
+    // directory on disk: v3 lets users reorder, add or remove environment resources.
+    // Keep one bounded, path-derived name even when another workspace exports an alias.
+    private fun sharedDestination(source: File): File {
+        val digest = MessageDigest.getInstance("SHA-256").digest(source.path.toByteArray())
+        val token = Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+        return native.resolve("Restored/shared.$token")
+    }
+
     fun restore(
         original: String?, incoming: String?, names: Sequence<String>, usePublicDefault: Boolean = false,
     ): Restore {
@@ -185,15 +195,20 @@ internal class WorkspaceBackup(
         val projects = resources(backup)
         // An environment can be reordered after a backup. Never route a file into an
         // unrelated directory solely because it now occupies the same slot.
-        fun localResource(resource: Resource): Resource? {
+        fun localResource(resource: Resource, destination: File?): Resource? {
             val existing = current[resource.id] ?: return null
             val dir = resource.dir ?: return null
-            val mapped = privateDestination(dir)
-            val fallback = native.resolve("Restored/${resource.key}")
-            if (resource.index > 0 && existing.singleOrNull()?.row?.has("path") == true) return null
-            return existing.firstOrNull { it.dir == dir || it.dir == mapped || it.dir == fallback }
-                ?: existing.singleOrNull()?.takeIf { resource.index == 0 }
-                ?: throw IOException("Local workspace directories changed: ${resource.id}")
+            val matches = existing.filter { old ->
+                old.dir != null && (old.dir == dir || old.dir == destination)
+            }
+            if (matches.size == 1) return matches.single()
+            // Only v2 has the guarantee that a workspace id denotes a single, movable
+            // project. Old ordinal fallbacks in Restored/ have no reliable source path.
+            val legacy = existing.singleOrNull()?.takeIf { it.row.has("path") }
+            if (legacy != null && resource.index > 0) return null
+            if (legacy != null && resource.row.has("path") &&
+                legacy.dir?.inside(native.resolve("Restored")) == false) return legacy
+            throw IOException("Local workspace directories changed: ${resource.id} ($dir)")
         }
         val roots = mutableMapOf<String, File>()
         val moved = mutableMapOf<File, File>()
@@ -212,21 +227,17 @@ internal class WorkspaceBackup(
             val privatePrefix = "$PRIVATE$key/"
             val sharedPrefix = "$SHARED$key/"
             if (privatePrefix !in entries && sharedPrefix !in entries) continue
-            val target = localResource(resource)?.dir?.takeIf(::localTarget)
-            val prefix: String
-            val dest: File
-            when {
-                privatePrefix in entries -> {
-                    prefix = privatePrefix
-                    dest = target ?: privateDestination(source) ?: continue
-                }
-                sharedPrefix in entries -> {
-                    prefix = sharedPrefix
-                    // SAF grants cannot be transferred in a ZIP. Keep ungranted projects distinct.
-                    dest = target ?: source.takeIf(::granted) ?: native.resolve("Restored/$key")
-                }
-                else -> continue
+            if (privatePrefix in entries && sharedPrefix in entries) {
+                throw IOException("Ambiguous workspace backup directory: $source")
             }
+            // Shared paths can also contain a literal "/files/native-workspaces/".
+            // The archive's root kind decides which mapping is applicable.
+            val isShared = sharedPrefix in entries
+            val prefix = if (isShared) sharedPrefix else privatePrefix
+            val fallback = if (isShared) sharedDestination(source) else privateDestination(source)
+            val target = localResource(resource, fallback)?.dir?.takeIf(::localTarget)
+            // SAF grants cannot be transferred in a ZIP. Keep ungranted projects distinct.
+            val dest = target ?: source.takeIf { isShared && granted(it) } ?: fallback ?: continue
             if (!dest.safe()) throw IOException("Unexpected symbolic link in workspace: $dest")
             roots[prefix] = dest
             moved[source] = dest
@@ -264,7 +275,7 @@ internal class WorkspaceBackup(
                 root.resolve(path.substringAfter(marker).removeSuffix("/"))
             }
             if (!dest.safe()) throw IOException("Unexpected symbolic link in workspace: $dest")
-            val old = localResource(resource)
+            val old = localResource(resource, dest)
             if (old != null && old.dir != source && old.dir != dest) {
                 throw IOException("Local workspace has a different inaccessible directory: $id")
             }

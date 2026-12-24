@@ -6,6 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -60,30 +61,51 @@ object ChatRecovery {
      * 全部在调用线程同步执行，调用方负责放到后台线程（UI 侧用 Thread）。
      */
     fun scan(ctx: Context): ScanResult {
-        val result = scan(EngineConfig.dshHome(ctx))
+        val home = EngineConfig.dshHome(ctx)
+        val result = scan(home) { logs ->
+            SessionListRebuild.inspect(EngineConfig.nodeBin(ctx), home.canonicalFile, ctx.cacheDir, logs)
+        }
         Log.i(TAG, "scan: onDisk=${result.totalOnDisk} registered=${result.registeredCount} orphans=${result.orphans.size}")
         return result
     }
 
-    internal fun scan(home: File): ScanResult {
-        val registered = registeredSessionIds(home)
-        val sessionsRoot = File(home, "sessions")
+    internal fun scan(
+        home: File,
+        replay: ((List<File>) -> Map<File, ChatProjectionMetadata>)? = null,
+    ): ScanResult {
+        val root = readRegistry(home)
+        val registered = root?.let(::registeredSessionIds).orEmpty()
+        val legacy = root != null && WorkspaceRegistrySchema.version(root) == 2
+        val pending = mutableListOf<File>()
+        // EngineConfig can externalise sessions/ through an app-managed link.
+        // Resolve that root once and never follow links within the project tree.
+        val sessionsRoot = File(home, "sessions").canonicalFile
         val cache = File(home, "storages/session_projcache/sessions")
         val orphans = mutableListOf<Orphan>()
         var total = 0
 
+        fun collect(id: String, file: File, meta: ChatProjectionMetadata) {
+            if (meta.standalone || GuestPaths.absolute(meta.cwd) == null) return
+            orphans += Orphan(id, meta.cwd, meta.createdAt ?: file.lastModified(), file, meta.environmentId)
+        }
+
         fun inspect(id: String, file: File) {
             total++
             if (id in registered) return
-            val meta = ChatProjectionMetadata.read(cache, id) ?: return
-            // An explicit null environment is normal for a standalone 0.4 session.
-            if (meta.standalone || GuestPaths.absolute(meta.cwd) == null) return
-            orphans += Orphan(id, meta.cwd, meta.createdAt ?: file.lastModified(), file, meta.environmentId)
+            val meta = ChatProjectionMetadata.read(cache, id)
+            // A v7 title-only checkpoint (including old Android backups) says
+            // nothing about ownership. Never infer a v3 environment from its cwd.
+            if (!legacy && meta?.legacy != true && file.name == SESSION_FILE &&
+                ((meta?.environmentId == null && meta?.standalone != true) ||
+                    File(cache, "$id.json").lastModified() < file.lastModified())) {
+                pending += file
+            } else if (meta != null) collect(id, file, meta)
         }
 
         // 布局一：sessions/<slug>/<session-id>/session.v4.jsonl.zstd（当前版本）
         // 布局二：sessions/<session-id>.jsonl（极早期版本，也一并认）
         sessionsRoot.listFiles()?.forEach { top ->
+            if (Files.isSymbolicLink(top.toPath())) return@forEach
             if (!top.isDirectory) {
                 if (top.isFile && top.name.endsWith(".jsonl")) {
                     inspect(top.name.removeSuffix(".jsonl"), top)
@@ -91,15 +113,22 @@ object ChatRecovery {
                 return@forEach
             }
             if (top.name.startsWith(SessionTrash.LEGACY_PREFIX)) return@forEach
-            val nested = top.listFiles()?.filter { it.isDirectory } ?: emptyList()
+            val nested = top.listFiles()?.filter { !Files.isSymbolicLink(it.toPath()) && it.isDirectory } ?: emptyList()
             if (nested.isEmpty()) return@forEach
             for (dir in nested) {
                 val f = File(dir, SESSION_FILE)
-                if (!f.isFile) continue
+                if (Files.isSymbolicLink(f.toPath()) || !f.isFile) continue
                 inspect(dir.name, f)
             }
         }
 
+        if (pending.isNotEmpty() && replay != null) {
+            val verified = replay(pending)
+            for (file in pending) {
+                val meta = verified[file] ?: continue
+                if (meta.environmentId != null) collect(file.parentFile!!.name, file, meta)
+            }
+        }
         return ScanResult(orphans.sortedByDescending { it.createdAt }, registered.size, total)
     }
 
@@ -270,13 +299,15 @@ object ChatRecovery {
         return added
     }
 
-    /** 注册表里已登记的所有 session id（含归档的）。 */
-    private fun registeredSessionIds(home: File): Set<String> {
+    private fun readRegistry(home: File): JSONObject? {
         val f = File(home, REGISTRY)
-        if (!f.isFile) return emptySet()
-        val root = runCatching { JSONObject(f.readText()) }.getOrNull() ?: return emptySet()
-        return registeredSessionIds(root)
+        if (!f.isFile) return null
+        return runCatching { JSONObject(f.readText()) }.getOrNull()
     }
+
+    /** 注册表里已登记的所有 session id（含归档的）。 */
+    private fun registeredSessionIds(home: File): Set<String> =
+        readRegistry(home)?.let(::registeredSessionIds).orEmpty()
 
     private fun registeredSessionIds(root: JSONObject): Set<String> {
         val out = HashSet<String>()

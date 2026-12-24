@@ -124,6 +124,10 @@ internal class WorkspaceExportPicker(private val host: Activity) {
                 check.setOnCheckedChangeListener(null)
                 check.setSingleLine(false)
                 check.text = SpannableStringBuilder(row.label).apply {
+                    if (row.unavailable.isNotEmpty()) {
+                        append('\n')
+                        append(host.getString(R.string.backup_directory_missing, row.unavailable.joinToString()))
+                    }
                     if (row.path.isNotBlank() && row.path != row.label) {
                         append('\n')
                         val start = length
