@@ -639,7 +639,10 @@ object DataExport {
                     val created = Files.newOutputStream(dest.toPath(), StandardOpenOption.CREATE_NEW)
                     try {
                         created.use { output ->
-                            var remaining = recovered[name] ?: entry.size
+                            // Always consume and size-check the full ZIP entry. A confirmed
+                            // recovery can omit bytes from the destination only.
+                            var remaining = entry.size
+                            val discarded = entry.size - (recovered[name] ?: entry.size)
                             patches[name]?.let { patch ->
                                 DataInputStream(input).readFully(buffer, 0, patch.skip)
                                 output.write(patch.bytes)
@@ -647,11 +650,12 @@ object DataExport {
                             }
                             while (remaining > 0) {
                                 val n = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
-                                if (n < 0) throw ImportException("source truncated: $name")
-                                output.write(buffer, 0, n)
+                                if (n <= 0) throw ImportException("source truncated: $name")
+                                val keep = minOf(n.toLong(), (remaining - discarded).coerceAtLeast(0L)).toInt()
+                                if (keep > 0) output.write(buffer, 0, keep)
                                 remaining -= n
                             }
-                            if (name !in recovered && input.read() != -1) throw ImportException("invalid entry size: $name")
+                            if (input.read() != -1) throw ImportException("invalid entry size: $name")
                         }
                     } catch (error: IOException) {
                         dest.delete()
