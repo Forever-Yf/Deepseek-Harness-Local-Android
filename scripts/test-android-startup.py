@@ -265,7 +265,7 @@ def registry_snapshot(version):
 
 
 def verify_workspace_upgrade(before, after):
-    assert before["unit"]["version"] == 2 and after["unit"]["version"] == 3
+    assert before["unit"]["version"] in (2, 3) and after["unit"]["version"] == 3
     order = before["global"]["workspaceIds"]
     assert order and [wid for wid in after["global"]["workspaceIds"] if wid in order] == order
     environments = set()
@@ -276,9 +276,13 @@ def verify_workspace_upgrade(before, after):
         assert env and env not in environments
         environments.add(env)
         resources = after["tables"]["environments"][env]["resources"]
-        assert resources[0] == {"kind": "dir", "path": old["path"]}
+        if before["unit"]["version"] == 3:
+            assert env == old["defaultEnvironmentId"]
+            assert resources == before["tables"]["environments"][env]["resources"]
+        else:
+            assert resources[0] == {"kind": "dir", "path": old["path"]}
         assert set(old["sessionIds"]) <= set(new["sessionIds"])
-    print("PASS workspace v2 to v3, retained directories and membership", len(order), flush=True)
+    print("PASS workspace upgrade to v3, retained directories and membership", len(order), flush=True)
 
 
 def main():
@@ -292,19 +296,20 @@ def main():
     adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS", check=False)
     original = None
     if previous:
-        launch((), first=True, legacy=True)
+        from597 = os.environ.get("VERIFY_WORKSPACE_04") == "from597"
+        launch((), first=True, legacy=not from597)
         for _ in range(30):
             if adb("shell", f"test -d '{workspace}' && echo ready", check=False) == "ready":
                 break
             time.sleep(1)
         else:
             raise AssertionError("previous release failed to create a default workspace")
-        if os.environ.get("VERIFY_WORKSPACE_04") == "1":
+        if os.environ.get("VERIFY_WORKSPACE_04") == "1" or from597:
             assert os.environ.get("GITHUB_ACTIONS") == "true" and adb("get-serialno").startswith("emulator-")
             adb("root")
             adb("wait-for-device")
             assert adb("shell", "id", "-u") == "0"
-            original = registry_snapshot(2)
+            original = registry_snapshot(3 if from597 else 2)
         adb("shell", "am", "force-stop", PACKAGE)
         adb("shell", f"echo preserved > {marker}")
         adb("install", "-r", candidate)
