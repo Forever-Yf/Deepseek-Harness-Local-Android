@@ -61,7 +61,9 @@ class SessionWorkspaceRestoreTest {
                     "sessionListMetadata":{"ver":1,"seq":3,"val":{"blank":false,"lastPromptAt":12}}}}}""")
         }
         val zip = tmp.newFile()
-        val summary = zip.outputStream().use { DataExport.exportTo(layout, it, "app", "engine") }
+        val summary = zip.outputStream().use {
+            DataExport.exportTo(layout, it, "app", "engine", node = verificationNode(), cacheDir = tmp.root)
+        }
         assertEquals(1, summary.titleFiles)
         assertTrue(source.deleteRecursively())
         return zip
