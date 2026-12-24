@@ -14,11 +14,12 @@ const load = createRequire(path.join(modules, "probe.cjs"))
 const dsh = load("./@deepseek-ai/dsh/package.json")
 assert.equal(dsh.version, expectedVersion)
 const fromBundle = name => import(pathToFileURL(load.resolve("@deepseek-ai/" + name)))
-// Keep checks introduced in earlier 0.3.0 candidates active on later RCs.
+// Only older staged 0.3 engines may predate these checks. 0.4 alphas inherit all of them.
 const rc = Number(/^0\.3\.0-rc\.(\d+)$/.exec(dsh.version)?.[1])
+const sinceRc = n => dsh.version.startsWith("0.4.") || rc >= n
 // Validate saved profiles against the schema in the actual shipped dependency.
 // Older manually staged engines can still intentionally reject this field.
-if (rc >= 2) {
+if (sinceRc(2)) {
   const { AgentLoop } = await fromBundle("dsh-agent-loop")
   for (const agents of [null, [], [{ id: "legacy" }]]) {
     const config = AgentLoop.Config({ agents, maxParallelToolCalls: 4 })
@@ -31,7 +32,7 @@ assert(!existsSync(path.join(modules, "@deepseek-ai/dsh-cua-windows/native/bin/w
   "Windows helper should not ship in Android runtime")
 // rc.3 defaults Computer Use on for desktop. Evaluate the packaged Web profile
 // with its own loader so an accidental change to Android admission fails CI.
-if (rc >= 3) {
+if (sinceRc(3)) {
   const { parseEntryYaml } = await fromBundle("cordis-plugin-include")
   const { interpolate } = await fromBundle("cordis-plugin-loader")
   const patch = await fs.readFile(load.resolve("@deepseek-ai/dsh-web-app/cua.patch.yml"), "utf8")
@@ -115,7 +116,7 @@ try {
 Object.defineProperty(process, "platform", { value: "android" })
 // rc.4 still requests a description from the model, but accepts an omitted
 // one at execution. Exercise the bundled tool and executor on the build host.
-if (rc >= 4) {
+if (sinceRc(4)) {
   const { Context } = await fromBundle("cordis")
   const { default: Subprocess } = await fromBundle("dsh-subprocess-local")
   const { default: BashExecutor } = await fromBundle("dsh-bash-local")

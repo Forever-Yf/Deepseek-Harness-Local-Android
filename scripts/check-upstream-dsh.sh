@@ -22,7 +22,7 @@ PIN="$(grep -oE 'DEFAULT_DSH_VERSION: *"[^"]+"' "$WF" | grep -oE '[0-9][^"]*')"
 say "== 本仓所有版本钉（升级时 5 处必须一起改）=="
 grep -rn --include=*.sh --include=*.yml -E '0\.[0-9]+\.[0-9]+-(rc|alpha|beta)' \
   "$ROOT/scripts" "$ROOT/.github/workflows" 2>/dev/null \
-  | grep -iE 'DSH_VERSION|dsh_version|default: *"0\.2\.' \
+  | grep -iE 'DSH_VERSION|dsh_version|default: *"0\.[0-9]+\.' \
   | sed "s|$ROOT/||" | sed 's/^/  /'
 say "本仓 pin: ${PIN:-<未找到>}"
 
