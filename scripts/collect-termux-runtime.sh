@@ -413,6 +413,8 @@ python3 "$SCRIPTS_DIR/patch-llm-deepseek-transport.py" "$ROOT" || {
   exit 1
 }
 
+python3 "$SCRIPTS_DIR/patch-android-chat.py" "$ROOT"
+
 # [dsh-client-ui-chat] 上下文超限时的可操作提示（issue #108 第二项）。
 python3 "$SCRIPTS_DIR/patch-ui-chat-context-window-copy.py" || {
   echo "错误：dsh-client-ui-chat 上下文超限文案补丁失败（上游形态已变？），中止构建" >&2
@@ -951,6 +953,25 @@ rm -rf "$NM/@deepseek-ai/libreoffice-kit-linux-x64-glibc" \
        "$ROOT/lib/node_modules/@img/sharp-linux-x64" \
        "$ROOT/lib/node_modules/@img/sharp-libvips-linux-x64" \
        "$ROOT/lib/node_modules/node-addon-require-builtin-linux-x64-gnu" 2>/dev/null || true
+
+# Linux mode binds this same tree under /eng. Alpine's Node needs musl
+# binaries for the guest CPU. Android's Node keeps its existing WASM path.
+# Pack explicitly so npm cannot omit the guest packages on the glibc host.
+(
+  mkdir -p "$WORK/sharp-musl"
+  cd "$WORK/sharp-musl"
+  for name in "sharp-libvips-linuxmusl-$NODE_ARCH" "sharp-linuxmusl-$NODE_ARCH"; do
+    version=$(node -p 'require(process.argv[1]).optionalDependencies[process.argv[2]]' \
+      "$NM/sharp/package.json" "@img/$name")
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+      echo "sharp does not pin @img/$name to an exact version" >&2
+      exit 1
+    }
+    npm pack --ignore-scripts --silent "@img/$name@$version"
+    mkdir -p "$NM/@img/$name"
+    tar -xzf "img-$name-$version.tgz" --strip-components=1 -C "$NM/@img/$name"
+  done
+)
 
 # ---- 4.5 内置 SSH 远程工作区插件（v1.4.20 起已解耦）----
 # 插件不再进入 runtime.zip：运行时会被云端单独更新/重装，而重装会清 engine/lib，

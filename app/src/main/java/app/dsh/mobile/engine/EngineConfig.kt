@@ -1407,7 +1407,8 @@ object EngineConfig {
             |# "directoryPickerController is unavailable"). On Android the resolution is
             |# constant anyway: platform === "linux", no DISPLAY/WAYLAND, no
             |# zenity/kdialog -> always browse. Declaring browse removes the only dynamic
-            |# link in that chain and behaves identically.
+            |# link in that chain. The Android workspace-directory client restores
+            |# the workspace flow outlets that 0.4 otherwise gets from auto.
             |- id: directory-picker
             |  disabled: true
             |
@@ -1424,6 +1425,10 @@ object EngineConfig {
             |    - id: android-directory-picker-surface
             |      name: '@deepseek-ai/dsh-client-ui-directory-picker-browse'
             |      disabled: false
+            |
+            |# 0.4 already declares this surface. Keep a single copy under our pinned id.
+            |- id: ui-directory-picker-browse
+            |  disabled: true
             |
             |- id: session-persistence-jsonl
             |  name: '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -1607,10 +1612,12 @@ object EngineConfig {
             |# rows outside the viewport content-visibility: auto so the browser can
             |# skip their layout and paint. The engine renders the transcript with a
             |# plain entries.map(...) - 300 turns accumulate thousands of live nodes.
-            |# Pure CSS: no data touched, no DOM structure touched, identical visuals.
+            |# Defer tool receipt parsing for rows far outside the viewport.
             |- insert:
             |    - id: android-chat-perf
             |      name: ./android-plugins/chat-perf/index.js
+            |    - id: android-workspace-directory
+            |      name: ./android-plugins/workspace-directory/index.js
             |# Resume reconnect (v1.6.20): Android freezes the whole process (JS thread
             |# included) when the app sits in the background. The kernel keeps the TCP
             |# alive but nobody reads or writes it, so the WebSocket becomes half-open:
@@ -1728,6 +1735,7 @@ object EngineConfig {
             //               ③ 在 overlay 的 insert 段追加一条 entry（指向 index.js）
             listOf(
                 "chat-perf" to listOf("package.json", "index.js", "client.js"),
+                "workspace-directory" to listOf("package.json", "index.js", "client.js"),
                 "resume-reconnect" to listOf("package.json", "index.js", "client.js"),
                 "turn-rewind" to listOf("package.json", "index.js", "client.js", "core.js"),
                 "chat-anchor-fallback" to listOf("package.json", "index.js", "client.js"),

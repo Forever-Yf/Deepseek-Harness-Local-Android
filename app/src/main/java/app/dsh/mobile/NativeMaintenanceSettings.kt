@@ -16,6 +16,7 @@ import app.dsh.mobile.engine.EngineConfig
 import app.dsh.mobile.engine.EngineSupervisor
 import app.dsh.mobile.engine.OpenBridge
 import app.dsh.mobile.engine.RepoConfig
+import app.dsh.mobile.engine.RuntimePatchArchive
 import app.dsh.mobile.engine.WorkspaceExportRequest
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -77,6 +78,7 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
             }
             "backupInfo" -> background(result) {
                 mapOf(
+                    "patchCopies" to RuntimePatchArchive.list(activity.noBackupFilesDir).size,
                     "configurations" to listOf("workspace", "plugins").filter { configFile(it).isFile },
                     "workspacePath" to EngineConfig.workspaces(activity).absolutePath,
                     "chatImportAvailable" to File(EngineConfig.engineRoot(activity), ChatImportLayer.PLUGIN_ENTRY).isFile,
@@ -231,19 +233,21 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
 
     @Suppress("DEPRECATION")
     private fun pick(action: String?, result: MethodChannel.Result) {
-        if (action !in setOf("export", "import") || picker != null || workspacePicker.busy) {
+        if (action !in setOf("export", "import", "patches") || picker != null || workspacePicker.busy) {
             result.error("backup_unavailable", null, null)
             return
         }
         checkNotNull(action)
         picker = PendingPick(action, result)
         fun launch(selected: WorkspaceExportRequest?) {
-            val intent = Intent(if (action == "export") Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT)
+            val intent = Intent(if (action == "import") Intent.ACTION_OPEN_DOCUMENT else Intent.ACTION_CREATE_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("application/zip")
             if (action == "export") {
                 val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
                 intent.putExtra(Intent.EXTRA_TITLE, "dsh-backup-$stamp.zip")
+            } else if (action == "patches") {
+                intent.putExtra(Intent.EXTRA_TITLE, "dsh-engine-changes.zip")
             }
             picker = PendingPick(action, result, selected)
             runCatching { activity.startActivityForResult(intent, REQUEST_BACKUP) }.onFailure {
@@ -280,7 +284,14 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
         background(result, finished = { picker = null }) {
             progress = mapOf("done" to 0, "total" to 0)
             try {
-                if (action == "export") export(uri, checkNotNull(selected)) else restore(uri)
+                when (action) {
+                    "export" -> export(uri, checkNotNull(selected))
+                    "patches" -> {
+                        activity.exportRuntimePatches(uri)
+                        mapOf("status" to "done")
+                    }
+                    else -> restore(uri)
+                }
             } finally {
                 progress = null
             }

@@ -2199,4 +2199,9 @@
     <string name="ob_wait_title_starting">Подготовка</string>
     <string name="ob_wizard_done">Готово</string>
     <string name="self_check_incomplete">Часть проверок не завершена</string>
+    <string name="runtime_patches">Экспорт изменений движка</string>
+    <string name="runtime_patches_sub">Архив может содержать личный код и различия между версиями. Храните его в безопасном месте. Изменения не применяются автоматически.</string>
+    <string name="runtime_patches_notice">Сохранены старые файлы движка. Экспорт доступен в разделе резервных копий.</string>
+    <string name="runtime_patches_saved">Изменения движка экспортированы.</string>
+    <string name="runtime_patches_failed">Не удалось экспортировать изменения движка.</string>
 </resources>

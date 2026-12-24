@@ -241,4 +241,9 @@
     <string name="recover_skip_unmapped">有 %1$d 個對話無法確認所屬工作區，已略過。</string>
     <string name="recover_skip_changed">有 %1$d 個對話在掃描後發生變化，已略過。請重新掃描。</string>
     <string name="recover_engine_busy">無法確認引擎已安全停止。請在引擎閒置時重試。</string>
+    <string name="runtime_patches">匯出引擎差異備份</string>
+    <string name="runtime_patches_sub">可能包含私人程式碼和版本間差異，請妥善保管。需手動核對，不會自動套用。</string>
+    <string name="runtime_patches_notice">已儲存舊引擎差異，可在「備份與還原」中匯出。</string>
+    <string name="runtime_patches_saved">已匯出引擎差異備份。</string>
+    <string name="runtime_patches_failed">引擎差異備份匯出失敗。</string>
 </resources>

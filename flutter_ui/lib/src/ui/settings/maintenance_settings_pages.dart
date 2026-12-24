@@ -285,6 +285,7 @@ class _BackupSettingsPageState extends State<BackupSettingsPage> {
       if (info['status'] == 'cancelled') return '已取消选择';
       if (info['status'] != 'done')
         throw StateError('Backup was not completed');
+      if (action == 'patches') return '已导出引擎差异备份，请妥善保管';
       final attachmentFiles = _count(info['attachmentFiles']);
       final titleFiles = _count(info['titleFiles']);
       final counts = [
@@ -380,6 +381,14 @@ class _BackupSettingsPageState extends State<BackupSettingsPage> {
               enabled: enabled,
               onTap: enabled ? () => _pick('import') : null,
             ),
+            if (_count(info?['patchCopies']) > 0)
+              ListTile(
+                leading: const Icon(Icons.archive_outlined),
+                title: const Text('导出引擎差异备份'),
+                subtitle: const Text('可能包含私有代码和版本间差异，请妥善保管。需手动核对，不会自动应用。'),
+                enabled: enabled,
+                onTap: enabled ? () => _pick('patches') : null,
+              ),
             ListTile(
               leading: const Icon(Icons.restore_rounded),
               title: const Text('恢复对话'),

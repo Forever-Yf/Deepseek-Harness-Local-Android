@@ -81,7 +81,8 @@ HELP_REPLACEMENT = (
     "  // 离线包两者都做不到，用户照做只会继续失败，还会把注意力引到网络与 API key。\n"
     "  // wasm32 回退在真机上是可用的（实测 metadata/jpeg/webp/raw 全通），所以这里\n"
     "  // 只报「打包产物缺件」并给出能真正解决的动作。\n"
-    "  help.push(\"The bundled WebAssembly image codec failed to load. This is a \"\n"
+    "  help.push((runtimePlatform.startsWith('linuxmusl-') ? 'The Alpine' : 'The bundled WebAssembly')\n"
+    "    + \" image codec failed to load. This is a \"\n"
     "    + \"packaging problem, not a network or API-key problem.\");\n"
     "  help.push(\"Update the runtime (Settings > Runtime > Update) and retry; \"\n"
     "    + \"attach engine.log when reporting.\");\n"
@@ -110,7 +111,14 @@ def patch_source(src: str) -> str | None:
         raise PatchShapeError("help 段落终点未识别（isLinux 分支不见了？）")
     # 保留 HELP_SWAP_END 里的右花括号，只替换到它之前
     splice_to = end + len("}\n")
-    src = src[:start] + HELP_REPLACEMENT + src[splice_to:]
+    # Linux still uses messages to diagnose shared library loading failures.
+    src = src[:start] + HELP_SWAP_START + HELP_REPLACEMENT + src[splice_to:]
+    # WASM may abort asynchronously inside Alpine (#153). A missing guest
+    # binary must report a normal load error to the attachment handler.
+    fallback = 'if (!sharp) {\n  try {\n    sharp = require("@img/sharp-wasm32/sharp.node");'
+    if src.count(fallback) != 1:
+        raise PatchShapeError("sharp WASM fallback changed")
+    src = src.replace(fallback, fallback.replace("!sharp", '!sharp && !runtimePlatform.startsWith("linuxmusl-")'))
     src = src.replace(ARM64_CASE, ANDROID_CASE + ARM64_CASE, 1)
     return src
 

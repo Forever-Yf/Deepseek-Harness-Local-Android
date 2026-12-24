@@ -2159,4 +2159,9 @@ Somente o desenvolvedor lê. Não é público, não é indexado, é apagado apó
     <string name="ob_wait_title_starting">Preparando</string>
     <string name="ob_wizard_done">Concluir</string>
     <string name="self_check_incomplete">Não foi possível concluir algumas verificações</string>
+    <string name="runtime_patches">Exportar alterações salvas do mecanismo</string>
+    <string name="runtime_patches_sub">Pode conter código privado e diferenças entre versões. Guarde em local seguro e revise manualmente. Não há aplicação automática.</string>
+    <string name="runtime_patches_notice">Arquivos antigos do mecanismo salvos. Exporte em Backup e restauração.</string>
+    <string name="runtime_patches_saved">Alterações do mecanismo exportadas.</string>
+    <string name="runtime_patches_failed">Falha ao exportar as alterações do mecanismo.</string>
 </resources>

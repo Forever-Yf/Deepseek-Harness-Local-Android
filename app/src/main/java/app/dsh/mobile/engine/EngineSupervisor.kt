@@ -850,6 +850,8 @@ class EngineSupervisor(private val ctx: Context) {
         // whale-widget 再摘真凶 skills-manager，好在那次真凶在第二个）。
         // 现在每次隔离后要求再失败 2 次才允许下一次，并设生命周期总上限。
         var fastIsolations = 0
+        // Scoped to this supervision loop. The next explicit start tries Linux again.
+        var linuxBootFault = false
         // v1.4.9：本次「用户可见启动」的墙钟起点。所有自愈层各自有边界，但组合起来
         // 没有总预算 —— 用户实测能空转 20 分钟以上，界面一直停在准备阶段。
         var userVisibleBootT0 = System.currentTimeMillis()
@@ -1151,7 +1153,7 @@ class EngineSupervisor(private val ctx: Context) {
                 hubStatusBeforeBoot = RemoteHubStatus.readHost(ctx)?.optString("instanceId")
                 step("profile-plugins")
                 mark("spawn")
-                val proc = withContext(Dispatchers.IO) { spawnEngine(bootId) }
+                val proc = withContext(Dispatchers.IO) { spawnEngine(bootId, linuxBootFault) }
                 val attached = synchronized(entryPublicationLock) {
                     if (entryBootId == bootId && !stopping && !maintenanceStop) {
                         process = proc
@@ -1337,7 +1339,18 @@ class EngineSupervisor(private val ctx: Context) {
                     }
                 } else if (proc.exitFuture.isDone) {
                     // 启动期内进程自己死了——唯一进入自愈判定的信号
-                    deterministicFailure = failureSignature(lastExitStatus)
+                    // A loader crash before HTTP readiness is not evidence of a bad
+                    // plugin. Retry with native paths before attempting any isolation.
+                    val status = proc.exitFuture.get()
+                    if (!linuxBootFault && LinuxStartupFault.shouldFallback(EngineModeSelector.lastMode, status)) {
+                        if (shouldExitLoop()) break
+                        linuxBootFault = true
+                        lastLinuxFailure = LinuxStartupFault.reason
+                        Log.w(TAG, LinuxStartupFault.reason)
+                        BootTrace.fail(ctx, LinuxStartupFault.reason)
+                        continue
+                    }
+                    deterministicFailure = failureSignature(status)
                 } else {
                     // 健康检查超时：引擎没死是我们主动停的——很可能是慢启动，
                     // 绝不计入崩溃计数（m1.6.4 真机误伤教训）
@@ -1536,7 +1549,7 @@ class EngineSupervisor(private val ctx: Context) {
     private val lastExitStatus: Int?
         get() = process?.exitFuture?.takeIf { it.isDone }?.get()
 
-    private fun spawnEngine(bootId: String): EngineProcess {
+    private fun spawnEngine(bootId: String, linuxBootFault: Boolean): EngineProcess {
         publishWorkspaceScope(bootId, null)
         // spawn 内部逐项打点：boot step 只报「spawn 合计」，不细分就看不出
         // 236ms 花在哪（本轮压缩冷启时正是靠这些数才知道 su 只占 20ms、
@@ -1611,7 +1624,11 @@ class EngineSupervisor(private val ctx: Context) {
         //    Android 适配层始终最后应用（后应用者生效），不依赖这一层是否存在。
         // Resolve before writing mode-specific gate paths in the overlay.
         // Readiness failures still use NATIVE_FALLBACK and native gate scripts.
-        val engineMode = EngineModeSelector.resolve(ctx)
+        val engineMode = if (linuxBootFault && EngineModeSelector.isLinuxEnabled(ctx)) {
+            EngineModeSelector.recordNativeFallback(LinuxStartupFault.reason)
+        } else {
+            EngineModeSelector.resolve(ctx)
+        }
         sp("mode-resolve")
         val patchPaths = ArrayList<String>(3)
         runCatching { EngineConfig.ensureBundledSshPlugin(ctx)?.absolutePath }

@@ -2204,4 +2204,9 @@ Only the developer can read it. Not public, not indexed, deleted after 30 days.<
     <string name="display_size_compact" formatted="false">Compact · 90%</string>
     <string name="display_size_standard" formatted="false">Standard · 100%</string>
     <string name="display_size_relaxed" formatted="false">Relaxed · 110%</string>
+    <string name="runtime_patches">Export saved engine changes</string>
+    <string name="runtime_patches_sub">May include private code and version differences. Keep private and review manually. Changes are never applied automatically.</string>
+    <string name="runtime_patches_notice">Old engine files saved. Export them from Backup and restore.</string>
+    <string name="runtime_patches_saved">Engine changes exported.</string>
+    <string name="runtime_patches_failed">Could not export engine changes.</string>
 </resources>

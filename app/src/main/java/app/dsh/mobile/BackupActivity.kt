@@ -12,9 +12,23 @@ import app.dsh.mobile.engine.BackupSizeException
 import app.dsh.mobile.engine.ChatImportLayer
 import app.dsh.mobile.engine.ChatRecovery
 import app.dsh.mobile.engine.EngineConfig
+import app.dsh.mobile.engine.RuntimePatchArchive
 import app.dsh.mobile.engine.WorkspaceExportRequest
 import com.google.android.material.materialswitch.MaterialSwitch
 import java.util.concurrent.CompletableFuture
+
+/** Separate, explicit document export. Never put engine code in the normal data ZIP. */
+internal fun android.content.Context.exportRuntimePatches(uri: Uri) {
+    require(uri.scheme == "content")
+    try {
+        checkNotNull(contentResolver.openOutputStream(uri)).use { stream ->
+            RuntimePatchArchive.export(noBackupFilesDir, stream)
+        }
+    } catch (error: Exception) {
+        runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, uri) }
+        throw error
+    }
+}
 
 /** Only display bounded identifiers produced by backup validation, never a log row. */
 internal fun android.content.Context.backupDiagnostic(message: String?): String? {
@@ -174,6 +188,24 @@ class BackupActivity : ThemedActivity() {
                 .setType("application/zip")
             runCatching { startActivityForResult(pick, REQ_IMPORT) }.onFailure {
                 importSub?.text = getString(R.string.import_failed, it.message ?: it.javaClass.simpleName)
+            }
+        }
+
+        findViewById<LinearLayout>(R.id.rowRuntimePatches).apply {
+            if (RuntimePatchArchive.list(noBackupFilesDir).isNotEmpty()) {
+                visibility = android.view.View.VISIBLE
+                setOnClickListener {
+                    if (recovering || exporting || importing || pendingWorkspaces != null || workspacePicker.busy) {
+                        return@setOnClickListener
+                    }
+                    val pick = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("application/zip")
+                        .putExtra(Intent.EXTRA_TITLE, "dsh-engine-changes.zip")
+                    runCatching { startActivityForResult(pick, REQ_PATCHES) }.onFailure {
+                        Toast.makeText(this@BackupActivity, R.string.runtime_patches_failed, Toast.LENGTH_LONG).show()
+                    }
+                }
             }
         }
 
@@ -354,6 +386,20 @@ class BackupActivity : ThemedActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PATCHES) {
+            val uri = data?.data
+            if (resultCode != RESULT_OK || uri == null) return
+            exporting = true
+            Thread({
+                val success = runCatching { exportRuntimePatches(uri) }.isSuccess
+                runOnUiThread {
+                    exporting = false
+                    val message = if (success) R.string.runtime_patches_saved else R.string.runtime_patches_failed
+                    Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+                }
+            }, "runtime-patch-export").start()
+            return
+        }
         if (requestCode == REQ_IMPORT) {
             val uri = data?.data
             if (resultCode == RESULT_OK && uri != null) runImport(uri)
@@ -505,5 +551,6 @@ class BackupActivity : ThemedActivity() {
         const val PENDING_ALL_CHATS = "backup.pendingAllChats"
         const val REQ_EXPORT = 4204
         const val REQ_IMPORT = 4205
+        const val REQ_PATCHES = 4206
     }
 }

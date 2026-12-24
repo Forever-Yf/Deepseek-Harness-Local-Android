@@ -3386,6 +3386,7 @@ class LinuxActivity : ThemedActivity() {
         }
 
         val ready = runCatching { launcher.readiness() }.getOrNull()
+        val readinessRow = items.size
         items += when (ready) {
             is LinuxEngineLauncher.Readiness.Ready -> ReportDialog.Item(
                 ok, getString(R.string.linux_workbench_diag_readiness), getString(R.string.linux_workbench_diag_ready),
@@ -3405,28 +3406,49 @@ class LinuxActivity : ThemedActivity() {
         // runner 每次调用都 SIGSEGV(rc=139) —— 用户被一条**没有验证过**的 OK
         // 结论指向错误的排查方向（去查 apk 镜像、去查 rootfs），实际是 loader 崩。
         //
-        // 判据换成「在这个 rootfs 里真的能跑一条命令」：起一次容器跑
-        // `/bin/busybox echo`，退出码非 0 就如实贴出原始输出（含 rc 与 stderr），
-        // 让「Runner: OK」变成有证据的结论。
-        //
-        // 成本：一次容器 fork（实测 200~300ms），只在用户主动点「诊断」时发生，
-        // 不进冷启路径。
+        // Probe the selected image. Ubuntu has /bin/sh but no BusyBox.
         if (st.state == LinuxEnvironmentManager.State.READY) {
             val self = runCatching {
-                LinuxContainerRunner.get(this).run(
-                    guestPath = "/bin/busybox",
-                    args = listOf("echo", "runner-ok"),
-                    timeoutMs = 20_000L,
-                    skipReady = true,
-                )
+                if (option.pkgManager == LinuxRootfsCatalog.PackageManager.APK) {
+                    LinuxContainerRunner.get(this).run(
+                        guestPath = "/bin/busybox",
+                        args = listOf("echo", "runner-ok"),
+                        timeoutMs = 20_000L,
+                        skipReady = true,
+                        option = option,
+                    )
+                } else {
+                    LinuxContainerRunner.get(this).run(
+                        guestPath = "/bin/sh",
+                        args = listOf("-c", "echo runner-ok"),
+                        timeoutMs = 20_000L,
+                        skipReady = true,
+                        option = option,
+                    )
+                }
             }.getOrNull()
+            val passed = self != null && self.ok && self.stdout.lineSequence().any { it.trim() == "runner-ok" }
+            if (!passed) {
+                val detail = if (self == null) getString(R.string.linux_diag_unreadable)
+                    else "rc=" + self.exitCode + (if (self.exitCode == 139) " (SIGSEGV)" else "") +
+                        (if (self.timedOut) " (timeout)" else "")
+                val severity = if (self == null) warn else bad
+                if (runnerFile != null && EngineConfig.isFixedBaseLinuxRunner(runnerFile)) {
+                    items[0] = ReportDialog.Item(severity, getString(R.string.linux_status_runner), detail)
+                }
+                if (ready is LinuxEngineLauncher.Readiness.Ready) {
+                    items[readinessRow] = ReportDialog.Item(
+                        severity, getString(R.string.linux_workbench_diag_readiness), detail,
+                    )
+                }
+            }
             items += when {
                 self == null -> ReportDialog.Item(
                     warn,
                     getString(R.string.linux_workbench_diag_runner_selftest),
                     getString(R.string.linux_diag_unreadable),
                 )
-                self.ok && self.combined().contains("runner-ok") -> ReportDialog.Item(
+                passed -> ReportDialog.Item(
                     ok,
                     getString(R.string.linux_workbench_diag_runner_selftest),
                     self.combined() + " (" + self.durationMs + " ms)",

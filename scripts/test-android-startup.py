@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import re
 import subprocess as sp
 import sys
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -285,6 +286,41 @@ def verify_workspace_upgrade(before, after):
     print("PASS workspace upgrade to v3, retained directories and membership", len(order), flush=True)
 
 
+PATCH_DATA = f"/data/user/0/{PACKAGE}"
+PATCH_PATH = "engine/lib/node_modules/ci-local-patch-599.txt"
+PATCH_TEXT = "example-local-engine-change"
+
+
+def seed_engine_patch():
+    """Only use the synthetic account in the signed 599 upgrade emulator job."""
+    assert os.environ.get("GITHUB_ACTIONS") == "true" and adb("get-serialno").startswith("emulator-")
+    assert adb("shell", "id", "-u") == "0"
+    assert "versionCode=599 " in adb("shell", "dumpsys", "package", PACKAGE)
+    path = f"{PATCH_DATA}/files/{PATCH_PATH}"
+    adb("shell", f"test ! -e {path} && echo {PATCH_TEXT} > {path} && chmod 644 {path}")
+    assert adb("shell", "cat", path) == PATCH_TEXT
+
+
+def verify_engine_patch(version):
+    """Check the archive after the replacement runtime has passed its health check."""
+    root = f"{PATCH_DATA}/files/engine"
+    assert adb("shell", f"test -f {root}/.runtime-fingerprints-v1.gz && "
+               f"test ! -e {PATCH_DATA}/files/{PATCH_PATH} && echo clean") == "clean"
+    directory = f"{PATCH_DATA}/no_backup/runtime-patches"
+    files = adb("shell", "ls", "-1", directory).splitlines()
+    archives = [f for f in files if re.fullmatch(r"dsh-engine-[A-Za-z0-9_-]{43}\.zip", f)]
+    assert len(archives) == 1, "expected one saved set of engine edits"
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "changes.zip"
+        adb("pull", f"{directory}/{archives[0]}", path)
+        with zipfile.ZipFile(path) as saved:
+            assert saved.read(PATCH_PATH) == (PATCH_TEXT + "\n").encode()
+            manifest = json.loads(saved.read("manifest.json"))
+            assert manifest["comparedTo"] == "incoming" and manifest["target"] == version
+            assert all(name == "manifest.json" or name.startswith("engine/") for name in saved.namelist())
+    print("PASS preserved a 599 local engine edit without activating it", flush=True)
+
+
 def main():
     assert adb("shell", "getprop", "ro.kernel.qemu") == "1", "requires the CI emulator"
     candidate = sys.argv[1]
@@ -295,8 +331,10 @@ def main():
     adb("shell", "appops", "set", PACKAGE, "MANAGE_EXTERNAL_STORAGE", "allow")
     adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS", check=False)
     original = None
+    verify_patch = os.environ.get("VERIFY_ENGINE_PATCH") == "1"
+    assert not verify_patch or previous, "engine patch test requires the signed 599 APK"
     if previous:
-        from597 = os.environ.get("VERIFY_WORKSPACE_04") == "from597"
+        from597 = os.environ.get("VERIFY_WORKSPACE_04") == "from597" or verify_patch
         launch((), first=True, legacy=not from597)
         for _ in range(30):
             if adb("shell", f"test -d '{workspace}' && echo ready", check=False) == "ready":
@@ -312,6 +350,8 @@ def main():
             original = registry_snapshot(3 if from597 else 2)
         adb("shell", "am", "force-stop", PACKAGE)
         adb("shell", f"echo preserved > {marker}")
+        if verify_patch:
+            seed_engine_patch()
         adb("install", "-r", candidate)
         with zipfile.ZipFile(candidate) as apk:
             manifest = json.loads(apk.read("assets/runtime/MANIFEST.json"))
@@ -344,6 +384,8 @@ def main():
                             raise AssertionError("default workspace not found")
                         if original:
                             verify_workspace_upgrade(original, registry_snapshot(3))
+                        if verify_patch:
+                            verify_engine_patch(version)
                         verify_native_chat()
                     if previous and i == 1:
                         assert adb("shell", f"cat {marker}") == "preserved"

@@ -2205,4 +2205,9 @@ Nur der Entwickler kann ihn lesen. Nicht öffentlich, nicht indexiert, nach 30 T
     <string name="ob_wait_title_starting">Vorbereitung</string>
     <string name="ob_wizard_done">Fertig</string>
     <string name="self_check_incomplete">Einige Prüfungen konnten nicht abgeschlossen werden</string>
+    <string name="runtime_patches">Gespeicherte Engine-Änderungen exportieren</string>
+    <string name="runtime_patches_sub">Kann privaten Code und Versionsunterschiede enthalten. Vertraulich behandeln und manuell prüfen. Keine automatische Anwendung.</string>
+    <string name="runtime_patches_notice">Alte Engine-Dateien gespeichert. Export über Sichern und Wiederherstellen.</string>
+    <string name="runtime_patches_saved">Engine-Änderungen exportiert.</string>
+    <string name="runtime_patches_failed">Export der Engine-Änderungen fehlgeschlagen.</string>
 </resources>

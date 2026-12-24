@@ -1003,7 +1003,7 @@ class RuntimeInstaller(private val ctx: Context) {
                 }
             }
 
-            unzip(
+            val fingerprints = unzip(
                 assetZip,
                 staging,
                 onProgress = { p -> onProgress(if (bundled) p else 0.45f + p * 0.55f) },
@@ -1015,6 +1015,10 @@ class RuntimeInstaller(private val ctx: Context) {
             }
 
             root.mkdirs()
+            val savedPatches = RuntimePatchArchive.prepare(
+                root, staging, ctx.noBackupFilesDir, readInstalled()?.version ?: "unknown",
+                info.version, fingerprints,
+            )
             val entries = staging.listFiles()?.toList().orEmpty()
             check(entries.isNotEmpty()) { "staging is empty" }
 
@@ -1073,6 +1077,13 @@ class RuntimeInstaller(private val ctx: Context) {
             writeSwapLog(pendingLog.copy(phase = PHASE_COMMITTED))
             debugAbortAt("after_commit")
             writeStamp(info, bundled)
+            if (savedPatches != null) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    android.widget.Toast.makeText(
+                        ctx.applicationContext, R.string.runtime_patches_notice, android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
             staging.deleteRecursively()
             deleteSwapLog()
             if (oldNames.isNotEmpty()) {
@@ -1114,7 +1125,9 @@ class RuntimeInstaller(private val ctx: Context) {
         target: File,
         onProgress: (Float) -> Unit,
         onDetail: (BootTrace.Install) -> Unit = {},
-    ) {
+    ): Map<String, String> {
+        val fingerprints = hashMapOf<String, String>()
+        val digest = MessageDigest.getInstance("SHA-256")
         // 预扫 central directory 拿总未压缩字节（ZipInputStream 流式读时 size 可能为 -1，
         // ZipFile 走 central directory 是精确的）→ 真实确定性进度而非假转圈
         var total = 0L
@@ -1176,7 +1189,8 @@ class RuntimeInstaller(private val ctx: Context) {
                     publishDetail()
                 } else {
                     out.parentFile?.mkdirs()
-                    out.outputStream().use { done += zis.copyTo(it) }
+                    out.outputStream().use { done += zis.copyTo(java.security.DigestOutputStream(it, digest)) }
+                    fingerprints[entry.name] = RuntimePatchArchive.fingerprint(digest)
                     doneFiles++
                     if (total > 0) onProgress((done.toDouble() / total).toFloat().coerceIn(0f, 1f))
                     publishDetail()
@@ -1187,9 +1201,11 @@ class RuntimeInstaller(private val ctx: Context) {
         // 阶段 2：本体已全部落地，建硬链接（失败自动回退复制）
         linkTargets.forEach { (alias, linkTo) ->
             materialiseLink(target, linkTo, File(target, alias).canonicalFile)
+            fingerprints[linkTo]?.let { fingerprints[alias] = it }
         }
         // 收尾强制发一次：进度条要落到 100%、文件数要落到 N/N
         publishDetail(force = true)
+        return fingerprints
     }
 
     /** 别名条目表：条目 comment 形如 `LINK:lib/libicu.so.78.3` → 该条目只需建硬链接 */

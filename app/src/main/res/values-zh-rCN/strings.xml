@@ -2207,4 +2207,9 @@
     <string name="display_size_compact" formatted="false">紧凑 · 90%</string>
     <string name="display_size_standard" formatted="false">标准 · 100%</string>
     <string name="display_size_relaxed" formatted="false">宽松 · 110%</string>
+    <string name="runtime_patches">导出引擎差异备份</string>
+    <string name="runtime_patches_sub">可能包含私有代码和版本间差异，请妥善保管。需手动核对，不会自动应用。</string>
+    <string name="runtime_patches_notice">已保存旧引擎差异，可在「备份与恢复」中导出。</string>
+    <string name="runtime_patches_saved">已导出引擎差异备份。</string>
+    <string name="runtime_patches_failed">引擎差异备份导出失败。</string>
 </resources>

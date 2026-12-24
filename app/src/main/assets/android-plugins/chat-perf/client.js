@@ -234,21 +234,64 @@ window.__ModuleLoader__.load({
         else row.append(card);
         row.setAttribute("data-dsh-receipt", "");
       }
-      document.querySelectorAll(selector).forEach(update);
+      // #26: opening a long session can mount thousands of Bash rows at once.
+      // Don't walk every React tree and parse every result before first paint.
+      // Once a tool nears the viewport, keep processing its updates immediately:
+      // the receipt itself hides the original button, so it cannot re-intersect.
+      const pending = new WeakSet();
+      const seen = new WeakSet();
+      let stopped = false;
+      const near = typeof window.IntersectionObserver === "function"
+        ? new window.IntersectionObserver(entries => {
+            if (stopped) return;
+            for (const { target, isIntersecting } of entries) {
+              if (!isIntersecting || !pending.delete(target)) continue;
+              near.unobserve(target);
+              if (!target.isConnected) continue;
+              seen.add(target);
+              update(target);
+            }
+          }, { rootMargin: "800px 0px" })
+        : null;
+
+      function enqueue(source) {
+        if (source.isConnected === false) return;
+        if (!near || seen.has(source) || !source.matches(selector)) {
+          if (pending.delete(source)) near.unobserve(source);
+          update(source);
+        } else if (!pending.has(source)) {
+          pending.add(source);
+          near.observe(source);
+        }
+      }
+
+      function release(source) {
+        if (pending.delete(source)) near.unobserve(source);
+      }
+
+      document.querySelectorAll(selector).forEach(enqueue);
       const observer = new MutationObserver(records => {
         const rows = new Set();
         for (const record of records) {
-          if (record.type === "attributes" && record.target.matches(selector + ", [data-dsh-receipt]")) rows.add(record.target);
+          if (record.type === "attributes" && (pending.has(record.target) ||
+              record.target.matches(selector + ", [data-dsh-receipt]"))) rows.add(record.target);
+          if (near) for (const el of record.removedNodes) {
+            if (el.nodeType !== 1 || el.isConnected) continue;
+            release(el);
+            el.querySelectorAll(selector).forEach(release);
+          }
           for (const el of record.addedNodes) {
             if (el.nodeType !== 1 || el.classList.contains("dsh-receipt")) continue;
             if (el.matches(selector)) rows.add(el);
             el.querySelectorAll(selector).forEach(row => rows.add(row));
           }
         }
-        rows.forEach(update);
+        rows.forEach(enqueue);
       });
       observer.observe(document.documentElement, { childList: true, subtree: true, attributeFilter: ["data-state", "data-tool"] });
       return function () {
+        stopped = true;
+        near?.disconnect();
         observer.disconnect();
         document.querySelectorAll("[data-dsh-receipt]").forEach(row => {
           row.querySelector(":scope > .dsh-receipt")?.remove();

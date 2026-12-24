@@ -308,6 +308,12 @@ jobs:
           fi
           if [[ "$engine" == 0.3.* || "$engine" == 0.4.* ]]; then
             node scripts/verify-engine-android.mjs runtime-check "$engine"
+            if [[ "$engine" == 0.4.* ]]; then
+              DSH_NODE_MODULES="$PWD/runtime-check/lib/node_modules" node --no-global-search-paths --test \
+                docs/reports/2026-11-17-conversation-parity-plugin-test/android-workspace-perf.test.mjs
+              node --no-global-search-paths scripts/test-android-chat.mjs runtime-check
+              node --no-global-search-paths scripts/test-linux-sharp.cjs runtime-check "${{ matrix.abi }}"
+            fi
           fi
 
       - uses: actions/upload-artifact@v4
@@ -323,6 +329,39 @@ jobs:
           name: runtime-meta-${{ matrix.abi }}
           path: runtime-meta.json
           retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # Exercise the Node addon on the guest CPU, with networking off during upload.
+  alpine-images:
+    needs: fetch-runtime
+    if: github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-600'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            runner: ubuntu-24.04-arm
+          - abi: x86_64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-${{ matrix.abi }}
+      - name: Upload PNG, JPEG and WebP using the bundled DSH attachment store
+        run: |
+          unzip -q runtime.zip -d runtime-check
+          docker pull node:24-alpine || docker pull node:24-alpine
+          docker run --rm --network none -v "$PWD/runtime-check:/runtime:ro" \
+            -v "$PWD/scripts:/check:ro" node:24-alpine \
+            node --no-global-search-paths /check/test-linux-sharp.cjs /runtime "${{ matrix.abi }}" --upload
 
   # ---------------------------------------------------------------------------
   # JVM 行为断言（2026-11-12 接入）
@@ -1084,7 +1123,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        install: ${{ fromJSON(github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-599' && '["fresh","upgrade","from597","from598"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-598' && '["fresh","upgrade","from597"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/rc6-build580' && '["fresh","upgrade","rc6"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/integrate/')) && '["fresh","upgrade"]' || '["fresh"]') }}
+        install: ${{ fromJSON(github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-600' && '["fresh","upgrade","from597","from598","from599"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-599' && '["fresh","upgrade","from597","from598"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-598' && '["fresh","upgrade","from597"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/rc6-build580' && '["fresh","upgrade","rc6"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/integrate/')) && '["fresh","upgrade"]' || '["fresh"]') }}
     timeout-minutes: 21
     permissions:
       contents: read
@@ -1147,6 +1186,22 @@ jobs:
           "$tools/aapt" dump badging previous.apk > previous-info.txt
           grep -F "package: name='app.dsh.mobile' versionCode='598'" previous-info.txt
           # 597 and 598 both have v3 workspace registries.
+          echo "VERIFY_WORKSPACE_04=from597" >> "$GITHUB_ENV"
+      - name: Verify the signed build 599 on the 0.4 integration branch
+        if: matrix.install == 'from599'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17753536432/zip" >previous.zip
+          echo '38d64b26d0eb8e41576f653c36bae54149576a4ed5d0fc84fe72e5b03c40eeb4  previous.zip' | sha256sum -c -
+          unzip -p previous.zip '*-release.apk' >previous.apk
+          tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
+          "$tools/apksigner" verify --print-certs previous.apk >previous-cert.txt
+          grep -F 'certificate SHA-256 digest: 0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443' previous-cert.txt
+          "$tools/aapt" dump badging previous.apk > previous-info.txt
+          grep -F "package: name='app.dsh.mobile' versionCode='599'" previous-info.txt
+          echo "VERIFY_ENGINE_PATCH=1" >> "$GITHUB_ENV"
           echo "VERIFY_WORKSPACE_04=from597" >> "$GITHUB_ENV"
       - name: Verify the signed rc.6 build 579 emulator artifact
         if: matrix.install == 'rc6'

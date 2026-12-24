@@ -2149,4 +2149,9 @@
     <string name="ob_wait_title_starting">กำลังเตรียมพร้อม</string>
     <string name="ob_wizard_done">เสร็จสิ้น</string>
     <string name="self_check_incomplete">ตรวจสอบบางรายการไม่สำเร็จ</string>
+    <string name="runtime_patches">ส่งออกการเปลี่ยนแปลงของเอนจิน</string>
+    <string name="runtime_patches_sub">อาจมีโค้ดส่วนตัวและความแตกต่างระหว่างเวอร์ชัน โปรดเก็บไว้ในที่ปลอดภัยและตรวจสอบเอง ระบบจะไม่นำไปใช้โดยอัตโนมัติ</string>
+    <string name="runtime_patches_notice">บันทึกไฟล์เอนจินเดิมแล้ว ส่งออกได้ในเมนูสำรองและกู้คืนข้อมูล</string>
+    <string name="runtime_patches_saved">ส่งออกการเปลี่ยนแปลงของเอนจินแล้ว</string>
+    <string name="runtime_patches_failed">ส่งออกการเปลี่ยนแปลงของเอนจินไม่สำเร็จ</string>
 </resources>

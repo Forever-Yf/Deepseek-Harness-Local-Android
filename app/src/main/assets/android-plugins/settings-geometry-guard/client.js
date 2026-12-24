@@ -227,6 +227,9 @@ window.__ModuleLoader__.load({
     function install() {
       var observer = null;
       var timers = [];
+      var scheduled = false;
+      var disposed = false;
+      var dialogs = SETTINGS + ", [" + STATS_DIALOG + "]";
 
       function clearTimers() {
         for (var i = 0; i < timers.length; i += 1) window.clearTimeout(timers[i]);
@@ -235,13 +238,33 @@ window.__ModuleLoader__.load({
 
       /** 一拍内跑两次：rAF 紧跟布局，RECHECK_MS 之后紧跟 mobile-layout 的打标。 */
       function schedule() {
-        requestFrame(function () { guardOnce(); });
+        if (scheduled || disposed) return;
+        scheduled = true;
+        requestFrame(function () {
+          scheduled = false;
+          if (!disposed) guardOnce();
+        });
         clearTimers();
         timers.push(window.setTimeout(function () { guardOnce(); }, RECHECK_MS));
       }
 
       try {
-        observer = new MutationObserver(function () { schedule(); });
+        // Streaming chat updates must not trigger two document-wide queries
+        // and a second measurement 160 ms later on every mutation.
+        observer = new MutationObserver(function (records) {
+          for (var record of records) {
+            if (record.type === "attributes" || record.target.closest(dialogs)) {
+              schedule();
+              return;
+            }
+            for (var node of record.addedNodes) {
+              if (node.nodeType === 1 && (node.matches(dialogs) || node.querySelector(dialogs))) {
+                schedule();
+                return;
+              }
+            }
+          }
+        });
         observer.observe(document.body, {
           childList: true,
           subtree: true,
@@ -258,6 +281,7 @@ window.__ModuleLoader__.load({
       guardOnce();
 
       return function dispose() {
+        disposed = true;
         clearTimers();
         try { window.removeEventListener("resize", schedule); } catch (e) { /* noop */ }
         if (observer) observer.disconnect();

@@ -142,42 +142,38 @@ if idx and os.path.isfile(idx):
     print("\n=== 动态验证：用引擎自己的 applyEntryPatches 跑真实 patch ===")
     script = r"""
 const { pathToFileURL } = await import('node:url');
-const mod = await import(pathToFileURL(process.argv[2]).href);
+const mod = await import(pathToFileURL(process.argv[1]).href);
 const apply = mod.applyEntryPatches;
 const base = [
   { id: 'directory-picker', name: '@deepseek-ai/dsh-host-directory-picker-auto' },
-  { id: 'workspace', name: '@deepseek-ai/dsh-workspace' },
+  { id: 'ui-directory-picker-browse', name: '@deepseek-ai/dsh-client-ui-directory-picker-browse' },
 ];
-const patch = [
-  { id: 'directory-picker', disabled: true },
-  { insert: [{ id: 'android-directory-picker',
-               name: '@deepseek-ai/dsh-host-directory-picker-browse',
-               disabled: false }] },
-];
+const { readFileSync } = await import('node:fs');
+const patch = mod.parseEntryYaml(readFileSync(0, 'utf8'));
 const warns = [];
-const out = apply(base, patch, (m, ...a) => warns.push(String(m)));
+const result = apply(base, patch, (m, ...a) => warns.push(String(m)));
+// 0.4 returns both the patched data and an ownership index.
+const out = Array.isArray(result) ? result : result.data;
 console.log(JSON.stringify({ out, warns }));
 """
-    tmp = os.path.join(ROOT, "scripts", "probes", "_patch_dyn.mjs")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(script)
-    try:
-        node = os.environ.get("NODE_BIN", "node")
-        res = subprocess.run([node, tmp, idx], capture_output=True, text=True, timeout=60)
-        if res.returncode != 0:
-            print("  (动态验证跳过：node 执行失败)")
-            print("   ", res.stderr.strip().splitlines()[-1] if res.stderr.strip() else "")
-        else:
-            data = json.loads(res.stdout.strip().splitlines()[-1])
-            out, warns = data["out"], data["warns"]
-            auto = next((e for e in out if e["id"] == "directory-picker"), None)
-            browse = next((e for e in out if e["id"] == "android-directory-picker"), None)
-            check("无 patch 警告", not warns, str(warns))
-            check("auto 行被禁用", auto is not None and auto.get("disabled") is True, str(auto))
-            check("browse 行被加入且启用",
-                  browse is not None and browse.get("disabled") is False, str(browse))
-    finally:
-        os.remove(tmp)
+    # Read the actual Android overlay so omissions and duplicate mounts fail here.
+    overlay = body[body.index("- id: directory-picker\n"):body.index("- id: session-persistence-jsonl\n")]
+    node = os.environ.get("NODE_BIN", "node")
+    res = subprocess.run([node, "--input-type=module", "-e", script, idx], input=overlay,
+                         capture_output=True, text=True, timeout=60)
+    check("动态验证程序执行成功", res.returncode == 0, res.stderr.strip())
+    if res.returncode == 0:
+        data = json.loads(res.stdout.strip().splitlines()[-1])
+        out, warns = data["out"], data["warns"]
+        rows = {e["id"]: e for e in out}
+        active = [e for e in out if not e.get("disabled")]
+        check("无 patch 警告", not warns, str(warns))
+        check("auto 行被禁用", rows.get("directory-picker", {}).get("disabled") is True)
+        for key, pkg in [
+            ("android-directory-picker", "@deepseek-ai/dsh-host-directory-picker-browse"),
+            ("android-directory-picker-surface", "@deepseek-ai/dsh-client-ui-directory-picker-browse"),
+        ]:
+            check(key + " 仅启用一次", [e["id"] for e in active if e["name"] == pkg] == [key], str(active))
 else:
     print("\n(未提供引擎路径，跳过动态验证)")
 
