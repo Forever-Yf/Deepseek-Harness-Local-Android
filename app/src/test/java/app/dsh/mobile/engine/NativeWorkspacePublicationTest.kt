@@ -187,7 +187,11 @@ class NativeWorkspacePublicationTest {
     @Test fun bothActualSpawnBranchesPublishTheirCapturedLaunchDomain() {
         val source = java.io.File(System.getProperty("workspace.supervisor.source")
             ?: "src/main/java/app/dsh/mobile/engine/EngineSupervisor.kt").readText()
-        val spawn = source.substringAfter("private fun spawnEngine(bootId: String)")
+        // Match the declaration independently of extra startup options. A missing or
+        // ambiguous declaration must fail here instead of inspecting the entire class.
+        val declaration = Regex("""(?m)^\s*private fun spawnEngine\(\s*bootId: String\b[^)]*\)\s*:\s*EngineProcess\s*\{""")
+            .findAll(source).single()
+        val spawn = source.substring(declaration.range.last + 1)
         assertFalse("a stale spawn must not clear a newer scope outside the ownership guard",
             spawn.contains("launchedWorkspaceScope = null"))
         assertTrue("spawn-start invalidation must use the same ownership guard",
