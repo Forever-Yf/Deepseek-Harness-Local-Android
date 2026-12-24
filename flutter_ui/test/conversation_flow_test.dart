@@ -78,6 +78,38 @@ void main() {
     },
   );
 
+  testWidgets('the oldest visible page can request more and return to the tail', (
+    tester,
+  ) async {
+    var loaded = false;
+    var requests = 0;
+    await tester.pumpWidget(_app(StatefulBuilder(
+      builder: (context, rebuild) => ConversationFlow(
+        conversationIdentity: 'remote-history',
+        historyPageSize: 2,
+        messages: [
+          for (var i = loaded ? 0 : 2; i < 4; i++)
+            ChatMessage(id: 'm$i', role: ChatRole.assistant, text: 'Entry $i'),
+        ],
+        loadOlder: loaded ? null : () async {
+          requests++;
+          rebuild(() => loaded = true);
+        },
+      ),
+    )));
+    final older = find.byKey(const ValueKey('history-older'));
+    await tester.tap(older);
+    await tester.pumpAndSettle();
+    expect(requests, 1);
+    expect(find.text('Entry 0'), findsOneWidget);
+    expect(older, findsNothing);
+    await tester.tap(find.byKey(const ValueKey('history-newer')));
+    await tester.pumpAndSettle();
+    expect(find.text('Entry 3'), findsOneWidget);
+    expect(requests, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('a turn that changed files closes with its change line', (
     tester,
   ) async {

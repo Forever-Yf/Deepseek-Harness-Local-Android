@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dsh_native_chat/src/model/chat_model.dart';
+import 'package:dsh_native_chat/src/model/composer_model.dart';
 import 'package:dsh_native_chat/src/state/chat_controller.dart';
 import 'package:dsh_native_chat/src/state/chat_reducer.dart';
 import 'package:dsh_native_chat/src/transport/dsh_session_projection.dart';
@@ -62,6 +64,7 @@ const _rewound = RewindOutcome(
 class _Harness {
   _Harness({
     StaticConversationActions? backend,
+    HistoricalPromptTransport? promptSource,
     String draft = '',
     this.onNotice,
   }) : backend = backend ?? StaticConversationActions(),
@@ -70,7 +73,14 @@ class _Harness {
     actions = MessageActions(
       backend: this.backend,
       draft: this.draft,
-      onOpenFork: (sessionId, prompt, {String draft = ''}) async {
+      promptSource: promptSource,
+      onOpenFork: (
+        sessionId,
+        prompt, {
+        String draft = '',
+        List<PromptAttachment> attachments = const [],
+      }) async {
+        forwarded.addAll(attachments);
         opened.add((sessionId: sessionId, prompt: prompt, draft: draft));
         return openSucceeds;
       },
@@ -79,6 +89,7 @@ class _Harness {
     );
   }
 
+  final forwarded = <PromptAttachment>[];
   final StaticConversationActions backend;
   final ComposerDraft draft;
   final void Function(String text)? onNotice;
@@ -87,6 +98,20 @@ class _Harness {
   /// Whether the shell manages to switch to the fork.
   bool openSucceeds = true;
   late final MessageActions actions;
+}
+
+class _History implements HistoricalPromptTransport {
+  bool available = true;
+  @override
+  Future<HistoricalPrompt> readHistoricalPrompt(int seq) async {
+    if (!available) throw const DshRpcException('file/missing', 'missing image');
+    return (
+      text: 'describe',
+      attachments: [
+        PromptAttachment(id: 'img-$seq', name: 'chart.png', bytes: Uint8List(8)),
+      ],
+    );
+  }
 }
 
 /// A backend whose rewind only completes when the test lets it.
@@ -199,7 +224,12 @@ void main() {
             controller: controller,
             actions: backend,
             draft: draft,
-            onOpenForkSession: (id, prompt, {String draft = ''}) async {
+            onOpenForkSession: (
+              id,
+              prompt, {
+              String draft = '',
+              List<PromptAttachment> attachments = const [],
+            }) async {
               opened.add((id, prompt));
               return true;
             },
@@ -633,13 +663,58 @@ void main() {
     await harness.actions.refresh();
     await harness.actions.regenerate(
       _answer('a2', '第二轮的答案', seq: 8, messageId: 'm2'),
-      '第二个问题',
+      _user('u2', '第二个问题', seq: 5),
+      includeFiles: true,
+      replaceDraft: true,
     );
     final call = harness.backend.rewinds.single;
     expect(call.seq, 5, reason: 'the rewind starts at the answer turn');
     expect(call.includeFiles, isTrue);
     expect(harness.opened.single.prompt, '第二个问题');
     expect(harness.opened.single.sessionId, 'fork-2');
+  });
+
+  test('regenerate honors text-only rewind and keeps the draft unsent', () async {
+    final harness = _Harness(
+      draft: 'private draft',
+      backend: StaticConversationActions(
+        changes: [_turn(1, 5, 2)],
+        rewindResult: _rewound,
+      ),
+    );
+    await harness.actions.regenerate(
+      _answer('a2', 'answer', seq: 8, messageId: 'm2'),
+      _user('u2', 'original', seq: 5),
+      includeFiles: false,
+      replaceDraft: false,
+    );
+    expect(harness.backend.rewinds.single.includeFiles, isFalse);
+    expect(harness.opened.single.prompt, 'original');
+    expect(harness.opened.single.draft, 'private draft');
+    expect(harness.draft.text, 'private draft');
+  });
+
+  test('regeneration resolves the image before any rewind and passes its bytes', () async {
+    final history = _History()..available = false;
+    final harness = _Harness(
+      promptSource: history,
+      backend: StaticConversationActions(changes: [_turn(1, 5, 2)]),
+    );
+    Future<void> retry() => harness.actions.regenerate(
+      _answer('a2', 'answer', seq: 8, messageId: 'm2'),
+      _user('u2', '附件：chart.png\ndescribe', seq: 5),
+      includeFiles: true,
+      replaceDraft: false,
+    );
+    await retry();
+    expect(harness.backend.rewinds, isEmpty);
+    expect(harness.opened, isEmpty);
+    history.available = true;
+    await retry();
+    expect(harness.backend.rewinds.single.seq, 5);
+    expect(harness.opened.single.prompt, 'describe');
+    expect(harness.forwarded.single.id, 'img-5');
+    expect(harness.forwarded.single.bytes, hasLength(8));
   });
 
   testWidgets('a turn finished after the page opened still has its file plan', (
@@ -734,7 +809,9 @@ void main() {
     );
     await harness.actions.regenerate(
       _answer('a1', '第一轮的答案', seq: 4, messageId: 'm1'),
-      '第一个问题',
+      _user('u1', '第一个问题', seq: 1),
+      includeFiles: false,
+      replaceDraft: true,
     );
     expect(notices.single.startsWith('!'), isTrue);
     expect(harness.backend.rewinds, isEmpty);
@@ -1125,7 +1202,12 @@ void main() {
         home: ChatShell(
           controller: controller,
           actions: StaticConversationActions(),
-          onOpenForkSession: (id, prompt, {String draft = ''}) async => true,
+          onOpenForkSession: (
+            id,
+            prompt, {
+            String draft = '',
+            List<PromptAttachment> attachments = const [],
+          }) async => true,
         ),
       ),
     );

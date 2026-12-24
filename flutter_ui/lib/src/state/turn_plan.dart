@@ -81,7 +81,9 @@ String describeChanges(TurnPlan plan) {
   if (!plan.hasSnapshot) {
     return '这一段没有文件快照，只能撤回对话文本';
   }
-  if (!plan.canRestoreFiles) return '这一段没有改动文件，只撤回对话文本';
+  if (!plan.canRestoreFiles) {
+    return '没有可自动回滚的文件，只撤回对话文本。终端改动、附加目录和旧快照请手动核对。';
+  }
   final base = '将回滚 ' + plan.files.toString() + ' 个文件的改动';
   return plan.incomplete ? base + '（其中有文件没留下快照，可能恢复不全）' : base;
 }

@@ -16,6 +16,7 @@ import app.dsh.mobile.engine.LinuxRootfsCatalog
 import app.dsh.mobile.engine.NativePluginCheck
 import app.dsh.mobile.engine.PluginCenter
 import app.dsh.mobile.engine.PluginKillSwitch
+import app.dsh.mobile.engine.ProfilePluginProvisioner
 import app.dsh.mobile.engine.PluginMarket
 import app.dsh.mobile.engine.Privilege
 import app.dsh.mobile.engine.VersionPresence
@@ -123,6 +124,7 @@ class NativeStoreSettings(activity: NativeChatActivity) {
         }
         val specs = PluginCenter.installedSpecs(ctx)
         val actual = PluginCenter.installedVersions(ctx)
+        val engine = ProfilePluginProvisioner.engineVersion(ctx)
         val locale = LocaleHelper.wrap(ctx)
         val chinese = LocaleHelper.get(ctx) == "zh"
         val recovery = PluginKillSwitch.status(ctx)
@@ -163,6 +165,7 @@ class NativeStoreSettings(activity: NativeChatActivity) {
                 mapOf("id" to id, "label" to label)
             },
             "items" to PluginMarket.sort(items, sort).map { item ->
+                val incompatible = ProfilePluginProvisioner.incompatible(item.pkg, item.installedVer ?: item.version, engine)
                 val protected = item.builtin || isAppBundled(specs[item.pkg])
                 val direct = specs[item.pkg]?.let(PluginCenter::isLocalOrDirectSpec) == true
                 val canToggle = item.isInstalled && recovery.active && item.pkg in recovery.disabled
@@ -181,6 +184,7 @@ class NativeStoreSettings(activity: NativeChatActivity) {
                     "installed" to (item.isInstalled || protected),
                     "installedVersion" to item.installedVer,
                     "status" to when {
+                        incompatible -> locale.getString(R.string.plugin_dsh_incompatible, engine)
                         protected -> locale.getString(R.string.plugin_installed)
                         canToggle && item.pkg !in recovery.allow ->
                             locale.getString(R.string.plugin_kill_disable_one_toast, item.name)
@@ -188,8 +192,9 @@ class NativeStoreSettings(activity: NativeChatActivity) {
                     },
                     "actions" to buildList {
                         if (!protected) {
-                            if (!item.isInstalled) add("install")
-                            else {
+                            if (!item.isInstalled) {
+                                if (!incompatible) add("install")
+                            } else {
                                 if (item.hasUpdate && !direct && exactVersion.matches(item.version)) add("update")
                                 add("remove")
                             }

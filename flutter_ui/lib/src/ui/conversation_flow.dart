@@ -47,6 +47,7 @@ class ConversationFlow extends StatefulWidget {
     this.padding,
     this.edgeBlurInsets,
     this.historyPageSize,
+    this.loadOlder,
     this.pendingApproval,
     this.searchRequest,
   });
@@ -59,6 +60,7 @@ class ConversationFlow extends StatefulWidget {
   final bool hideDockContent;
   final Key listKey;
   final int? historyPageSize;
+  final Future<void> Function()? loadOlder;
 
   /// A newly pending approval opens the live end of this conversation.
   final (int, String)? pendingApproval;
@@ -332,7 +334,40 @@ class _ConversationFlowState extends State<ConversationFlow> {
     if (mounted && navigation == _navigation) setState(() => _seeking = false);
   }
 
-  void _visitPage(int page) {
+  bool _loadingOlder = false;
+
+  Future<void> _loadOlder() async {
+    final load = widget.loadOlder;
+    if (_loadingOlder || load == null) return;
+    final conversation = widget.conversationIdentity;
+    final navigation = _navigation;
+    final previousFirst = widget.messages.firstOrNull?.id;
+    setState(() => _loadingOlder = true);
+    try {
+      await load();
+      // The transport publishes through the controller's async stream.
+      // Let the widget receive that snapshot before moving the page.
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || conversation != widget.conversationIdentity ||
+          navigation != _navigation || previousFirst == null ||
+          widget.pendingApproval != null) return;
+      if (widget.messages.indexWhere((row) => row.id == previousFirst) > 0) {
+        _visitPage(_olderPages + 1, before: previousFirst);
+      }
+    } on Object {
+      if (mounted && conversation == widget.conversationIdentity) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(content: Text('未能加载更早消息，请重试')),
+        );
+      }
+    } finally {
+      if (mounted && conversation == widget.conversationIdentity) {
+        setState(() => _loadingOlder = false);
+      }
+    }
+  }
+
+  void _visitPage(int page, {String? before}) {
     final size = widget.historyPageSize;
     final allMessages = widget.messages;
     var nextHeldPageStartId = _heldPageStartId;
@@ -347,7 +382,7 @@ class _ConversationFlowState extends State<ConversationFlow> {
                 1;
       final currentEnd = heldEnd > 0 ? heldEnd : allMessages.length;
       final heldStart = allMessages.indexWhere(
-        (message) => message.id == _heldPageStartId,
+        (message) => message.id == (before ?? _heldPageStartId),
       );
       final currentStart = heldStart >= 0
           ? heldStart
@@ -529,6 +564,7 @@ class _ConversationFlowState extends State<ConversationFlow> {
         oldWidget.conversationIdentity != widget.conversationIdentity;
     if (changedConversation) {
       _clearPin();
+      _loadingOlder = false;
       _knownRows.clear();
       _settleNextRows = true;
       _expanded.clear();
@@ -666,6 +702,7 @@ class _ConversationFlowState extends State<ConversationFlow> {
         widget.tools.isEmpty &&
         widget.leading.isEmpty &&
         widget.trailing.isEmpty &&
+        widget.loadOlder == null &&
         widget.empty != null) {
       final empty = widget.empty!;
       final insets = widget.edgeBlurInsets;
@@ -915,19 +952,23 @@ class _ConversationFlowState extends State<ConversationFlow> {
       }
     }
 
-    if (start > 0 || page > 0 || heldEnd >= 0) {
+    if (start > 0 || page > 0 || heldEnd >= 0 || widget.loadOlder != null) {
       rows.add((
         key: const ValueKey('history-navigation'),
         build: (_) => Wrap(
           alignment: WrapAlignment.center,
           spacing: 8,
           children: [
-            if (start > 0)
+            if (start > 0 || widget.loadOlder != null)
               TextButton.icon(
                 key: const ValueKey('history-older'),
-                onPressed: () => _visitPage(page + 1),
+                onPressed: _loadingOlder
+                    ? null
+                    : start > 0
+                    ? () => _visitPage(page + 1)
+                    : _loadOlder,
                 icon: const Icon(Icons.expand_less),
-                label: const Text('更早消息'),
+                label: Text(_loadingOlder ? '加载中…' : '更早消息'),
               ),
             if (page > 0 || heldEnd >= 0)
               TextButton.icon(

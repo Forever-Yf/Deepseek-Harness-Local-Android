@@ -8,6 +8,7 @@ import '../model/engine_workspace.dart';
 import 'native_workspace_picker.dart';
 import '../state/chat_controller.dart';
 import '../state/message_actions.dart';
+import '../transport/dsh_transport.dart';
 import '../transport/turn_changes_service.dart';
 import '../theme/display_scale.dart';
 import '../theme/dsh_theme.dart';
@@ -93,12 +94,18 @@ class MessageList extends StatelessWidget {
   Widget build(BuildContext context) {
     final state = controller.state;
     final approval = state.approval;
+    final history = controller.transport is HistoryTransport
+        ? controller.transport as HistoryTransport
+        : null;
     return ConversationFlow(
       conversationIdentity: controller,
       messages: state.messages,
       tools: state.tools,
       hideDockContent: true,
       historyPageSize: 48,
+      loadOlder: history != null && history.hasOlderHistory
+          ? history.loadOlderHistory
+          : null,
       // Confirmations with a one-shot decision must be immediately reachable.
       pendingApproval: approval != null && controller.canRejectApproval
           ? (state.generation, approval.requestId)

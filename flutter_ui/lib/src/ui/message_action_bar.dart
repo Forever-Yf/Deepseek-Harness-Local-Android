@@ -115,7 +115,7 @@ class AssistantMessageActions extends StatelessWidget {
         _bar(
           context,
           key: ValueKey('answer-regenerate' + keySuffix),
-          tooltip: onRegenerate == null ? '暂时无法重新输出' : '重新输出（回滚这一轮的文件改动）',
+          tooltip: onRegenerate == null ? '暂时无法重新输出' : '重新输出（可选择是否回滚文件）',
           icon: Icons.refresh_rounded,
           onPressed: onRegenerate,
         ),

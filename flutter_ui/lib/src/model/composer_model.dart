@@ -64,6 +64,14 @@ class PromptAttachment {
   final Uint8List bytes;
 }
 
+/// Resolve a user row against its source Session before any destructive
+/// action. The text on the bubble can include generated attachment labels.
+typedef HistoricalPrompt = ({String text, List<PromptAttachment> attachments});
+
+abstract interface class HistoricalPromptTransport {
+  Future<HistoricalPrompt> readHistoricalPrompt(int seq);
+}
+
 class PromptSubmission {
   PromptSubmission({
     required this.text,

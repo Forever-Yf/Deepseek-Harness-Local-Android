@@ -68,6 +68,11 @@ void main() {
         },
         {'sessionId': 'side', 'updatedAt': 4, 'origin': 'side'},
         {
+          'sessionId': 'ordinary-fork',
+          'updatedAt': 0.5,
+          'parentSessionId': 'root',
+        },
+        {
           'sessionId': 'rewound',
           'updatedAt': 0,
           'origin': 'rewind',
@@ -80,7 +85,7 @@ void main() {
         },
       ],
     });
-    expect(rows.map((r) => r.id), ['root', 'old', 'rewound']);
+    expect(rows.map((r) => r.id), ['root', 'old', 'ordinary-fork', 'rewound']);
     expect(rows.first.running, isTrue);
     expect(rows.first.cwd, '/workspace');
     expect(rows.first.openable, isTrue);

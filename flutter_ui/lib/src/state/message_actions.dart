@@ -4,11 +4,19 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../model/chat_model.dart';
+import '../model/composer_model.dart';
 import '../transport/native_action_transport.dart';
 import 'composer_draft.dart';
 import 'failure_text.dart';
 import 'conversation_actions.dart';
 import 'turn_plan.dart';
+
+typedef OpenFork = Future<bool> Function(
+  String sessionId,
+  String prompt, {
+  String draft,
+  List<PromptAttachment> attachments,
+});
 
 /// What the transcript asks the surrounding screen to do for one message.
 ///
@@ -20,6 +28,7 @@ class MessageActions extends ChangeNotifier {
     required this.backend,
     required this.draft,
     required this.onOpenFork,
+    this.promptSource,
     required this.onNotice,
   });
 
@@ -27,8 +36,8 @@ class MessageActions extends ChangeNotifier {
   final ComposerDraft draft;
 
   /// Open the Session a rewind produced, optionally sending [prompt] at once.
-  final Future<bool> Function(String sessionId, String prompt, {String draft})
-  onOpenFork;
+  final OpenFork onOpenFork;
+  final HistoricalPromptTransport? promptSource;
 
   /// Show one line to the person (snackbar or inline notice).
   final void Function(String text, {bool isError}) onNotice;
@@ -58,6 +67,12 @@ class MessageActions extends ChangeNotifier {
   void _say(String text, {bool isError = false}) {
     if (_disposed) return;
     onNotice(text, isError: isError);
+  }
+
+  void _reportSkipped(RewindOutcome outcome) {
+    if (outcome.skipped.isEmpty) return;
+    final paths = outcome.skipped.take(3).map((file) => file.path).join('、');
+    _say('有 ${outcome.skipped.length} 个文件未恢复，请手动核对 $paths', isError: true);
   }
 
   List<TurnChangeSummary> _turns = const [];
@@ -149,6 +164,11 @@ class MessageActions extends ChangeNotifier {
     }
   }
 
+  /// The Host identifies the opening question. Looking for the last user
+  /// bubble can mistake a later message for the one that began the turn.
+  int? openingSeq(TurnPlan plan) =>
+      plan.turn == null ? null : startSeqOfTurn(_turns, plan.turn!);
+
   /// Retract [message] and everything after it.
   ///
   /// [includeFiles] additionally restores the files those Turns changed. The
@@ -189,6 +209,7 @@ class MessageActions extends ChangeNotifier {
             ? '已撤回，并回滚 ' + outcome.restored.length.toString() + ' 个文件'
             : '已撤回对话文本',
       );
+      _reportSkipped(outcome);
       // Drafts are kept per Session and the retraction continues in the fork,
       // so the text goes to the fork's composer, not to the one being left.
       final carried = replaceDraft
@@ -269,7 +290,12 @@ class MessageActions extends ChangeNotifier {
         _say('编辑后的发送没有被接受，文本仍然保留', isError: true);
         return;
       }
-      final accepted = await onOpenFork(outcome.childSessionId!, text);
+      _reportSkipped(outcome);
+      final accepted = await onOpenFork(
+        outcome.childSessionId!,
+        text,
+        draft: replaceDraft ? '' : draft.text,
+      );
       if (accepted && identical(_edit, edit) && _editText == text) {
         _edit = null;
         _editText = null;
@@ -283,36 +309,39 @@ class MessageActions extends ChangeNotifier {
     }
   }
 
-  /// Re-run one answered Turn: restore its file changes, then send it again.
-  Future<void> regenerate(ChatMessage answer, String prompt) async {
-    if (_disposed) return;
-    final seq = answer.seq;
-    if (seq == null || _busyMessageId != null) return;
-    // Ask the Host again: the Turn may have finished after this page opened,
-    // and refusing to regenerate on a stale list would be a false negative.
-    final TurnPlan plan;
-    try {
-      plan = await planForFresh(answer);
-    } on Object catch (error) {
-      _say('读不到这一段的文件记录，先不重做：' + readableFailure(error), isError: true);
-      return;
-    }
-    if (_disposed) return;
-    if (!plan.hasSnapshot) {
-      _say('这一轮没有留下回合记录，无法重新输出', isError: true);
-      return;
-    }
-    final startSeq = startSeqOfTurn(_turns, plan.turn!);
-    if (startSeq == null) {
-      _say('找不到这一轮的开头，无法重新输出', isError: true);
-      return;
-    }
+  /// Resolve the original question before rewinding, then replay only that
+  /// prompt. Never send the draft the user chose to keep.
+  Future<void> regenerate(
+    ChatMessage answer,
+    ChatMessage prompt, {
+    required bool includeFiles,
+    required bool replaceDraft,
+  }) async {
+    if (_disposed || answer.seq == null || _busyMessageId != null) return;
     _busyMessageId = answer.id;
     _notify();
     try {
+      final plan = await planForFresh(answer);
+      if (_disposed) return;
+      if (!plan.hasSnapshot) {
+        _say('这一轮没有留下回合记录，无法重新输出', isError: true);
+        return;
+      }
+      final startSeq = openingSeq(plan);
+      final seq = prompt.seq;
+      if (startSeq == null || seq == null || seq != startSeq ||
+          seq >= answer.seq! || prompt.role != ChatRole.user) {
+        _say('找不到这一轮的开头，无法重新输出', isError: true);
+        return;
+      }
+      final source = promptSource;
+      final original = source == null
+          ? (text: prompt.text, attachments: const <PromptAttachment>[])
+          : await source.readHistoricalPrompt(seq);
+      if (_disposed) return;
       final outcome = await backend.rewind(
         seq: startSeq,
-        includeFiles: true,
+        includeFiles: includeFiles && plan.canRestoreFiles,
         requestId: NativeMessageActions.newRequestId('regenerate'),
       );
       if (_disposed) return;
@@ -327,7 +356,13 @@ class MessageActions extends ChangeNotifier {
         _say('重新输出没有被接受，请重试', isError: true);
         return;
       }
-      await onOpenFork(outcome.childSessionId!, prompt);
+      _reportSkipped(outcome);
+      await onOpenFork(
+        outcome.childSessionId!,
+        original.text,
+        draft: replaceDraft ? '' : draft.text,
+        attachments: original.attachments,
+      );
     } on Object catch (error) {
       _say('重新输出失败：' + readableFailure(error), isError: true);
     } finally {

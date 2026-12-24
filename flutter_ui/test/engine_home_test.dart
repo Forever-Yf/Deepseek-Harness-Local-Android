@@ -3003,6 +3003,37 @@ void main() {
     settings.dispose();
   });
 
+  testWidgets('missing explicit handoff stops retrying and offers the drawer', (
+    tester,
+  ) async {
+    const channel = MethodChannel('app.dsh.mobile/native_chat');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'initialSession') return 'gone';
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final peer = _Rpc()..catalog = Future.value({
+      'items': [_row('other', title: 'Other session')],
+    });
+    await tester.pumpWidget(MaterialApp(
+      home: EngineHome(host: _host('missing'), createRpc: (_) => peer),
+    ));
+    await _settle(tester);
+    for (var i = 0; i < 3; i++) {
+      await tester.pump(const Duration(seconds: 2));
+    }
+    expect(find.byType(ChatShell), findsNothing);
+    expect(find.text('打开会话列表'), findsOneWidget);
+    final requests = peer.calls.where((c) => c.endpoint == 'session/list');
+    final count = requests.length;
+    await tester.pump(const Duration(seconds: 10));
+    expect(requests.length, count);
+    expect(peer.calls.where((c) => c.endpoint == 'session/create'), isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('delayed handoff keeps the exact initial session', (
     tester,
   ) async {

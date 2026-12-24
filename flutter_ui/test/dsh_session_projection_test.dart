@@ -82,6 +82,44 @@ void main() {
     seen = [];
   });
 
+  test('older pages preserve the live head and reject gaps without poisoning it', () {
+    apply(projection.accept({
+      ...snapshot(3, [user(2, 'second'), assistant(3, 'two')]),
+      'hasMore': true,
+    }));
+    final boundary = projection.historyBoundary!;
+    expect(boundary.beforeSeq, 2);
+    apply(projection.accept(user(4, 'third')));
+    expect(
+      () => projection.prependHistory({
+        'records': [user(0, 'missing seq 1')],
+        'cursor': 4,
+        'hasMore': false,
+      }, boundary),
+      throwsA(isA<DshRpcException>()),
+    );
+    final older = {
+      'records': [user(0, 'first'), assistant(1, 'one')],
+      'cursor': 5,
+      'hasMore': false,
+    };
+    apply(projection.prependHistory(older, boundary));
+    expect(projection.cursor, 4);
+    expect(projection.historyBoundary, isNull);
+    expect(projection.prependHistory(older, boundary), isEmpty);
+    apply(projection.accept(assistant(5, 'three')));
+    expect(state.messages.map((m) => m.text), [
+      'first', 'one', 'second', 'two', 'third', 'three',
+    ]);
+    expect(state.needsResync, isFalse);
+    apply(projection.accept({
+      ...snapshot(3, [user(2, 'another'), assistant(3, 'head')]),
+      'hasMore': true,
+    }));
+    expect(projection.prependHistory(older, boundary), isEmpty);
+    expect(state.messages.first.text, 'another');
+  });
+
   test('0.4 environment changes advance the cursor outside the transcript', () {
     final change = record(1, 'environment/change', {'id': 'env-a'});
     apply(projection.accept(snapshot(0, [user(0, 'hello')])));

@@ -52,9 +52,9 @@ class EngineSession {
         throw const FormatException('Invalid DSH session identity');
       }
       final origin = raw['origin'];
-      if (origin == 'subagent' ||
-          origin == 'side' ||
-          (raw['parentSessionId'] != null && origin != 'rewind')) {
+      // A normal fork can have a parent without an origin. Only the
+      // engine's explicit child origins are excluded from the workspace.
+      if (origin == 'subagent' || origin == 'side') {
         continue;
       }
       rows.add(

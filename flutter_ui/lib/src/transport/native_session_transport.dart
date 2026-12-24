@@ -22,6 +22,8 @@ class NativeSessionTransport
         ApprovalRejectionTransport,
         BackgroundJobTransport,
         ContextCompactionTransport,
+        HistoryTransport,
+        HistoricalPromptTransport,
         SubagentTransport,
         ComposerTransport,
         ComposerCapabilities,
@@ -143,6 +145,89 @@ class NativeSessionTransport
         return Map<String, Object?>.unmodifiable(row);
       }),
     );
+  }
+
+  @override
+  Future<HistoricalPrompt> readHistoricalPrompt(int seq) async {
+    _checkOpen();
+    final current = _projection;
+    if (!_following || current == null) throw _invalid;
+    final generation = _generation;
+    final content = current.userContent(seq);
+    final text = StringBuffer();
+    final attachments = <PromptAttachment>[];
+    var total = 0;
+    const unavailable = DshRpcException(
+      'session/attachment-unavailable',
+      '无法完整读取原附件，请重新附加后发送。没有回滚文件。',
+    );
+    for (final block in content) {
+      if (block['type'] == 'text' && block['text'] is String) {
+        text.write(block['text']);
+        continue;
+      }
+      // The host can read durable images. A file receipt is single-use and
+      // session-bound, so never replay a document as a filename or caption.
+      final ref = _map(block['attachment']);
+      final id = _text(ref?['attachmentId']);
+      final size = ref?['bytes'];
+      final mime = _text(ref?['mediaType']);
+      if (!supportsAttachments || block['type'] != 'image' ||
+          ref == null || id == null || size is! int || size <= 0 ||
+          !const {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}.contains(mime) ||
+          attachments.length >= 5 || (total += size) > 20 * 1024 * 1024) {
+        throw unavailable;
+      }
+      try {
+        final response = _map(await rpc.call('session/attachment', {
+          'request': {'sessionId': sessionId, 'attachment': ref},
+        }));
+        _check(generation);
+        final returned = _map(response?['attachment']);
+        final data = _text(response?['data']);
+        if (returned?['attachmentId'] != id || returned?['mediaType'] != mime ||
+            returned?['bytes'] != size || data == null ||
+            data.length > ((size + 2) ~/ 3) * 4) {
+          throw unavailable;
+        }
+        final bytes = base64Decode(data);
+        if (bytes.length != size || lookupMimeType('', headerBytes: bytes) != mime) {
+          throw unavailable;
+        }
+        attachments.add(PromptAttachment(
+          id: 'replay-$seq-${attachments.length}',
+          name: _text(ref['name']) ?? 'image.${mime!.split('/').last}',
+          bytes: bytes,
+        ));
+      } on Object {
+        throw unavailable;
+      }
+    }
+    if (attachments.isEmpty && text.toString().trim().isEmpty) throw _invalid;
+    return (
+      text: text.toString(),
+      attachments: List<PromptAttachment>.unmodifiable(attachments),
+    );
+  }
+
+  @override
+  bool get hasOlderHistory =>
+      !_closed && _following && _projection?.historyBoundary != null;
+
+  @override
+  Future<void> loadOlderHistory() async {
+    _checkOpen();
+    final projection = _projection;
+    final boundary = projection?.historyBoundary;
+    if (!_following || projection == null || boundary == null) return;
+    final generation = _generation;
+    final page = _map(await rpc.call('session/events', {
+      'request': {..._window, 'beforeSeq': boundary.beforeSeq},
+    }));
+    if (!_current(generation) || !_following ||
+        projection.historyBoundary != boundary) return;
+    if (page == null) throw _invalid;
+    _emit(projection.prependHistory(page, boundary));
   }
 
   /// A detached events page is never allowed to replace the live follow window.

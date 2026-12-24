@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
 import '../model/chat_model.dart';
+import '../model/composer_model.dart';
 import '../model/engine_agent_preset.dart';
 import '../model/engine_session.dart';
 import '../model/engine_workspace.dart';
@@ -18,6 +19,7 @@ import '../transport/native_file_delivery_service.dart';
 import '../transport/native_session_transport.dart';
 import '../transport/turn_changes_service.dart';
 import '../ui/chat_shell.dart';
+import '../ui/launch_fade.dart';
 import '../ui/device_picker.dart';
 import '../ui/native_workspace_directory_sheet.dart';
 import '../ui/session_drawer.dart';
@@ -334,6 +336,8 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
   bool _bootstrapping = false;
   Timer? _catalogRetry;
   int _catalogRetrySeconds = 1;
+  int _handoffRetries = 0;
+  bool _handoffUnavailable = false;
   final _workspaces = EngineWorkspaceCatalog();
   StreamSubscription<Map<String, Object?>>? _workspaceFeed;
   Timer? _workspaceRetry;
@@ -439,6 +443,8 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
       _catalogRetry = null;
       _catalogRetrySeconds = 1;
       _initialSessionFuture = null;
+      _handoffRetries = 0;
+      _handoffUnavailable = false;
       _awaitingExplicitCreate = false;
       _selectedDirectory = null;
       _cancelDirectoryConfirmation();
@@ -479,7 +485,10 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
   /// the engine's own default applies instead of an invented path.
   Future<void> _bootstrap() async {
     final rpc = widget.rpc;
-    if (rpc == null || _bootstrapping || _awaitingExplicitCreate) return;
+    if (rpc == null || _bootstrapping || _awaitingExplicitCreate ||
+        _controller != null) return;
+    _catalogRetry?.cancel();
+    _catalogRetry = null;
     _bootstrapping = true;
     try {
       // Read the catalogue and handoff together, retaining the original handoff
@@ -511,7 +520,7 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
         if (carried == null &&
             !handedOver.preferred &&
             !archived.contains(handedOver.id)) {
-          _scheduleCatalogRetry(rpc);
+          _retryHandoff(rpc);
           return;
         }
       }
@@ -528,10 +537,28 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
         await _createBlank(rpc);
       }
     } on TimeoutException {
-      if (_currentCatalog(rpc)) _scheduleCatalogRetry(rpc);
+      if (_currentCatalog(rpc)) _retryHandoff(rpc);
     } finally {
       _bootstrapping = false;
     }
+  }
+
+  void _retryHandoff(DshRpcConnection rpc) {
+    if (_handoffRetries++ < 2) {
+      _scheduleCatalogRetry(rpc);
+      return;
+    }
+    // An explicit Web handoff may be missing or require migration. Do not
+    // silently open a different conversation or create a Session for it.
+    setState(() {
+      _handoffUnavailable = true;
+      _awaitingExplicitCreate = true;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_currentCatalog(rpc) && _handoffUnavailable) {
+        LaunchFade.markContentReady(context);
+      }
+    });
   }
 
   void _scheduleCatalogRetry(DshRpcConnection rpc) {
@@ -1190,6 +1217,7 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
     setState(() {
       _controller = controller;
       _awaitingExplicitCreate = false;
+      _handoffUnavailable = false;
       if (_remote) {
         controller.addListener(_syncDeviceState);
         _syncDeviceState();
@@ -1221,17 +1249,19 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
     String sessionId,
     String prompt, {
     String draft = '',
+    List<PromptAttachment> attachments = const [],
   }) async {
     if (!mounted || !widget.current()) return false;
+    final send = prompt.trim().isNotEmpty || attachments.isNotEmpty;
     var row = _sessions.where((item) => item.id == sessionId).firstOrNull;
     row ??= EngineSession(
       id: sessionId,
       updatedAt: DateTime.now().millisecondsSinceEpoch,
-      blank: prompt.isEmpty,
+      blank: !send,
     );
     final composer = await _drafts.open(sessionId);
     if (!mounted || !widget.current()) return false;
-    if (prompt.trim().isNotEmpty) {
+    if (send) {
       composer.replace(prompt);
     } else if (draft.trim().isNotEmpty) {
       composer.replace(draft);
@@ -1239,9 +1269,10 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
     await _open(row);
     if (!mounted || !widget.current() || _currentSessionId != sessionId)
       return false;
-    if (prompt.trim().isEmpty) return true;
+    if (!send) return true;
     final controller = _controller;
     if (controller == null) return false;
+    if (attachments.isNotEmpty) controller.addAttachments(attachments);
     // The transport connects asynchronously; wait for a state that can send.
     final ready = await _awaitSendable(controller);
     if (!ready) {
@@ -1251,8 +1282,16 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
       return false;
     }
     if (!mounted || !identical(_controller, controller)) return false;
+    // Leave the question staged if the user edited it while connecting.
+    // Never auto-send newly selected files along with a regenerated prompt.
+    final files = controller.attachments;
+    if (composer.text != prompt || files.length != attachments.length ||
+        !files.indexed.every((entry) => entry.$2 == attachments[entry.$1])) {
+      return false;
+    }
     final accepted = await controller.sendPrompt(prompt);
-    if (accepted && composer.text == prompt) composer.clear();
+    if (mounted && identical(_controller, controller) &&
+        accepted && composer.text == prompt) composer.replace(draft);
     return accepted;
   }
 
@@ -1303,7 +1342,8 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
           ),
         );
     if (rpc == null || controller == null) {
-      final hasDrawer = _remote && rpc != null && _awaitingExplicitCreate;
+      final hasDrawer = (_remote || _handoffUnavailable) &&
+          rpc != null && _awaitingExplicitCreate;
       return _withWorkspaceDirectoryActions(
         Scaffold(
           drawer: hasDrawer ? withSessions(rpc, SessionDrawer(
@@ -1330,7 +1370,7 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (emptyRemote)
+                    if (emptyRemote || _handoffUnavailable)
                       const Icon(Icons.chat_bubble_outline_rounded, size: 40)
                     else if (rpc == null)
                       const Icon(Icons.hourglass_empty, size: 40)
@@ -1346,13 +1386,20 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
                     Text(
                       rpc == null
                           ? (widget.error ?? '等待本机引擎就绪')
+                          : _handoffUnavailable
+                          ? '原会话已找不到或暂时无法打开，请从会话列表选择'
                           : (_sessionsError ?? _workspaceError ?? (emptyRemote ? '暂无可打开的远程会话' : '正在准备会话…')),
                       textAlign: TextAlign.center,
                     ),
                     const SizedBox(height: 8),
                     Text(remote?.device.origin.origin ?? '引擎状态：${widget.host.state}'),
+                    if (_handoffUnavailable)
+                      Builder(builder: (ctx) => TextButton(
+                        onPressed: () => Scaffold.of(ctx).openDrawer(),
+                        child: const Text('打开会话列表'),
+                      )),
                     if (rpc != null &&
-                        (emptyRemote || _sessionsError?.startsWith('新建会话失败：') == true)) ...[
+                        (_handoffUnavailable || emptyRemote || _sessionsError?.startsWith('新建会话失败：') == true)) ...[
                       const SizedBox(height: 12),
                       FilledButton(
                         key: const ValueKey('engine-bootstrap-retry'),

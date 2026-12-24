@@ -232,6 +232,27 @@ void main() {
     expect(find.textContaining('未能打开'), findsOneWidget);
   });
 
+  testWidgets('incompatible Hub cannot offer a broken enable action', (
+    tester,
+  ) async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(_channel, (call) async {
+          if (call.method == 'connectionSettingsRemoteHubStatus') {
+            return {
+              ..._hub(enabled: false, running: false, blocked: true),
+              'incompatible': true,
+            };
+          }
+          return null;
+        });
+    await _pump(tester, const ConnectionsPage());
+    expect(find.textContaining('与 DSH 0.4 不兼容'), findsOneWidget);
+    expect(
+      tester.widget<SwitchListTile>(find.byKey(_toggle)).onChanged,
+      isNull,
+    );
+  });
+
   testWidgets('a blocked Hub cannot masquerade as a running one', (
     tester,
   ) async {

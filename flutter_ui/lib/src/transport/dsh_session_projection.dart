@@ -21,13 +21,76 @@ class DshSessionProjection {
   bool _opened = false;
   bool _poisoned = false;
   bool _idle = false;
-  final _records = <int, Map<String, Object?>>{};
+  var _records = <int, Map<String, Object?>>{};
+  int _baseline = 0;
+  bool _hasMore = false;
+
+  /// Both the exclusive boundary and the snapshot it belongs to. A new
+  /// baseline can arrive even on the same follow connection.
+  ({int beforeSeq, int baseline})? get historyBoundary =>
+      _opened && !_poisoned && _hasMore && _records.isNotEmpty
+          ? (beforeSeq: _records.keys.first, baseline: _baseline)
+          : null;
+
+  /// An events page reports the **current head** in cursor even when its
+  /// records end at beforeSeq - 1. Never adopt that cursor or replay the
+  /// page as a new live baseline (which would also reset stream revisions).
+  List<ChatEvent> prependHistory(
+    Map<String, Object?> page,
+    ({int beforeSeq, int baseline}) boundary,
+  ) {
+    if (historyBoundary != boundary) return const [];
+    final raw = page['records'];
+    final more = page['hasMore'];
+    if (raw is! List || raw.isEmpty || more is! bool ||
+        _cursor(page['cursor']) < boundary.beforeSeq - 1) {
+      throw _protocol;
+    }
+    final earlier = raw.map(_event).toList()
+      ..sort((a, b) => (a['seq'] as int).compareTo(b['seq'] as int));
+    final first = boundary.beforeSeq - earlier.length;
+    if (first < 0 || more != (first > 0)) throw _durableGap;
+    final merged = <int, Map<String, Object?>>{};
+    for (final (offset, event) in earlier.indexed) {
+      final seq = first + offset;
+      if (event['seq'] != seq) throw _durableGap;
+      merged[seq] = event;
+    }
+    final previous = _records;
+    final sequence = _sequence;
+    final chunksPending = _assistantChunksPending;
+    _records = merged..addAll(previous);
+    try {
+      final events = _publish(forceSnapshot: true);
+      _hasMore = more;
+      return events;
+    } on Object {
+      // A corrupt old page must not break the ongoing conversation.
+      _records = previous;
+      _sequence = sequence;
+      _assistantChunksPending = chunksPending;
+      rethrow;
+    }
+  }
   final _projectionValues = <String, Object?>{};
   final _projectionCuts = <String, int>{};
   List<AgentTask> _agents = const [];
   _Attempt? _attempt;
   _View? _published;
   bool _assistantChunksPending = false;
+
+  /// Only the user's submitted prompt may be replayed. Never turn injected
+  /// context or an assistant's attachment into a user submission.
+  List<Map<String, Object?>> userContent(int seq) {
+    final record = _records[seq];
+    final data = _object(record?['data']);
+    final content = data?['content'];
+    if (!_opened || _poisoned || record?['type'] != 'user/message' ||
+        _object(data?['source'])?['kind'] != 'user' || content is! List) {
+      throw _protocol;
+    }
+    return content.map(_requiredObject).toList(growable: false);
+  }
 
   bool get opened => _opened;
   List<ChatMessage> get messages => List.unmodifiable(_view().messages);
@@ -239,9 +302,10 @@ class DshSessionProjection {
     final values = _requiredObject(projection['values']);
     final projectionCut = _cursor(projection['asOfSeq'] ?? projection['seq']);
     if (projectionCut > cut) throw _protocol;
-    _records
-      ..clear()
-      ..addAll(fresh);
+    _records = fresh;
+    _baseline++;
+    _hasMore = frame['hasMore'] == true && fresh.isNotEmpty &&
+        fresh.keys.first > 0;
     cursor = cut;
     _attempt = attempt;
     _assistantRevision = revision;

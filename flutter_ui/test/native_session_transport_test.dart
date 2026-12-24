@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dsh_native_chat/src/model/chat_model.dart';
@@ -262,6 +263,79 @@ void main() {
     await rpc.close();
     await host.close();
     await changed.close();
+  });
+
+  test('load earlier history by exclusive sequence and continue the live follow', () async {
+    host.onFrame = (r) {
+      if (r.frame['type'] == 'open') {
+        host.item(r, {
+          ...snapshot(3, [user(2, 'latest'), assistant(3, 'reply')]),
+          'hasMore': true,
+        });
+      }
+    };
+    final original = host.onCall!;
+    host.onCall = (r) async => r.endpoint == 'session/events'
+        ? {
+            'cursor': 3,
+            'hasMore': false,
+            'records': [user(0, 'earliest'), assistant(1, 'old reply')],
+          }
+        : await original(r);
+    await transport.connect();
+    await until((s) => s.messages.length == 2);
+    expect(transport.hasOlderHistory, isTrue);
+    await transport.loadOlderHistory();
+    await until((s) => s.messages.length == 4);
+    final page = host.requests.singleWhere((r) => r.endpoint == 'session/events');
+    expect(request(page)['beforeSeq'], 2);
+    expect(request(page)['address'], {'kind': 'session', 'sessionId': 'parent'});
+    expect(transport.hasOlderHistory, isFalse);
+    host.item(host.frames.firstWhere((r) => r.frame['type'] == 'open'), user(4, 'more'));
+    await until((s) => s.messages.length == 5);
+    expect(state.messages.first.text, 'earliest');
+    expect(state.messages.last.text, 'more');
+    expect(state.needsResync, isFalse);
+  });
+
+  test('regeneration reads original image bytes and rejects unavailable files', () async {
+    final bytes = [137, 80, 78, 71, 13, 10, 26, 10];
+    final image = {
+      'attachmentId': 'sha256:image',
+      'mediaType': 'image/png',
+      'name': 'chart.png',
+      'bytes': bytes.length,
+      'width': 1,
+      'height': 1,
+    };
+    Map<String, Object?> question(int seq, String type) => record(seq, 'user/message', {
+      'source': {'kind': 'user'},
+      'content': [
+        {'type': type, 'attachment': image},
+        {'type': 'text', 'text': 'describe'},
+      ],
+    });
+    host.onFrame = (r) {
+      if (r.frame['type'] == 'open') {
+        host.item(r, snapshot(1, [question(0, 'image'), question(1, 'file')]));
+      }
+    };
+    final original = host.onCall!;
+    host.onCall = (r) async => r.endpoint == 'session/attachment'
+        ? {'attachment': image, 'data': base64Encode(bytes)}
+        : await original(r);
+    await transport.connect();
+    final prompt = await transport.readHistoricalPrompt(0);
+    expect(prompt.text, 'describe');
+    expect(prompt.attachments.single.name, 'chart.png');
+    expect(prompt.attachments.single.bytes, bytes);
+    final read = host.requests.singleWhere((r) => r.endpoint == 'session/attachment');
+    expect(request(read), {'sessionId': 'parent', 'attachment': image});
+    await expectLater(transport.readHistoricalPrompt(1), throwsA(isA<DshRpcException>()));
+    host.onCall = (r) async => r.endpoint == 'session/attachment'
+        ? {'attachment': image, 'data': base64Encode([1])}
+        : await original(r);
+    await expectLater(transport.readHistoricalPrompt(0), throwsA(isA<DshRpcException>()));
   });
 
   test('same official model stays selectable through two distinct routes', () async {

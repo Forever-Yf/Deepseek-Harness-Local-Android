@@ -47,12 +47,14 @@ class _RemoteHubStatus {
       running = data['running'] as bool,
       pending = data['pending'] as bool,
       blocked = data['blocked'] as bool,
+      incompatible = data['incompatible'] == true,
       port = data['port'] as int,
       lan = data['lan'] as bool,
       version = data['version'] as String,
       devices = data['devices'] as int;
 
   final bool enabled, installed, running, pending, blocked, lan;
+  final bool incompatible;
   final int port, devices;
   final String version;
 
@@ -60,6 +62,7 @@ class _RemoteHubStatus {
   bool get changing => !blocked && (pending || enabled != running);
 
   String get summary {
+    if (incompatible) return '当前插件与 DSH 0.4 不兼容，请等待兼容版本';
     if (blocked) return '启用受限，请查看设置指南';
     if (pending) return '等待重启引擎后生效';
     if (!enabled) return running ? '已关闭，服务仍在运行' : '已关闭';
@@ -609,7 +612,9 @@ class _ConnectionSharingSettingsSectionState
                       ),
                       // 重置会让所有已配对电脑失效：危险操作用错误色。
                       TextButton(
-                        style: TextButton.styleFrom(foregroundColor: colors.bad),
+                        style: TextButton.styleFrom(
+                          foregroundColor: colors.bad,
+                        ),
                         onPressed: _busy ? null : _resetRemoteKey,
                         child: const Text('重置密钥'),
                       ),

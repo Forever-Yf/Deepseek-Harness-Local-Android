@@ -28,4 +28,14 @@ class RemoteHubStatusTest {
         val blocked = RemoteHubStatus.snapshot("0.5.5", true, false, true, true, null, host)
         assertEquals(false, blocked["running"])
     }
+
+    @Test fun incompatiblePinsDoNotBlockNewerOrUserManagedReleases() {
+        val plugins = ProfilePluginProvisioner
+        val engine = "0.4.0-alpha.1"
+        assertEquals(true, plugins.incompatible(plugins.REMOTE_HUB_PKG, "0.5.5", engine))
+        assertEquals(true, plugins.incompatible(plugins.SOLUTION_EXPLORER_PKG, "1.1.0", engine))
+        assertEquals(false, plugins.incompatible(plugins.REMOTE_HUB_PKG, "0.5.6", engine))
+        assertEquals(false, plugins.incompatible(plugins.REMOTE_HUB_PKG, "0.5.5", "0.3.0-rc.4"))
+        assertEquals(false, plugins.incompatible(plugins.MOBILE_LAYOUT_PKG, "0.4.12", engine))
+    }
 }

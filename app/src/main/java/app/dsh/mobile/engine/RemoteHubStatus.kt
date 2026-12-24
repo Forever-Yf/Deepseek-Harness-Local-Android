@@ -15,12 +15,16 @@ internal object RemoteHubStatus {
         val engine = (ctx.applicationContext as DshApp).supervisor
         val plugins = ProfilePluginProvisioner
         val pending = plugins.hasPendingRemoteHubChange(ctx)
-        return snapshot(
-            plugins.remoteHubVersion(ctx),
+        val installed = plugins.remoteHubVersion(ctx)
+        val status = snapshot(
+            installed,
             if (pending) DshApp.remoteHubEnabled(ctx) else plugins.isRemoteHubEnabled(ctx),
             pending, PluginKillSwitch.isBusy(ctx) || engine.state.value is EngineSupervisor.State.SafeMode,
             engine.state.value is EngineSupervisor.State.Healthy, engine.hubStatusBeforeBoot, readHost(ctx),
         )
+        // An actual current host instance takes precedence over a stale package version.
+        if (status["running"] == true || !plugins.remoteHubIncompatible(ctx, installed)) return status
+        return status + mapOf("incompatible" to true, "blocked" to true, "pending" to false)
     }
 
     fun snapshot(version: String, enabled: Boolean, pending: Boolean, blocked: Boolean,

@@ -158,6 +158,26 @@ object ProfilePluginProvisioner {
         requestEnabled(ctx, REMOTE_HUB_PKG, on)
     }
 
+    internal fun engineVersion(ctx: Context): String = runCatching {
+        val file = File(EngineConfig.engineRoot(ctx), "lib/node_modules/@deepseek-ai/dsh/package.json")
+        JSONObject(file.readText()).getString("version")
+    }.getOrDefault("")
+
+    // Only the pinned releases whose manifests DSH rejects are known here. Do not
+    // suppress a newer, user-installed version or edit a user's bundles list.
+    internal fun incompatible(pkg: String, version: String?, engine: String): Boolean {
+        if (!engine.startsWith("0.4.")) return false
+        return (pkg == REMOTE_HUB_PKG && version == "0.5.5") ||
+            (pkg == SOLUTION_EXPLORER_PKG && version == "1.1.0")
+    }
+
+    internal fun remoteHubIncompatible(ctx: Context, installed: String): Boolean {
+        val candidate = installed.ifEmpty {
+            readAsset(ctx, REGISTRY.first { it.pkg == REMOTE_HUB_PKG })?.version.orEmpty()
+        }
+        return incompatible(REMOTE_HUB_PKG, candidate, engineVersion(ctx))
+    }
+
     fun remoteHubVersion(ctx: Context): String = installedVersion(ctx, REMOTE_HUB_PKG).orEmpty()
 
     fun isRemoteHubInstalled(ctx: Context): Boolean = installedVersion(ctx, REMOTE_HUB_PKG) != null
@@ -257,6 +277,7 @@ object ProfilePluginProvisioner {
         runCatching { restoreMissingStaged(ctx) }
             .onSuccess { if (it > 0) Log.i(TAG, "boot: restored $it missing staged tgz") }
             .onFailure { Log.w(TAG, "boot: restore staged tgz failed: ${it.message}") }
+        val engine = engineVersion(ctx)
         for (plugin in REGISTRY) {
             if (plugin.pkg == REMOTE_HUB_PKG) {
                 if (PluginKillSwitch.isBusy(ctx)) continue
@@ -268,7 +289,12 @@ object ProfilePluginProvisioner {
                     continue
                 }
             }
-            runCatching { ensure(ctx, plugin) }
+            val bundled = readAsset(ctx, plugin)?.version
+            if (incompatible(plugin.pkg, bundled, engine)) {
+                Log.i(TAG, "Skipping incompatible bundled ${plugin.pkg}@$bundled on DSH $engine")
+                val installed = installedVersion(ctx, plugin.pkg)
+                if (installed == null || incompatible(plugin.pkg, installed, engine)) continue
+            } else runCatching { ensure(ctx, plugin) }
                 .onFailure { Log.w(TAG, "${plugin.pkg}: provision failed: ${it.javaClass.simpleName}: ${it.message}") }
             runCatching { applyPending(ctx, plugin) }
                 .onFailure { Log.w(TAG, "${plugin.pkg}: pending apply failed: ${it.message}") }

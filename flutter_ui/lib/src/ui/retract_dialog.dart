@@ -32,6 +32,7 @@ Future<RetractChoice?> showRetractDialog(
   BuildContext context, {
   required TurnPlan plan,
   required bool hasDraft,
+  bool regenerate = false,
   String title = '撤回这条消息？',
   String confirmLabel = '撤回',
 }) {
@@ -44,6 +45,7 @@ Future<RetractChoice?> showRetractDialog(
     builder: (context) => _RetractDialog(
       plan: plan,
       hasDraft: hasDraft,
+      regenerate: regenerate,
       title: title,
       confirmLabel: confirmLabel,
     ),
@@ -54,12 +56,14 @@ class _RetractDialog extends StatefulWidget {
   const _RetractDialog({
     required this.plan,
     required this.hasDraft,
+    required this.regenerate,
     required this.title,
     required this.confirmLabel,
   });
 
   final TurnPlan plan;
   final bool hasDraft;
+  final bool regenerate;
   final String title;
   final String confirmLabel;
 
@@ -68,8 +72,9 @@ class _RetractDialog extends StatefulWidget {
 }
 
 class _RetractDialogState extends State<_RetractDialog> {
-  late bool _includeFiles = widget.plan.canRestoreFiles;
-  late bool _replaceDraft = true;
+  late bool _includeFiles =
+      !widget.regenerate && widget.plan.canRestoreFiles && !widget.plan.incomplete;
+  late bool _replaceDraft = !widget.regenerate;
 
   @override
   Widget build(BuildContext context) {
@@ -81,7 +86,9 @@ class _RetractDialogState extends State<_RetractDialog> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              describeChanges(widget.plan),
+              !_includeFiles && widget.plan.canRestoreFiles
+                  ? '仅撤回对话。记录中有 ${widget.plan.files} 项文件改动，不会自动恢复。'
+                  : describeChanges(widget.plan),
               key: const ValueKey('retract-summary'),
               style: TextStyle(color: palette.inkSoft, fontSize: DshTokens.of(context).text.label, height: 1.5),
             ),
@@ -99,7 +106,7 @@ class _RetractDialogState extends State<_RetractDialog> {
                 onChanged: (value) => setState(() => _includeFiles = value ?? false),
                 title: const Text('同时回滚文件改动'),
                 subtitle: Text(
-                  '只恢复这一段记录里改过的文件；之后被外部改动的文件不会覆盖',
+                  '仅恢复可确认是本轮及后续回合通过文件工具修改的主目录文件。终端改动、附加目录和旧快照请手动核对。',
                   style: TextStyle(color: palette.inkFaint, fontSize: DshTokens.of(context).text.meta),
                 ),
               ),
@@ -111,13 +118,13 @@ class _RetractDialogState extends State<_RetractDialog> {
               ),
               _Choice(
                 choiceKey: const ValueKey('retract-draft-replace'),
-                label: '用这条消息替换草稿',
+                label: widget.regenerate ? '新会话不保留草稿' : '用这条消息替换草稿',
                 selected: _replaceDraft,
                 onSelected: () => setState(() => _replaceDraft = true),
               ),
               _Choice(
                 choiceKey: const ValueKey('retract-draft-keep'),
-                label: '保留草稿，把这条消息接在后面',
+                label: widget.regenerate ? '新会话保留草稿，只重发原问题' : '保留草稿，把这条消息接在后面',
                 selected: !_replaceDraft,
                 onSelected: () => setState(() => _replaceDraft = false),
               ),

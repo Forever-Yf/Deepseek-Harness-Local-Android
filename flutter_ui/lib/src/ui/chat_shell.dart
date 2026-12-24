@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../model/chat_model.dart';
+import '../model/composer_model.dart';
 import '../model/engine_agent_preset.dart';
 import '../model/engine_workspace.dart';
 import '../model/engine_session.dart';
@@ -129,8 +130,7 @@ class ChatShell extends StatefulWidget {
 
   /// Opens the Session a rewind produced and, when not empty, sends [prompt]
   /// there once it can accept one.
-  final Future<bool> Function(String sessionId, String prompt, {String draft})?
-  onOpenForkSession;
+  final OpenFork? onOpenForkSession;
 
   /// Title of the open Session, as the Host reports it.
   ///
@@ -474,6 +474,9 @@ class _ChatShellState extends State<ChatShell> with WidgetsBindingObserver {
       backend: backend,
       draft: _draft,
       onOpenFork: _openFork,
+      promptSource: widget.controller.transport is HistoricalPromptTransport
+          ? widget.controller.transport as HistoricalPromptTransport
+          : null,
       onNotice: _notice,
     );
     _actions = actions;
@@ -485,13 +488,14 @@ class _ChatShellState extends State<ChatShell> with WidgetsBindingObserver {
     String sessionId,
     String prompt, {
     String draft = '',
+    List<PromptAttachment> attachments = const [],
   }) async {
     final handler = widget.onOpenForkSession;
     if (handler == null) {
       _notice('这个入口还不能切换到新会话，请到本机引擎的会话列表打开', isError: true);
       return false;
     }
-    return handler(sessionId, prompt, draft: draft);
+    return handler(sessionId, prompt, draft: draft, attachments: attachments);
   }
 
   void _notice(String text, {bool isError = false}) {
@@ -698,29 +702,36 @@ class _ChatShellState extends State<ChatShell> with WidgetsBindingObserver {
   Future<void> _regenerate(ChatMessage answer) async {
     final actions = _actions;
     if (actions == null) return;
-    final messages = widget.controller.state.messages;
-    final index = messages.indexWhere((row) => row.id == answer.id);
-    final prompt = index <= 0
-        ? null
-        : messages
-              .take(index)
-              .where((row) => row.role == ChatRole.user)
-              .lastOrNull;
-    if (prompt == null) {
-      _notice('找不到这一轮的问题，无法重新输出', isError: true);
+    if (widget.controller.attachments.isNotEmpty) {
+      _notice('草稿中还有未发送的附件，请先处理这些附件再重新输出', isError: true);
       return;
     }
     final plan = await _freshPlan(actions, answer);
-    if (plan == null || !mounted) return;
+    if (plan == null || !mounted || !identical(actions, _actions)) return;
+    final start = actions.openingSeq(plan);
+    final prompt = widget.controller.state.messages
+        .where((row) => row.role == ChatRole.user && row.seq == start)
+        .firstOrNull;
+    if (start == null || prompt == null) {
+      _notice('找不到这一轮的问题，请先加载更早消息', isError: true);
+      return;
+    }
     final choice = await showRetractDialog(
       context,
       plan: plan,
       hasDraft: !_draft.isBlank,
+      regenerate: true,
       title: '重新输出这一轮？',
       confirmLabel: '重新输出',
     );
     if (choice == null || !mounted) return;
-    await actions.regenerate(answer, prompt.text);
+    if (!identical(_actions, actions)) return;
+    await actions.regenerate(
+      answer,
+      prompt,
+      includeFiles: choice.includeFiles,
+      replaceDraft: choice.replaceDraft,
+    );
   }
 
   bool _fileBusy = false;

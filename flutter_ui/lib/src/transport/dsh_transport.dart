@@ -16,6 +16,12 @@ abstract interface class DshTransport {
   Future<void> close();
 }
 
+/// Optional backward paging capability for a live session.
+abstract interface class HistoryTransport {
+  bool get hasOlderHistory;
+  Future<void> loadOlderHistory();
+}
+
 abstract interface class ApprovalRejectionTransport {
   Future<void> rejectApproval(String requestId);
 }

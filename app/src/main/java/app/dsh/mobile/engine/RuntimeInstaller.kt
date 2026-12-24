@@ -124,10 +124,10 @@ class RuntimeInstaller(private val ctx: Context) {
         recoverInterruptedSwap()
         // ② 再处理「换装成功但引擎始终没进 Healthy」——它依赖 engine.old，
         //    与 ① 是两个独立窗口，判断依据也不同（那里是启动成功与否）。
-        recoverPendingHealth()
+        val manifest = readManifest()
+        recoverPendingHealth(manifest.runtime)
         // ③ 最后清掉上一次中断留下的临时目录（staging / zip 缓存）。
         cleanupInstallResidue()
-        val manifest = readManifest()
         val complete = EngineConfig.nodeBin(ctx).exists() && isRootComplete()
         if (complete) {
             // noruntime 版本可长期复用旧磁盘；先修复/确认前端 polyfill，再启动引擎。
@@ -137,6 +137,9 @@ class RuntimeInstaller(private val ctx: Context) {
             FrontendWarmup.healInstalled(ctx)
             val installed = readInstalled()
             val reuse = when {
+                // A runtime that just failed health confirmation must not immediately
+                // replace its own fallback. A different build remains eligible.
+                RuntimeRecovery.rejected(ctx.filesDir, manifest.runtime) -> true
                 // 简单包：只要运行时完整就复用；运行时更新只能显式触发。
                 manifest.packageName == "noruntime" -> true
                 // 完整包：包内版本更新时本地重装（无下载）。
@@ -220,7 +223,7 @@ class RuntimeInstaller(private val ctx: Context) {
      * 两次启动都未进入 Healthy（或当前 runtimes 不完整）→ 回滚 engine.old；
      * 第一次未确认只累加计数，避免用户强杀 App 造成误回滚。
      */
-    private fun recoverPendingHealth() {
+    private fun recoverPendingHealth(bundled: RuntimeInfo) {
         val marker = pendingMarker()
         val backup = backupDir()
         if (!marker.isFile) return
@@ -235,6 +238,13 @@ class RuntimeInstaller(private val ctx: Context) {
             Log.w(TAG, "runtime pending-health (attempt $attempts); keeping new runtime for one more boot")
             return
         }
+        // Do not hand a migrated v3 registry back to a 0.3 reader. Retain both
+        // copies for an explicit repair or a newer package, even after a failed boot.
+        if (RuntimeRecovery.wouldDowngradeWorkspace(ctx.filesDir, backup)) {
+            Log.w(TAG, "Skipping incompatible runtime rollback for v3 workspace registry")
+            return
+        }
+        val failed = readInstalled()
         Log.w(TAG, "runtime pending-health failed (attempts=$attempts, complete=$currentOk); rolling back")
         runCatching {
             backup.listFiles()?.forEach { old ->
@@ -243,6 +253,9 @@ class RuntimeInstaller(private val ctx: Context) {
                 if (!old.renameTo(current)) old.copyRecursively(current, overwrite = true)
             }
             restoreMetaBackups()
+            if (failed?.version == bundled.version && failed.source == "bundled") {
+                RuntimeRecovery.reject(ctx.filesDir, bundled)
+            }
             marker.delete()
             backup.deleteRecursively()
             Log.w(TAG, "runtime rolled back to previous version after failed boot")
