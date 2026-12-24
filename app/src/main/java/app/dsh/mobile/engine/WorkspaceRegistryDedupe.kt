@@ -68,7 +68,9 @@ internal object WorkspaceRegistryDedupe {
     internal fun healPaths(root: JSONObject, mapGuest: (String) -> String?): Int {
         WorkspaceRegistrySchema.validate(root)
         var changed = 0
-        val rows = root.getJSONObject("tables").optJSONObject("workspaces") ?: return 0
+        val tables = root.getJSONObject("tables")
+        if (!tables.has("workspaces") && WorkspaceRegistrySchema.version(root) == 3) return 0
+        val rows = tables.getJSONObject("workspaces")
         for (id in rows.keys()) {
             for (ws in WorkspaceRegistrySchema.resources(root, rows.getJSONObject(id))) {
                 val path = ws.getString("path")
@@ -122,8 +124,6 @@ internal object WorkspaceRegistryDedupe {
         }
         val tables = root.getJSONObject("tables").getJSONObject("workspaces")
         val global = root.getJSONObject("global")
-        // Leave the two-write transaction for the engine to finish; never publish a pending row.
-        if (global.has("pendingMutation")) return 0
         val order = WorkspaceRegistrySchema.ids(global, "workspaceIds")
         check(order.all { tables.has(it) }) { "Workspace order references a missing record" }
         val records = ArrayList<WorkspaceDedupe.Record>(tables.length())
@@ -143,6 +143,8 @@ internal object WorkspaceRegistryDedupe {
             )
         }
 
+        // Leave the two-write transaction for the engine to finish; never publish a pending row.
+        if (global.has("pendingMutation") && WorkspaceRegistrySchema.pendingId(global, order.toSet()) != null) return 0
         val plan = WorkspaceDedupe.plan(order, records)
         if (!plan.changed && plan.order == order) return 0
         val winners = plan.merges.mapTo(mutableSetOf()) { it.winner }

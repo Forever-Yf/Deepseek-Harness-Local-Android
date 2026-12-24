@@ -72,8 +72,8 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   # main 上新 push 取代旧构建，避免并发的 edge 发布互相覆盖（最新提交最终生效）；
-  # tag 构建不互相取消，避免半个正式发布。
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+  # 0.4 集成分支只测试最新候选，避免旧 APK 在排队时被误装。tag 构建仍互不取消。
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/integrate/dsh-0.4.') }}
 
 jobs:
   # ---------------------------------------------------------------------------

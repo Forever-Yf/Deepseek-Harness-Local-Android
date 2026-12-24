@@ -45,12 +45,7 @@ internal object WorkspaceRegistryMerge {
             val ids = state.ids("workspaceIds").toMutableSet()
             // A snapshot taken between DSH's two writes may contain a provisional row.
             // Follow WorkspaceRegistry.recoverPendingMutation before combining the two orders.
-            if (state.has("pendingMutation")) {
-                val pending = state.getJSONObject("pendingMutation")
-                val id = pending.get("workspaceId")
-                require(id is String && id !in ids && pending.opt("operation") in listOf("create", "delete")) {
-                    "Invalid pending workspace mutation"
-                }
+            WorkspaceRegistrySchema.pendingId(state, ids)?.let { id ->
                 records.remove(id)
                 state.remove("pendingMutation")
             }

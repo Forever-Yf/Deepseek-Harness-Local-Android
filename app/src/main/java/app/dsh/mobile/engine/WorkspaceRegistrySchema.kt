@@ -62,15 +62,8 @@ internal object WorkspaceRegistrySchema {
         val current = version(root) == 3
         val tables = root.getJSONObject("tables")
         val rows = if (tables.has("workspaces")) tables.getJSONObject("workspaces") else JSONObject()
-        if (tables.has("environments")) {
-            val environments = tables.getJSONObject("environments")
-            require(current || environments.length() == 0) { "Unexpected v2 environments" }
-            // An interrupted creation or migration can leave valid, unowned environments.
-            for (id in environments.keys()) {
-                require(id.isNotBlank()) { "Invalid environment ID" }
-                directories(environments.getJSONObject(id))
-            }
-        }
+        val environments = if (tables.has("environments")) tables.getJSONObject("environments") else null
+        require(current || environments == null || environments.length() == 0) { "Unexpected v2 environments" }
 
         val state = if (current && !root.isNull("global")) root.getJSONObject("global") else null
         val order = state?.let { ids(it, "workspaceIds") }.orEmpty()
@@ -82,13 +75,7 @@ internal object WorkspaceRegistrySchema {
             if (state.has("archivedSessionIds")) ids(state, "archivedSessionIds")
             if (state.has("pinnedSessionIds")) ids(state, "pinnedSessionIds")
         }
-        val pending = if (state != null && state.has("pendingMutation")) {
-            val marker = state.getJSONObject("pendingMutation")
-            val id = marker.opt("workspaceId")
-            require(id is String && id.isNotBlank() && id !in ordered &&
-                marker.opt("operation") in listOf("create", "delete")) { "Invalid pending workspace mutation" }
-            id
-        } else null
+        val pending = state?.let { pendingId(it, ordered) }
         val owners = hashSetOf<String>()
         val claimed = hashSetOf<String>()
         for (id in rows.keys()) {
@@ -106,6 +93,21 @@ internal object WorkspaceRegistrySchema {
             }
             require(sessions.all { claimed.add(it) }) { "Duplicate workspace session" }
         }
+        // An interrupted creation or migration can leave valid, unowned environments.
+        if (environments != null) for (id in environments.keys()) {
+            if (id in owners) continue
+            require(id.isNotBlank()) { "Invalid environment ID" }
+            directories(environments.getJSONObject(id))
+        }
+    }
+
+    fun pendingId(state: JSONObject, ordered: Set<String>): String? {
+        if (!state.has("pendingMutation")) return null
+        val marker = state.getJSONObject("pendingMutation")
+        val id = marker.opt("workspaceId")
+        require(id is String && id.isNotBlank() && id !in ordered &&
+            marker.opt("operation") in listOf("create", "delete")) { "Invalid pending workspace mutation" }
+        return id
     }
 
     fun ids(record: JSONObject, key: String): List<String> {
@@ -120,11 +122,11 @@ internal object WorkspaceRegistrySchema {
     /** Match WorkspaceRegistry.rewriteDirectoryRecords, including both environment timestamps. */
     fun addDirectory(root: JSONObject, row: JSONObject, path: String) {
         require(!row.has("defaultEnvironmentId")) { "Workspace already has an environment" }
+        require(GuestPaths.absolute(path) != null) { "Invalid workspace directory" }
         if (version(root) == 2) {
             row.put("path", path)
             return
         }
-        require(GuestPaths.absolute(path) != null) { "Invalid workspace directory" }
         val created = row.get("createdAt")
         require(created is String) { "Invalid workspace timestamp" }
         val tables = root.getJSONObject("tables")

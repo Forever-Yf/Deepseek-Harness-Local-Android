@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-工作区注册表「同 path 多认领」现场修复脚本（issue 应急版）。
+旧版 v2 工作区注册表「同 path 多认领」现场修复脚本。
+
+仅处理 unit.name 为 workspace、unit.version 为 2 且每行具有 path 的注册表。
+DSH 0.4 的 v3 环境允许多个工作区使用同一目录，本脚本拒绝对其进行处理。
 
 用途：不用等新 APK，直接从电脑上把手机里那张坏掉的 `storages/workspace.json`
 修好。适用于报错：
@@ -9,7 +12,7 @@
     workspace domain is inconsistent: path '<P>' is claimed by both
       workspace '<A>' and workspace '<B>'
 
-为什么必须这么修：上游 `validateStoredState` 把「一个 path 只能一个 workspace」
+为什么必须这么修：旧版上游 `validateStoredState` 把「一个 path 只能一个 workspace」
 当硬约束，抛在 `[cordis.init]` 里 → workspace / storage-domain /
 session-persistence 全 failed → workspaceRegistry 缺失 → session-controller /
 workspace-controller / ui-deliverables 全部 pending。用户看到「会话全没了」，
@@ -18,13 +21,13 @@ workspace-controller / ui-deliverables 全部 pending。用户看到「会话全
 用法（两种，任选）：
 
   1) 直接在手机上跑（设备已 root，且已装 python3 扩展）：
-       adb push fix_workspace_registry.py /data/local/tmp/
-       adb shell "python3 /data/local/tmp/fix_workspace_registry.py --apply"
+       adb push fix-workspace-registry.py /data/local/tmp/
+       adb shell "python3 /data/local/tmp/fix-workspace-registry.py --apply"
 
   2) 拉回电脑改好再推回去（需要 adb root）：
        adb root
        adb pull /data/user/0/app.dsh.mobile/files/dsh-home/storages/workspace.json ws.json
-       python fix_workspace_registry.py --file ws.json --apply     # 原地备份后改写
+       python fix-workspace-registry.py --file ws.json --apply     # 原地备份后改写
        adb push ws.json /data/local/tmp/ws.json
        adb shell "cp /data/local/tmp/ws.json /data/user/0/app.dsh.mobile/files/dsh-home/storages/workspace.json"
        adb shell "chown \\$(stat -c '%u:%g' /data/user/0/app.dsh.mobile/files/dsh-home/storages) /data/user/0/app.dsh.mobile/files/dsh-home/storages/workspace.json"
@@ -47,12 +50,24 @@ import time
 
 
 def norm_path(p):
-    s = (p or "").strip().replace("\\", "/")
-    while len(s) > 1 and s.endswith("/"):
-        s = s[:-1]
-    while "//" in s:
-        s = s.replace("//", "/")
-    return s
+    # Match WorkspaceDedupe.normPath. Backslashes and spaces are valid POSIX names.
+    absolute = p.startswith("/")
+    if not absolute:
+        p = p.replace("\\", "/")
+    return ("/" if absolute else "") + "/".join(x for x in p.split("/") if x and x != ".")
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def valid_ids(ids):
+    return isinstance(ids, list) and all(isinstance(i, str) and i.strip() for i in ids)
 
 
 def earlier(a, b):
@@ -88,7 +103,14 @@ def plan(order, records):
 
     for i in visit:
         src = records[i]
-        key = norm_path(src.get("path", ""))
+        if not isinstance(src, dict) or "defaultEnvironmentId" in src:
+            raise ValueError("expected a v2 workspace record")
+        path = src.get("path")
+        if not isinstance(path, str) or not path.strip() or "\x00" in path:
+            raise ValueError("expected a nonempty v2 workspace path")
+        if not valid_ids(src.get("sessionIds")):
+            raise ValueError("invalid workspace session list")
+        key = norm_path(path)
         w = winner_by_path.get(key)
         if w is None:
             winner_by_path[key] = i
@@ -118,16 +140,20 @@ def plan(order, records):
 
 
 def fix(root, apply=False):
+    unit = root.get("unit") if isinstance(root, dict) else None
+    if not isinstance(unit, dict) or unit.get("name") != "workspace" or unit.get("version") != 2:
+        raise ValueError("only workspace registry v2 is supported; v3 permits shared directories")
     global_ = root.get("global")
-    if not isinstance(global_, dict):
-        print("no global section; nothing to do")
-        return 0
-    tables = (root.get("tables") or {}).get("workspaces")
-    if not isinstance(tables, dict):
-        print("no workspaces table; nothing to do")
-        return 0
+    if not isinstance(global_, dict) or "pendingMutation" in global_:
+        raise ValueError("invalid or pending workspace state")
+    storage = root.get("tables")
+    if not isinstance(storage, dict) or "environments" in storage:
+        raise ValueError("expected v2 tables without environments")
+    tables = storage.get("workspaces")
+    order = global_.get("workspaceIds")
+    if not isinstance(tables, dict) or not valid_ids(order) or set(order) != set(tables) or len(order) != len(tables):
+        raise ValueError("invalid workspace order")
 
-    order = [x for x in (global_.get("workspaceIds") or []) if x]
     keep, merges, new_order = plan(order, tables)
     if not merges:
         print("registry is clean (no duplicate path); nothing to do")
@@ -142,6 +168,8 @@ def fix(root, apply=False):
 
     for w, l, _ in merges:
         root["tables"]["workspaces"].pop(l, None)
+        if global_.get("defaultWorkspaceId") == l:
+            global_["defaultWorkspaceId"] = w
     for i, r in keep.items():
         root["tables"]["workspaces"][i] = r
     global_["workspaceIds"] = new_order
@@ -150,7 +178,7 @@ def fix(root, apply=False):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Repair duplicate paths in v2 workspace registries only.")
     ap.add_argument("--file", default=os.environ.get("WS_REGISTRY") or (
         "/data/user/0/app.dsh.mobile/files/dsh-home/storages/workspace.json"))
     ap.add_argument("--apply", action="store_true", help="真的改写（默认只预览）")
@@ -162,12 +190,12 @@ def main():
     with io.open(a.file, encoding="utf-8") as f:
         text = f.read()
     try:
-        root = json.loads(text)
-    except Exception as e:
-        print("unparseable JSON (%s); refusing to touch it" % e)
+        root = json.loads(text, object_pairs_hook=unique_object)
+        changed = fix(root, apply=a.apply)
+    except ValueError as e:
+        print("refusing to modify registry: %s" % e, file=sys.stderr)
         return 2
 
-    changed = fix(root, apply=a.apply)
     if changed and a.apply:
         backup = a.file + ".before-dedupe-" + time.strftime("%Y%m%d-%H%M%S")
         shutil.copy2(a.file, backup)

@@ -4,7 +4,7 @@
 
 ## 现场
 
-上游 `dsh-workspace` 的 `WorkspaceRegistry.validateStoredState` 有一条硬约束：
+v2 时代上游 `dsh-workspace` 的 `WorkspaceRegistry.validateStoredState` 有一条硬约束：
 同一个 `path` 只能被一个 workspace 认领。违反时它 `throw`：
 
     workspace domain is inconsistent: path '/storage/emulated/0/-云更新网盘'
@@ -268,6 +268,13 @@ if os.path.isfile(FIX):
         "E3c 原子替换（半截 JSON 会让引擎彻底读不了注册表）")
     chk("force-stop" in fx,
         "E3d 文档写明必须先 force-stop（引擎把表当独占文件，运行中改会被内存态覆盖）")
+
+    chk('unit.get("version") != 2' in fx and '"defaultEnvironmentId" in src' in fx
+        and 'src.get("path", "")' not in fx,
+        "E4  仅允许 v2 path 记录，禁止将无 path 的 v3 环境按空字符串合并")
+    chk(0 <= seg.find("WorkspaceRegistrySchema.version(root) == 3") < seg.find("WorkspaceDedupe.plan(")
+        and "WorkspaceRegistrySchema.validate(root)" in seg,
+        "E5  App 合并时先识别 v3 并校验环境，旧路径合并仅用于 v2")
 
 print()
 if fails:
