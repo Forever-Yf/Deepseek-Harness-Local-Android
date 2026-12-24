@@ -291,7 +291,7 @@ window.__ModuleLoader__.load({
       var owner;
       for (var i = 0; i < turns.length; i++) {
         var row = turns[i];
-        if (typeof row.startSeq !== "number") continue;
+        if (typeof row.startSeq !== "number" || (typeof row.endSeq === "number" && seq > row.endSeq)) continue;
         if (row.startSeq <= seq && (owner === undefined || row.turn > owner)) owner = row.turn;
       }
       if (owner === undefined) return { turn: undefined, startSeq: undefined };
@@ -309,21 +309,29 @@ window.__ModuleLoader__.load({
      * @param {number} turn - 目标回合。
      * @returns {{files: number, incomplete: boolean, hasSnapshot: boolean}} 统计。
      */
-    function planFrom(turns, turn) {
-      var files = 0;
+    function planFrom(turns, turn, seq) {
+      var owner = turns.find(function (row) { return row.turn === turn; });
+      var paths = new Map();
+      var omitted = 0;
       var incomplete = false;
-      var hasSnapshot = false;
-      for (var i = 0; i < turns.length; i++) {
-        var row = turns[i];
-        if (row.turn === turn) hasSnapshot = true;
-        // 撤回会把这一段之后的每个回合一起回滚，所以"可能恢复不全"要看
-        // 所有这些回合的快照状态，而不只是被点中的那一个。原生端
-        // `planForSeq` 用的是同一套口径，两端必须说同一句话。
-        if (row.turn < turn) continue;
-        files += typeof row.files === "number" ? row.files : 0;
-        incomplete = incomplete || row.incomplete === true || row.truncated === true;
+      var skipped = [];
+      for (var row of turns) {
+        if (!owner || row.turn < turn) continue;
+        var entries = row.paths || [];
+        for (var entry of entries) if (!paths.has(entry.path)) paths.set(entry.path, entry);
+        omitted += Math.max(0, (row.files || 0) - entries.length);
+        incomplete = incomplete || !!(row.incomplete || row.truncated || row.pathsTruncated);
+        for (var skip of row.skipped || []) skipped.push(skip.path);
       }
-      return { files: files, incomplete: incomplete, hasSnapshot: hasSnapshot };
+      var plan = { files: paths.size + omitted, incomplete: incomplete, hasSnapshot: !!owner };
+      if (seq !== undefined) {
+        plan.previewId = owner && owner.previewId;
+        plan.paths = Array.from(paths.keys());
+        plan.skipped = skipped;
+        plan.partial = !!owner && owner.startSeq !== seq;
+        plan.canRestore = !!plan.previewId && !plan.partial && !incomplete && !omitted && paths.size > 0;
+      }
+      return plan;
     }
 
     /**
@@ -533,7 +541,7 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 回合里那条用户输入原文（重新输出时重发它）。
+     * 仅用于分享预览。重新输出必须用 replayText 精确定位。
      *
      * 优先用回合号精确匹配；快照里没有回合号时退回"seq 不大于回答的
      * 最后一条用户输入"，仍然是真实记录，不猜文本。
@@ -554,16 +562,12 @@ window.__ModuleLoader__.load({
         var source = node.data.source;
         if (!source || source.kind !== "user") continue;
         if (typeof turn === "number" && node.data.turn === turn) {
-          var exact = joinedText(node.data.content);
-          if (exact) return exact;
+          return joinedText(node.data.content);
         }
-        if (typeof answerSeq === "number" && typeof node.data.seq === "number") {
+        if (turn === undefined && typeof answerSeq === "number" && typeof node.data.seq === "number") {
           if (node.data.seq <= answerSeq && node.data.seq > fallbackSeq) {
-            var text = joinedText(node.data.content);
-            if (text) {
-              fallback = text;
-              fallbackSeq = node.data.seq;
-            }
+            fallback = joinedText(node.data.content);
+            fallbackSeq = node.data.seq;
           }
         }
       }
@@ -590,8 +594,28 @@ window.__ModuleLoader__.load({
       return undefined;
     }
 
+    // 重新发送只允许使用服务端本轮首条用户输入的精确序号。
+    // 输入框桥接只能提交文本。不能把附件名、上轮问题或草稿当成本轮提示。
+    function replayText(snapshot, startSeq) {
+      for (var key of snapshot.order || []) {
+        var node = snapshot.nodes.get(key);
+        if (!node || node.kind !== "user" || node.data?.seq !== startSeq) continue;
+        var parts = node.data.content;
+        if (node.data.source?.kind !== "user" || !Array.isArray(parts)) return "";
+        if (parts.some(function (block) { return block?.type !== "text" || typeof block.text !== "string"; })) {
+          return null;
+        }
+        return joinedText(parts);
+      }
+      return "";
+    }
+
     /** 一句话说清撤回会改什么文件。 */
     function describe(plan) {
+      if (plan.partial) return "本条是轮内插话，只撤回对话，保留这一轮的所有文件。";
+      if (plan.canRestore === false && (plan.files > 0 || plan.incomplete)) {
+        return "文件记录不完整，已停用文件回滚。只撤回对话，请手动核对改动。";
+      }
       if (!plan.hasSnapshot) return "这一轮没有留下文件记录，只能撤回对话文本。";
       if (plan.files === 0) return "没有可自动回滚的文件，只撤回对话文本。终端改动、附加目录和旧快照请手动核对。";
       var base = "将回滚 " + plan.files + " 个文件的改动。";
@@ -655,6 +679,9 @@ window.__ModuleLoader__.load({
 
     /** 已知失败码 → 一句人能读的话。界面只给普通文案，不把 kebab 错误码丢给用户。 */
     var ERROR_TEXT = {
+      "preview-changed": "会话或文件清单已变化，请核对更新后的范围再确认。",
+      "partial-turn": "本条是轮内插话，只能撤回对话。",
+      "snapshot-incomplete": "文件记录不完整，无法安全回滚。",
       "session-busy": "这一轮还在进行，等它停下来再试。",
       "session-not-found": "找不到这个会话了，可能已经被归档。",
       "target-not-found": "没有找到这条消息对应的记录，可能已经被撤回。",
@@ -702,7 +729,7 @@ window.__ModuleLoader__.load({
     function ConfirmDialog(props) {
       var plan = props.plan;
       var hasDraft = props.hasDraft;
-      var state = React.useState({ files: plan.files > 0 && !plan.incomplete, replace: true });
+      var state = React.useState({ files: plan.canRestore && !props.prompt, replace: true });
       var choice = state[0];
       var setChoice = state[1];
       var busy = React.useState(false);
@@ -737,15 +764,24 @@ window.__ModuleLoader__.load({
             role: "dialog",
             "aria-modal": "true",
             onClick: function (event) {
-              if (event.target === event.currentTarget) props.onClose();
+              if (!working && event.target === event.currentTarget) props.onClose();
             },
           },
           h(
             "div",
             { className: "dsh-rw-card" },
             h("h3", null, props.title || "撤回这条消息？"),
-            h("p", null, describe(plan)),
-            plan.files > 0
+            props.prompt ? h("div", null,
+              h("p", null, "将重新发送以下原问题。原会话草稿会保留，不会一起发送。"),
+              h("pre", { style: { whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "24vh", overflow: "auto" } }, props.prompt),
+            ) : null,
+            h("p", null, plan.canRestore && !choice.files ? "仅撤回对话，文件保持不变。" : describe(plan)),
+            plan.skipped?.length ? h("p", null, "未能核对：" + plan.skipped.join("、")) : null,
+            plan.canRestore ? h("details", null,
+              h("summary", null, "查看 " + plan.files + " 个文件（包括后续回合）"),
+              h("pre", { style: { whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "20vh", overflow: "auto" } }, plan.paths.join("\n")),
+            ) : null,
+            plan.canRestore
               ? h(
                   "div",
                   { className: "dsh-rw-line", onClick: toggleFiles },
@@ -753,7 +789,7 @@ window.__ModuleLoader__.load({
                   h(
                     "span",
                     null,
-                    "同时回滚这一轮改过的文件",
+                    "同时回滚本轮及后续回合的文件",
                     h(
                       "span",
                       { className: "dsh-rw-note", style: { display: "block" } },
@@ -762,7 +798,7 @@ window.__ModuleLoader__.load({
                   ),
                 )
               : null,
-            hasDraft
+            hasDraft && !props.prompt
               ? h(
                   "div",
                   null,
@@ -1200,6 +1236,9 @@ window.__ModuleLoader__.load({
             disabled: seq === undefined || !sessionId,
             onClick: function () {
               if (!actions || seq === undefined) return;
+              if ((data.content || []).some(function (block) { return block?.type !== "text"; })) {
+                notify("撤回后仅回填文字，请重新附上原文件。", true);
+              }
               void actions.rewind(sessionId, seq, {
                 title: "撤回这条消息？",
                 confirmLabel: "撤回",
@@ -1214,6 +1253,10 @@ window.__ModuleLoader__.load({
             disabled: seq === undefined || !sessionId,
             onClick: function () {
               if (!actions || seq === undefined) return;
+              if ((data.content || []).some(function (block) { return block?.type !== "text"; })) {
+                notify("这条消息包含附件，编辑前请另发并重新附上原文件。", true);
+                return;
+              }
               actions.beginEdit(sessionId, data.messageId || String(seq), seq, text);
             },
           }),
@@ -1362,7 +1405,19 @@ window.__ModuleLoader__.load({
           plan: spec.plan,
           hasDraft: spec.hasDraft,
           failPrefix: spec.failPrefix,
-          onConfirm: spec.run,
+          key: spec.plan.previewId,
+          prompt: spec.prompt,
+          onConfirm: async function (files, replace) {
+            try {
+              return await spec.run(files === true && spec.plan.canRestore, replace);
+            } catch (error) {
+              if (error?.code === "preview-changed") {
+                overlays.set(null);
+                await spec.refresh();
+              }
+              throw error;
+            }
+          },
           onClose: function () {
             overlays.set(null);
           },
@@ -1446,6 +1501,7 @@ window.__ModuleLoader__.load({
           requestId: newRequestId("rewind"),
           seq: spec.seq,
           includeFiles: spec.includeFiles === true,
+          ...(spec.previewId ? { previewId: spec.previewId } : {}),
           force: false,
         },
       });
@@ -1460,18 +1516,28 @@ window.__ModuleLoader__.load({
       var childId = value && value.childSessionId;
       if (!childId) throw new Error("宿主没有返回新的会话");
       var carried = spec.text ? spec.text : "";
-      if (carried) {
+      var skipped = value.files?.skipped || [];
+      if (spec.sendNow === true) {
+        // 草稿归原会话所有。部分恢复失败时只预填，绝不提交混合消息。
+        if (carried) publishDraft(childId, carried, !skipped.length);
+      } else if (carried) {
         // "保留草稿"保留的是人刚才所在那个会话里的草稿：分叉是新会话，草稿不会
         // 自己跟过去，必须由这里搬。只读分叉自己的草稿会把原文当唯一内容，
         // 人就以为草稿被吞了。
         var base = spec.replaceDraft === false ? readDraft(spec.sessionId) : "";
         if (base.trim() === "" && spec.replaceDraft === false) base = readDraft(childId);
         var next = spec.replaceDraft === false && base.trim() !== "" ? base.trimEnd() + "\n\n" + carried : carried;
-        publishDraft(childId, next, spec.sendNow === true);
-      } else if (spec.sendNow === true) {
-        publishDraft(childId, readDraft(childId), true);
+        publishDraft(childId, next, false);
       }
-      openSession(ctx, childId);
+      try {
+        if (!openSession(ctx, childId)) throw new Error("未能打开新会话，请手动打开并核对草稿。");
+      } catch (error) {
+        pendingSends.delete(childId);
+        throw error;
+      }
+      if (skipped.length) notify("这些文件未恢复，请手动核对：" + skipped.map(function (item) {
+        return item.path;
+      }).join("、"), true);
       return value;
     }
 
@@ -1503,8 +1569,9 @@ window.__ModuleLoader__.load({
         rewind: async function (sessionId, seq, opts) {
           var turns = await readTurns(ctx, sessionId);
           var located = locateTurn(turns, seq);
-          var plan = planFrom(turns, located.turn);
+          var plan = planFrom(turns, located.turn, seq);
           openConfirm({
+            refresh: () => this.rewind(sessionId, seq, opts),
             title: opts.title,
             confirmLabel: opts.confirmLabel,
             failPrefix: opts.failPrefix,
@@ -1515,6 +1582,7 @@ window.__ModuleLoader__.load({
                 sessionId: sessionId,
                 seq: seq,
                 includeFiles: includeFiles,
+                previewId: plan.previewId,
                 text: opts.draft,
                 replaceDraft: replaceDraft,
                 sendNow: false,
@@ -1538,8 +1606,9 @@ window.__ModuleLoader__.load({
         beginEdit: async function (sessionId, messageId, seq, text) {
           var turns = await readTurns(ctx, sessionId);
           var located = locateTurn(turns, seq);
-          var plan = planFrom(turns, located.turn);
+          var plan = planFrom(turns, located.turn, seq);
           openConfirm({
+            refresh: () => this.beginEdit(sessionId, messageId, seq, text),
             title: "编辑这条消息？",
             confirmLabel: "开始编辑",
             failPrefix: "编辑失败",
@@ -1552,6 +1621,7 @@ window.__ModuleLoader__.load({
                 sessionId: sessionId,
                 seq: seq,
                 includeFiles: includeFiles,
+                previewId: plan.previewId,
                 text: text,
                 replaceDraft: replaceDraft,
                 sendNow: false,
@@ -1589,8 +1659,7 @@ window.__ModuleLoader__.load({
         /**
          * 重新输出：回滚这一轮的文件改动，然后重发原来的问题。
          *
-         * 默认回滚文件 —— 重新输出必须从干净的起点开始，否则模型看到的
-         * 会是这一轮自己改过的文件。
+         * 先核对原问题，默认保留所有文件。
          */
         regenerate: async function (sessionId, messageId, snapshot) {
           if (!snapshot || !snapshot.nodes) {
@@ -1604,28 +1673,43 @@ window.__ModuleLoader__.load({
             notify("这一轮没有留下回合记录，无法重新输出", true);
             return;
           }
-          var prompt = promptOfTurn(snapshot, located.turn, seq);
-          if (!prompt) {
+          var row = turns.find(function (entry) { return entry.turn === located.turn; });
+          var answerTurn = assistantTurnOf(snapshot, messageId);
+          if (!row || (typeof answerTurn === "number" && answerTurn !== located.turn)
+              || row.canReplay === false || row.userSeqs?.length > 1) {
+            notify("这一轮包含插话或没有独立的用户输入，请核对后手动重发。", true);
+            return;
+          }
+          var prompt = replayText(snapshot, located.startSeq);
+          if (prompt === null) {
+            notify("这条消息包含附件或其他内容，网页端无法原样重发。请重新附上文件后发送。", true);
+            return;
+          }
+          if (!prompt.trim()) {
             notify("找不到这一轮的问题原文，无法重新输出", true);
             return;
           }
-          var plan = planFrom(turns, located.turn);
+          var plan = planFrom(turns, located.turn, located.startSeq);
           openConfirm({
+            prompt: prompt,
+            refresh: () => this.regenerate(sessionId, messageId, snapshot),
             title: "重新输出这一轮？",
             confirmLabel: "重新输出",
             failPrefix: "重新输出失败",
             plan: plan,
             hasDraft: readDraft(sessionId).trim() !== "",
             run: async function (includeFiles, replaceDraft) {
-              await runRewind(ctx, {
+              var value = await runRewind(ctx, {
                 sessionId: sessionId,
                 seq: located.startSeq,
                 includeFiles: includeFiles,
+                previewId: plan.previewId,
                 text: prompt,
                 replaceDraft: replaceDraft,
                 sendNow: true,
               });
-              notify("已回到这一轮的起点并重新发送");
+              if (value.files?.skipped?.length) notify("文件恢复未完成，原问题已填入但未发送，请核对后再发送。", true);
+              else notify("已打开新会话，准备重发原问题");
             },
           });
         },

@@ -118,6 +118,33 @@ class ChatRecoveryTest {
         assertEquals(2, root.getJSONObject("tables").getJSONObject("environments").length())
     }
 
+    @Test fun previewsOnlyConfirmedOwnersWithoutEditingRegistry() {
+        val root = ChatRecovery.newRegistry()
+        val known = add(root, "known", "/shared")
+        add(root, "other", "/shared")
+        val matching = orphan("good", "/shared", known.getString("defaultEnvironmentId"))
+        val removed = orphan("removed", "/shared", "removed-owner")
+        val ambiguous = orphan("ambiguous", "/shared")
+        val before = root.toString()
+        val preview = ChatRecovery.preview(root, listOf(removed, matching, ambiguous)) { null }
+        assertEquals(listOf(matching), preview.eligible)
+        assertEquals(2, preview.skipped)
+        assertEquals(before, root.toString())
+        val missing = ChatRecovery.preview(ChatRecovery.newRegistry(), listOf(matching)) { null }
+        assertTrue(missing.eligible.isEmpty())
+        assertEquals(1, missing.skipped)
+    }
+
+    @Test fun changesWhileConfirmingCannotExpandOrRedirectRecovery() {
+        val a = orphan("a", "/a", "ea")
+        val b = orphan("b", "/b", "eb")
+        val c = orphan("c", "/c", "ec")
+        val found = listOf(a, b, c)
+        val afterStop = listOf(a, b.copy(environmentId = "other"), orphan("new", "/c", "ec"))
+        assertEquals(listOf(a), ChatRecovery.stillEligible(found, afterStop))
+        assertTrue(ChatRecovery.stillEligible(found, emptyList()).isEmpty())
+    }
+
     @Test fun recoveryAddsDirectoriesInTheExistingRegistryFormat() {
         for (version in listOf(2, 3)) {
             val root = ChatRecovery.newRegistry()

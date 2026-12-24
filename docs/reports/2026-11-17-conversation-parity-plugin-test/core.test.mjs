@@ -544,3 +544,205 @@ test("额外目录与不匹配的版本保护不允许归属给本轮", async ()
   assert.deepEqual(diff.files, []);
   assert.deepEqual(diff.skipped, [{ path: ".", reason: "outside-workspace" }]);
 });
+
+test("补丁预检、取消和正式执行不重复消耗回合预算，超额只记录实际写入", async () => {
+  const cwd = await workspace();
+  const store = new BlobStore(await snapRoot());
+  const changes = new TurnChanges(cwd, { maxTurnBytes: 33 });
+  const paths = Array.from({ length: 34 }, (_, index) => path.join(cwd, String(index)));
+  for (const file of paths) await fsp.writeFile(file, "x");
+  const cancelled = {};
+  for (const file of paths) await changes.prepare(cancelled, file, "delete");
+  assert.equal(changes.bytes, 0);
+  changes.finish(cancelled);
+  assert.equal(changes.reserved, 0);
+  assert.equal(changes.skipped.size, 0);
+  const actor = {};
+  for (const file of paths) await changes.prepare(actor, file, "delete");
+  for (const file of paths) {
+    await changes.prepare(actor, file, "delete");
+    await fsp.unlink(file);
+    changes.observed(actor, file, { kind: "absent" });
+  }
+  const diff = await diffTurn({ changes, store });
+  assert.equal(diff.files.length, 33);
+  assert.equal(changes.bytes, 33);
+  assert.equal(changes.reserved, 0);
+  assert.deepEqual(diff.skipped, [{ path: "33", reason: "turn-limit" }]);
+  const malformed = { version: 2, turn: 1, sessionId: "s", cwd, ...diff };
+  assert.deepEqual(turnRow(1, 3, malformed).skipped, diff.skipped);
+  assert.deepEqual(planRewind([malformed], 1, "s").skipped, diff.skipped);
+});
+
+test("移动的源文件已被他人修改或超出工作区时不单独删除目标", async () => {
+  const cwd = await workspace();
+  const dir = await snapRoot();
+  const store = new BlobStore(dir);
+  await record(dir, cwd, 1, { "new.txt": "另一个编辑器的改动" }, store);
+  for (const reason of ["interleaved-write", "outside-workspace", "turn-limit"]) {
+    const manifests = await readManifests(dir);
+    manifests[0].skipped = [{ path: "old.txt", reason }];
+    const { plan, skipped } = planRewind(manifests, 1, "s");
+    assert.equal(skipped[0].reason, reason);
+    assert.equal((await restoreFile({ cwd, store, item: plan[0] })).ok, false);
+    assert.equal(await fsp.readFile(path.join(cwd, "new.txt"), "utf8"), "另一个编辑器的改动");
+  }
+});
+
+test("快照缺失或校验失败时整组预检停止，不能因名字排序先删移动目标", async () => {
+  const cwd = await workspace();
+  const dir = await snapRoot();
+  const store = new BlobStore(dir);
+  await fsp.writeFile(path.join(cwd, "z.txt"), "old");
+  await record(dir, cwd, 1, { "a.txt": "changed", "z.txt": null }, store);
+  const { plan } = planRewind(await readManifests(dir), 1);
+  const blob = path.join(store.blobDir, plan.find((item) => item.path === "z.txt").target.blob);
+  assert.deepEqual(await detectConflicts({ cwd, plan, store }), []);
+  await fsp.writeFile(blob, "nope");
+  assert.deepEqual(await detectConflicts({ cwd, plan, store }), [{ path: "z.txt", reason: "blob-invalid" }]);
+  await fsp.unlink(blob);
+  const conflicts = await detectConflicts({ cwd, plan, store });
+  assert.deepEqual(conflicts, [{ path: "z.txt", reason: "blob-missing" }]);
+  const stopped = await rewindForkFirst({
+    plan: { items: plan, conflicts }, force: true, fork: async () => ({ sessionId: "child" }),
+    restore: () => assert.fail("不得执行剩余文件"),
+  });
+  assert.equal(stopped.files.skipped.length, 2);
+  assert.equal(await fsp.readFile(path.join(cwd, "a.txt"), "utf8"), "changed");
+});
+
+test("先还原并核实移动原件，原件恢复失败时保留新文件", async () => {
+  const cwd = await workspace();
+  const dir = await snapRoot();
+  const store = new BlobStore(dir);
+  await fsp.writeFile(path.join(cwd, "z.txt"), "old");
+  await record(dir, cwd, 1, { "a.txt": "changed", "z.txt": null }, store);
+  const { plan } = planRewind(await readManifests(dir), 1);
+  const input = { plan: { items: plan, conflicts: [] }, fork: async () => ({ sessionId: "child" }) };
+  const failed = await rewindForkFirst({
+    ...input,
+    restore: ({ item }) => {
+      assert.equal(item.path, "z.txt");
+      return { path: item.path, reason: "EACCES", ok: false };
+    },
+  });
+  assert.deepEqual(failed.files.skipped.map((s) => s.reason), ["EACCES", "restore-stopped"]);
+  const result = await rewindForkFirst({
+    ...input,
+    restore: async ({ item }) => {
+      if (item.path === "a.txt") assert.equal(await fsp.readFile(path.join(cwd, "z.txt"), "utf8"), "old");
+      return restoreFile({ cwd, store, item });
+    },
+  });
+  assert.deepEqual(result.files.restored.map((entry) => entry.path), ["z.txt", "a.txt"]);
+  assert.equal(fs.existsSync(path.join(cwd, "a.txt")), false);
+});
+
+// 用原始插件注册真正的服务方法，仅替换 Cordis 外壳和临时会话存储。
+async function hostForTest(t) {
+  const root = await snapRoot();
+  const dir = path.join(root, "android-plugins", "turn-rewind");
+  const protocol = path.join(root, "lib/node_modules/@deepseek-ai/dsh-typert-protocol/lib");
+  await fsp.mkdir(dir, { recursive: true });
+  await fsp.mkdir(protocol, { recursive: true });
+  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  for (const name of ["index.js", "core.js", "package.json"]) {
+    const source = new URL("../../../app/src/main/assets/android-plugins/turn-rewind/" + name, import.meta.url);
+    await fsp.copyFile(source, path.join(dir, name));
+  }
+  await fsp.writeFile(path.join(protocol, "index.js"), "exports.TypertRemoteService = class {};");
+  const { pathToFileURL } = await import("node:url");
+  const { apply } = await import(pathToFileURL(path.join(dir, "index.js")).href);
+  const events = [];
+  const add = (type, data) => events.push({ seq: events.length, type, data });
+  const sessionDir = path.join(root, "turn-rewind", "s");
+  const handlers = {};
+  const forks = [];
+  let service;
+  const ctx = {
+    on: (key, cb) => { handlers[key] = cb; },
+    effect() {}, logger: console,
+    plugin: (K) => { service = K.prototype; },
+    get: (name) => ctx[name],
+    sessionPersistence: {
+      stat: () => ({ header: { cwd: root } }),
+      open: () => ({ read: () => ({ events }), close() {} }),
+    },
+    sessionController: {
+      fork: ({ atSeq }) => {
+        forks.push(atSeq);
+        return { sessionId: "child" };
+      },
+    },
+  };
+  const old = process.env.DSH_HOME;
+  try {
+    process.env.DSH_HOME = root;
+    await apply(ctx);
+  } finally {
+    if (old === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = old;
+  }
+  const turn = async (turn, sources, files) => {
+    add("turn/start", { turn });
+    for (const kind of sources) add("user/message", { source: { kind } });
+    add("turn/end", { turn });
+    await record(sessionDir, root, turn, files, new BlobStore(sessionDir));
+  };
+  const list = async () => (await service.list({ sessionId: "s" })).value;
+  const rewind = (previewId, seq = 2, includeFiles = true) => service.rewind({
+    sessionId: "s", requestId: "test", seq, includeFiles, previewId,
+  });
+  add("configuration", {});
+  return { root, turn, list, rewind, forks, ctx, add };
+}
+
+test("宿主预览包含自动和重试回合，确认版本与完整后缀绑定", async (t) => {
+  const { root, list, turn, rewind, forks } = await hostForTest(t);
+  await turn(1, ["user"], { first: "A" });
+  const stale = await list();
+  await turn(2, ["goal"], { next: "B" });
+  await turn(3, ["retry"], { retry: "C" });
+  const current = await list();
+  assert.deepEqual(current.turns.map((row) => row.startSeq), [2, null, null]);
+  assert.deepEqual(current.turns.map((row) => row.endSeq), [3, 6, 9]);
+  assert.deepEqual(current.turns.flatMap((row) => row.paths.map((entry) => entry.path)), ["first", "next", "retry"]);
+  assert.ok(current.turns.every((row) => row.previewId === current.previewId));
+  assert.equal((await rewind(stale.previewId)).error.code, "preview-changed");
+  assert.equal((await rewind(undefined)).error.code, "preview-changed");
+  assert.equal(forks.length, 0);
+  assert.equal(await fsp.readFile(path.join(root, "next"), "utf8"), "B");
+  const result = await rewind(current.previewId);
+  assert.equal(result.value.files.restored.length, 3);
+  assert.deepEqual(forks, [0]);
+  assert.equal((await rewind(current.previewId)).value.replayed, true);
+  assert.deepEqual(forks, [0]);
+});
+
+test("插话不可借整轮快照撤回，纯文本分叉仍保留前一步", async (t) => {
+  const { root, list, turn, rewind, forks } = await hostForTest(t);
+  await turn(1, ["user", "user"], { a: "first", b: "later" });
+  const preview = await list();
+  assert.deepEqual(preview.turns[0].userSeqs, [2, 3]);
+  assert.equal(preview.turns[0].canReplay, false);
+  assert.equal((await rewind(preview.previewId, 3)).error.code, "partial-turn");
+  assert.equal(forks.length, 0);
+  assert.equal((await rewind(preview.previewId, 3, false)).value.files.applied, false);
+  assert.deepEqual(forks, [2]);
+  assert.equal(await fsp.readFile(path.join(root, "a"), "utf8"), "first");
+  assert.equal(await fsp.readFile(path.join(root, "b"), "utf8"), "later");
+});
+
+test("分叉期间追加新回合，既有分叉保留但文件原样不动", async (t) => {
+  const { ctx, add, turn, list, rewind, root } = await hostForTest(t);
+  await turn(1, ["user"], { a: "first" });
+  const preview = await list();
+  ctx.sessionController.fork = () => {
+    add("turn/start", { turn: 2 });
+    return { sessionId: "child" };
+  };
+  const result = await rewind(preview.previewId);
+  assert.equal(result.value.files.applied, false);
+  assert.deepEqual(result.value.files.skipped.map((entry) => entry.path), ["a"]);
+  assert.equal(await fsp.readFile(path.join(root, "a"), "utf8"), "first");
+});

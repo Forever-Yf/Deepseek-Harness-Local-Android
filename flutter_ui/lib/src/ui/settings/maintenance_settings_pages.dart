@@ -235,6 +235,12 @@ class _BackupSettingsPageState extends State<BackupSettingsPage> {
       if (mounted) setState(() => _note = note);
     } on PlatformException catch (error) {
       if (mounted) {
+        final detail = error.details;
+        if (error.code == 'backup_validation' && detail is String) {
+          // Android only sends a localized diagnostic and bounded identifiers.
+          setState(() => _note = detail);
+          return;
+        }
         setState(
           () => _note = switch (error.message) {
             'not_a_zip' => '所选文件不是可用的 ZIP 备份',
@@ -307,17 +313,27 @@ class _BackupSettingsPageState extends State<BackupSettingsPage> {
   });
 
   Future<void> _recover() => _operate(() async {
-    final found = await _channel.invokeMethod<int>('backupScan');
+    final plan = await _read('backupScan', {'details': true});
     if (!mounted) return null;
-    if (found == null) throw StateError('Recovery scan unavailable');
-    if (found == 0) return '未找到可恢复的会话';
-    if (!await _confirm(context, '恢复 $found 个会话？', '恢复期间会暂时停止本机引擎。', '恢复') ||
-        !mounted) {
-      return '已取消恢复';
-    }
+    final found = _count(plan['recoverable']);
+    final skipped = _count(plan['skipped']);
+    final reason = skipped > 0 ? '有 $skipped 个会话无法确认所属工作区，已跳过。' : '';
+    if (found == 0) return reason.isEmpty ? '未找到可恢复的会话' : reason;
+    final confirmed = await _confirm(
+      context,
+      '恢复 $found 个会话？',
+      '${reason}恢复期间会暂时停止本机引擎。',
+      '恢复',
+    );
+    if (!confirmed || !mounted) return '已取消恢复';
     final count = await _channel.invokeMethod<int>('backupRecover');
     if (count == null) throw StateError('Recovery result unavailable');
-    return '已恢复 $count 个会话';
+    final changed = found - count;
+    return [
+      '已恢复 $count 个会话。',
+      if (skipped > 0) reason,
+      if (changed > 0) '有 $changed 个会话在扫描后发生变化，已跳过。请重新扫描。',
+    ].join();
   });
 
   @override

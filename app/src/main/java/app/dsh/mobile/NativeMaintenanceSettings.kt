@@ -13,6 +13,7 @@ import app.dsh.mobile.engine.ChatImportLayer
 import app.dsh.mobile.engine.ChatRecovery
 import app.dsh.mobile.engine.DataExport
 import app.dsh.mobile.engine.EngineConfig
+import app.dsh.mobile.engine.EngineSupervisor
 import app.dsh.mobile.engine.OpenBridge
 import app.dsh.mobile.engine.RepoConfig
 import app.dsh.mobile.engine.WorkspaceExportRequest
@@ -35,6 +36,7 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
     private val app get() = activity.application as DshApp
     private val io = Executors.newSingleThreadExecutor()
     private val workspacePicker = WorkspaceExportPicker(activity)
+    private val restorePrompt = RestorePrompt(activity)
     private data class PendingPick(
         val action: String,
         val result: MethodChannel.Result,
@@ -85,9 +87,11 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
             "backupProgress" -> result.success(progress)
             "backupScan" -> background(result) {
                 recovery = null
-                val orphans = ChatRecovery.scan(activity).orphans
-                recovery = orphans
-                orphans.size
+                val plan = ChatRecovery.preview(activity)
+                recovery = plan.eligible
+                if (call.argument<Boolean>("details") == true) {
+                    mapOf("recoverable" to plan.eligible.size, "skipped" to plan.skipped)
+                } else plan.eligible.size
             }
             "backupRecover" -> background(result) {
                 val orphans = checkNotNull(recovery)
@@ -300,7 +304,7 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
             checkNotNull(activity.contentResolver.openInputStream(uri)).use { input ->
                 BackupLimits.cache(input, temp)
             }
-            val summary = app.restoreBackup(temp, ::updateProgress)
+            val summary = app.restoreBackup(temp, ::updateProgress, confirm = restorePrompt::confirm)
             return mapOf("status" to "done", "sessions" to summary.sessionFiles, "workspaces" to summary.workspaceFiles,
                 "attachmentFiles" to summary.attachmentFiles, "titleFiles" to summary.titleFiles,
                 "kept" to summary.overwritten, "preferences" to summary.preferenceCount,
@@ -326,13 +330,20 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
                 finished()
                 response.fold(onSuccess) { error ->
                     val message = (error as? BackupSizeException)?.reason ?: error.message
-                    result.error("settings_operation_failed", message, null)
+                    val detail = when (error) {
+                        is EngineSupervisor.MaintenanceStopException ->
+                            activity.getString(R.string.recover_engine_busy)
+                        else -> activity.backupDiagnostic(message)
+                    }
+                    if (detail != null) result.error("backup_validation", null, detail)
+                    else result.error("settings_operation_failed", message, null)
                 }
             }
         }
     }
 
     fun close() {
+        restorePrompt.close()
         workspacePicker.close()
         picker = null
         io.shutdown()

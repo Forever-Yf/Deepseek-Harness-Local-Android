@@ -132,6 +132,29 @@ object ChatRecovery {
         return ScanResult(orphans.sortedByDescending { it.createdAt }, registered.size, total)
     }
 
+    internal data class Preview(val eligible: List<Orphan>, val skipped: Int)
+
+    internal fun preview(ctx: Context): Preview {
+        val found = scan(ctx).orphans
+        val file = File(EngineConfig.dshHome(ctx), REGISTRY)
+        val root = if (file.exists()) JSONObject(file.readText()) else newRegistry()
+        return preview(root, found) { EngineConfig.guestToHost(ctx, it) }
+    }
+
+    // Use the write path on an isolated snapshot so missing environment owners,
+    // ambiguous directories and already registered conversations do not inflate
+    // the number offered for recovery.
+    internal fun preview(root: JSONObject, found: List<Orphan>, mapGuest: (String) -> String?): Preview {
+        val eligible = mutableListOf<Orphan>()
+        attachOrphans(JSONObject(root.toString()), found, { eligible.add(it) }, mapGuest)
+        return Preview(eligible, found.size - eligible.size)
+    }
+
+    internal fun stillEligible(confirmed: List<Orphan>, latest: List<Orphan>): List<Orphan> {
+        val remaining = latest.toHashSet()
+        return confirmed.filter { remaining.remove(it) }
+    }
+
     /**
      * 恢复：把扫描到的会话登记回工作区注册表。
      *
@@ -139,13 +162,16 @@ object ChatRecovery {
      */
     fun recover(ctx: Context, orphans: List<Orphan>): Int {
         if (orphans.isEmpty()) return 0
+        // The engine is stopped now. A session can have changed owners or
+        // disappeared while confirmation was visible. Never expand that consent.
+        val confirmed = stillEligible(orphans, scan(ctx).orphans)
+        if (confirmed.isEmpty()) return 0
         val home = EngineConfig.dshHome(ctx)
         val registryFile = File(home, REGISTRY)
         val root: JSONObject
         if (registryFile.isFile) {
             root = runCatching { JSONObject(registryFile.readText()) }.getOrElse {
-                Log.e(TAG, "registry unreadable: ${it.message}", it)
-                return 0
+                throw java.io.IOException("Cannot read workspace registry")
             }
         } else {
             // 注册表不存在：按引擎的最小结构新建
@@ -154,52 +180,30 @@ object ChatRecovery {
         }
 
         val added = runCatching {
-            attachOrphans(root, orphans) { EngineConfig.guestToHost(ctx, it) }
+            attachOrphans(root, confirmed) { EngineConfig.guestToHost(ctx, it) }
         }.getOrElse {
-            Log.e(TAG, "Refusing to modify invalid workspace registry", it)
-            return 0
+            throw java.io.IOException("Cannot update workspace registry")
         }
         if (added == 0) return 0
 
-        // ⚠️ v1.4.7（用户实测反馈，关键）：**引擎把 workspace.json 当独占文件**。
-        // 它启动时读一次进内存，之后只在「发生变更」时整份写回 —— 既不监视文件，
-        // 写回前也不比对时间戳。所以我们在外部改完这个文件后，只要引擎再次发生
-        // 任何会话/工作区变更，就会用**旧内存状态**把我们的修改整份抹掉：
-        //
-        //   外部写入 7 个工作区 → 引擎某次变更写回 → 只剩内存里的 1 个
-        //   → engine.log 一个字都没有 → 用户以为历史丢了 → 卸载重装 → 真没了
-        //
-        // 用户实测：13:04:35 和 13:07:39 两次都被抹掉，条目从 7 回落到 1。
-        //
-        // 应对（三层）：
-        //   ① 写前把原文件备份一份（用户现在完全没有回退手段）；
-        //   ② 保存写入前的 mtime + 内容摘要，供调用方检测是否被引擎覆盖；
-        //   ③ **调用方必须重启引擎**（见 SettingsActivity），让引擎重新从磁盘读。
-        //      这是唯一正确的顺序：先停引擎 → 改文件 → 起引擎。
-        runCatching {
-            val backup = File(registryFile.parentFile, "workspace.json.before-recover")
-            registryFile.copyTo(backup, overwrite = true)
-            Log.i(TAG, "registry backed up to ${backup.absolutePath}")
-        }.onFailure { Log.w(TAG, "registry backup failed: ${it.message}") }
-
-        // 原子写回（临时文件 + rename，避免半截 JSON 让引擎彻底读不了注册表）
-        val tmp = File(registryFile.parentFile, ".workspace.json.recover-tmp")
+        // Both screens use DshApp.withEngineStopped. Leave the original intact
+        // if the backup or the atomic replacement fails.
+        if (registryFile.isFile) {
+            registryFile.copyTo(File(registryFile.parentFile, "workspace.json.before-recover"), overwrite = true)
+        }
+        val tmp = File.createTempFile(".workspace-recover-", ".tmp", registryFile.parentFile)
         try {
             tmp.writeText(root.toString(2) + "\n", StandardCharsets.UTF_8)
-            if (!tmp.renameTo(registryFile)) {
-                tmp.copyTo(registryFile, overwrite = true)
-                tmp.delete()
-            }
+            Files.move(tmp.toPath(), registryFile.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
             Log.i(TAG, "recovered $added session(s)")
             // 记下写入后的状态，供 verifyNotOverwritten() 在重启前确认引擎没抢写
             runCatching {
                 File(registryFile.parentFile, ".workspace.json.recover-stamp")
                     .writeText(registryFile.length().toString() + "|" + registryFile.lastModified().toString())
             }
-        } catch (e: Exception) {
-            runCatching { tmp.delete() }
-            Log.e(TAG, "registry write failed: ${e.message}", e)
-            return 0
+        } finally {
+            tmp.delete()
         }
         return added
     }
@@ -237,6 +241,7 @@ object ChatRecovery {
     internal fun attachOrphans(
         root: JSONObject,
         orphans: List<Orphan>,
+        onAttach: (Orphan) -> Unit = {},
         mapGuest: (String) -> String?,
     ): Int {
         WorkspaceRegistrySchema.validate(root)
@@ -293,6 +298,7 @@ object ChatRecovery {
             for (i in 0 until current.length()) updated.put(current.getString(i))
             row.put("sessionIds", updated).put("updatedAt", now)
             registered.add(orphan.sessionId)
+            onAttach(orphan)
             added++
         }
         WorkspaceRegistrySchema.validate(root)

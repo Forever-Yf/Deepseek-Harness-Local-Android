@@ -894,3 +894,115 @@ test("the notice keeps a real 48px touch target on a phone", () => {
   // 主题色只走 rc.2 真实存在的 --dsw-alias-*。
   assert.match(css, /--dsw-alias-label-secondary/, "文字要用 rc.2 的前景令牌");
 });
+
+function replayScenario(content, rows) {
+  const harness = loadPlugin();
+  const t = harness.plugin.__test;
+  const ctx = fakeCtx(harness, { ok: true, value: { childSessionId: "new", files: {} } });
+  const actions = t.createActions(ctx);
+  const turns = rows ?? [
+    { turn: 1, startSeq: 3, endSeq: 8, previewId: "v1", userSeqs: [3], canReplay: true },
+    { turn: 2, startSeq: 10, endSeq: 14, previewId: "v1", userSeqs: [10], canReplay: true },
+  ];
+  ctx.remote.turnRewind.list = async () => ({ ok: true, value: { turns } });
+  const user = (turn, seq, parts) => ({ kind: "user", data: { turn, seq, source: { kind: "user" }, content: parts } });
+  const snapshot = {
+    order: ["old", "question", "answer"],
+    nodes: new Map([
+      ["old", user(1, 3, [{ type: "text", text: "上一轮的问题" }])],
+      ["question", user(2, 10, content)],
+      ["answer", { kind: "assistant-step", data: { turn: 2, finalNode: { messageId: "a", seq: 13 } } }],
+    ]),
+  };
+  return { harness, t, ctx, turns, snapshot, actions };
+}
+
+test("图文、纯图、文件和缺失开场消息均不得借用上一轮，也不得只提交文字", async () => {
+  const photo = { type: "image", attachment: { id: "photo" } };
+  for (const parts of [
+    [photo], [photo, { type: "text", text: "描述这张图" }], [{ type: "file", attachment: { id: "doc" } }], [],
+  ]) {
+    const { harness, t, actions, snapshot } = replayScenario(parts);
+    if (!parts.length) snapshot.nodes.delete("question");
+    await actions.regenerate("s", "a", snapshot);
+    assert.equal(t.overlay(), null);
+    assert.equal(harness.rewinds.length, 0);
+    assert.deepEqual(plain(t.pendingFor("new")), {});
+  }
+});
+
+test("重发只提交确认框中展示的精确原文，原会话草稿不会拼入请求", async () => {
+  const { harness, t, actions, snapshot } = replayScenario([{ type: "text", text: "本轮原文" }]);
+  t.seedDraft("s", "未发送的草稿", "replace");
+  await actions.regenerate("s", "a", snapshot);
+  const overlay = overlayOf(t);
+  assert.equal(overlay.prompt, "本轮原文");
+  await overlay.onConfirm(false, false);
+  assert.equal(harness.rewinds[0].seq, 10);
+  assert.equal(harness.rewinds[0].previewId, "v1");
+  assert.equal(t.readDraft("s"), "未发送的草稿");
+  const calls = [];
+  const inputActions = { setDraft(text) { calls.push(text); }, submit() { calls.push("submit"); } };
+  t.DraftBridge({ sessionId: "new", inputActions });
+  t.DraftBridge({ sessionId: "new", inputActions });
+  assert.deepEqual(calls, ["本轮原文", "submit"]);
+});
+
+test("自动回合纳入去重后的取回清单，但自动回答不能错绑到上一条用户输入", async () => {
+  const { t, actions, snapshot, turns } = replayScenario([{ type: "text", text: "自动任务" }]);
+  Object.assign(turns[0], { files: 1, paths: [{ path: "a" }] });
+  Object.assign(turns[1], { startSeq: null, userSeqs: [], canReplay: false, files: 2, paths: [{ path: "a" }, { path: "b" }] });
+  const plan = t.planFrom(turns, 1, 3);
+  assert.deepEqual(plain(plan.paths), ["a", "b"]);
+  assert.equal(plan.files, 2);
+  assert.equal(plan.canRestore, true);
+  await actions.regenerate("s", "a", snapshot);
+  assert.equal(t.overlay(), null);
+});
+
+test("插话、快照不完整时仅允许对话撤回；多输入回合不能只重发第一条", async () => {
+  const { t, turns, actions, snapshot, harness } = replayScenario([{ type: "text", text: "最初的指令" }]);
+  Object.assign(turns[1], { canReplay: false, userSeqs: [10, 12], files: 1, paths: [{ path: "a" }] });
+  await actions.regenerate("s", "a", snapshot);
+  assert.equal(t.overlay(), null);
+  await actions.rewind("s", 12, { draft: "插话" });
+  assert.equal(overlayOf(t).plan.canRestore, false);
+  await overlayOf(t).onConfirm(true, true);
+  assert.equal(harness.rewinds[0].includeFiles, false);
+  Object.assign(turns[1], { incomplete: true, skipped: [{ path: "old.txt", reason: "turn-limit" }] });
+  const plan = t.planFrom(turns, 2, 10);
+  assert.equal(plan.canRestore, false);
+  assert.deepEqual(plain(plan.skipped), ["old.txt"]);
+});
+
+test("旧确认不能自动授权额外路径，清单变化后重新展示而不重发", async () => {
+  const { t, turns, ctx, actions, harness, snapshot } = replayScenario([{ type: "text", text: "原问题" }]);
+  Object.assign(turns[1], { files: 1, paths: [{ path: "shown" }] });
+  let calls = 0;
+  ctx.remote.turnRewind.rewind = async (request) => {
+    calls++;
+    assert.equal(request.previewId, "v1");
+    assert.equal(request.includeFiles, true);
+    turns[1].previewId = "v2";
+    turns[1].files++;
+    turns[1].paths.push({ path: "added" });
+    return { ok: false, error: { code: "preview-changed" } };
+  };
+  await actions.regenerate("s", "a", snapshot);
+  await assert.rejects(overlayOf(t).onConfirm(true, true), /preview-changed/);
+  assert.equal(calls, 1);
+  assert.deepEqual(plain(overlayOf(t).plan.paths), ["shown", "added"]);
+  assert.equal(overlayOf(t).plan.previewId, "v2");
+  assert.deepEqual(harness.opened, []);
+  assert.deepEqual(plain(t.pendingFor("new")), {});
+});
+
+test("已分叉但文件恢复失败时只回填，绝不自动发送", async () => {
+  const { t, ctx, actions, snapshot } = replayScenario([{ type: "text", text: "原问题" }]);
+  ctx.remote.turnRewind.rewind = async () => ({
+    ok: true, value: { childSessionId: "new", files: { skipped: [{ path: "old", reason: "restore-stopped" }] } },
+  });
+  await actions.regenerate("s", "a", snapshot);
+  await overlayOf(t).onConfirm(true, true);
+  assert.deepEqual(plain(t.pendingFor("new")), { draft: "原问题" });
+});

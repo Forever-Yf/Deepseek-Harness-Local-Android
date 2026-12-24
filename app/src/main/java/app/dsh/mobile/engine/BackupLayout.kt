@@ -82,8 +82,16 @@ internal class BackupLayout(
 
     // When a legacy ZIP contains other projects keep the entire tree together, since DSH
     // switches back to the legacy root as soon as it has content.
-    fun usePublicDefault(names: Sequence<String>): Boolean = publicDefault != null &&
-        names.none { it.startsWith("workspaces/") && !it.startsWith("workspaces/$DEFAULT/") }
+    // Empty sibling projects count too. Only literal ancestors of the default
+    // are structural entries (e.g. "workspaces/deepseek-harness/").
+    fun usePublicDefault(names: Sequence<String>): Boolean {
+        if (publicDefault == null) return false
+        val prefix = "workspaces/$DEFAULT/"
+        return names.none {
+            it.startsWith("workspaces/") && !it.startsWith(prefix) &&
+                !(it.endsWith('/') && prefix.startsWith(it))
+        }
+    }
 
     fun resolveInside(name: String, usePublicDefault: Boolean): File? {
         if ('\u0000' in name || '\\' in name) return null

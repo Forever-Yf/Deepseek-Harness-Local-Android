@@ -33,6 +33,7 @@ class Composer extends StatefulWidget {
     this.onSubmitEdit,
     this.onEditChanged,
     this.editText,
+    this.editAttachments = const [],
     this.inlineApproval = false,
     this.sharedSessionId,
   });
@@ -51,6 +52,7 @@ class Composer extends StatefulWidget {
   final Future<void> Function(String text)? onSubmitEdit;
   final ValueChanged<String>? onEditChanged;
   final String? editText;
+  final List<PromptAttachment> editAttachments;
   final bool inlineApproval;
   final String? sharedSessionId;
   @override
@@ -161,7 +163,9 @@ class _ComposerState extends State<Composer> {
     if (_sending ||
         !widget.controller.canSend ||
         (value.trim().isEmpty &&
-            (widget.editing || widget.controller.attachments.isEmpty)))
+            (widget.editing
+                ? widget.editAttachments.isEmpty
+                : widget.controller.attachments.isEmpty)))
       return;
     setState(() => _sending = true);
     var accepted = false;
@@ -256,6 +260,7 @@ class _ComposerState extends State<Composer> {
     builder: (context, _) {
       final controller = widget.controller;
       final state = controller.state;
+      final files = widget.editing ? widget.editAttachments : controller.attachments;
       final busy =
           state.status == ChatStatus.streaming ||
           state.status == ChatStatus.waitingAction;
@@ -284,6 +289,19 @@ class _ComposerState extends State<Composer> {
               showApproval: !widget.inlineApproval,
             ),
             const SizedBox(height: 6),
+            if (controller.needsAttachmentReselection)
+              Wrap(
+                children: [
+                  const Text('草稿附件未能恢复，请重新选择，核对后再发送。'),
+                  TextButton(
+                    key: const ValueKey('acknowledge-draft-attachments'),
+                    onPressed: controller.acknowledgeAttachmentSelection,
+                    child: Text(files.isEmpty ? '放弃原附件' : '仅使用已选附件'),
+                  ),
+                ],
+              ),
+            if (controller.attachmentMarkerSaveFailed)
+              const Text('附件选择仅在本次运行有效，重启前请先处理。'),
             if (state.queuedPrompts.isNotEmpty)
               _QueueTray(
                 controller: controller,
@@ -317,7 +335,7 @@ class _ComposerState extends State<Composer> {
                 }
               },
               leading: [
-                if (!widget.editing && controller.attachments.isNotEmpty)
+                if (files.isNotEmpty)
                   ConstrainedBox(
                     constraints: const BoxConstraints(maxHeight: 130),
                     child: SingleChildScrollView(
@@ -325,7 +343,7 @@ class _ComposerState extends State<Composer> {
                         spacing: 6,
                         runSpacing: 6,
                         children: [
-                          for (final file in controller.attachments)
+                          for (final file in files)
                             Container(
                               key: ValueKey('attachment-' + file.id),
                               constraints: const BoxConstraints(maxWidth: 250),
@@ -359,7 +377,7 @@ class _ComposerState extends State<Composer> {
                                       ),
                                     ),
                                   ),
-                                  IconButton(
+                                  if (!widget.editing) IconButton(
                                     key: ValueKey(
                                       'attachment-remove-' + file.id,
                                     ),
@@ -463,7 +481,7 @@ class _ComposerState extends State<Composer> {
                   builder: (context, value, _) {
                     final hasContent =
                         value.text.trim().isNotEmpty ||
-                        (!widget.editing && controller.attachments.isNotEmpty);
+                        files.isNotEmpty;
                     return ComposerActionButton(
                       sendKey: const ValueKey('composer-send'),
                       stopKey: const ValueKey('composer-stop'),

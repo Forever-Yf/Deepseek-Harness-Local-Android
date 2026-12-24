@@ -87,6 +87,7 @@ class ChatShell extends StatefulWidget {
     this.fileDelivery,
     this.turnChanges,
     this.onOpenForkSession,
+    this.retainDraftFiles,
     this.draft,
     this.sessionTitle,
     this.agentPresets = const [],
@@ -131,6 +132,7 @@ class ChatShell extends StatefulWidget {
   /// Opens the Session a rewind produced and, when not empty, sends [prompt]
   /// there once it can accept one.
   final OpenFork? onOpenForkSession;
+  final void Function(String childId)? retainDraftFiles;
 
   /// Title of the open Session, as the Host reports it.
   ///
@@ -474,6 +476,7 @@ class _ChatShellState extends State<ChatShell> with WidgetsBindingObserver {
       backend: backend,
       draft: _draft,
       onOpenFork: _openFork,
+      keepDraftFiles: widget.retainDraftFiles,
       promptSource: widget.controller.transport is HistoricalPromptTransport
           ? widget.controller.transport as HistoricalPromptTransport
           : null,
@@ -529,21 +532,38 @@ class _ChatShellState extends State<ChatShell> with WidgetsBindingObserver {
     }
   }
 
+  bool _hasPendingSelection({bool allowRetainedFiles = false}) {
+    final controller = widget.controller;
+    if (controller.loadingAttachmentMarker) {
+      _notice('正在读取草稿的附件状态，请稍后重试。');
+      return true;
+    }
+    if (controller.needsAttachmentReselection ||
+        (!allowRetainedFiles && controller.attachments.isNotEmpty)) {
+      _notice('草稿中还有未确认的附件，请先处理这些附件。', isError: true);
+      return true;
+    }
+    return false;
+  }
+
   Future<void> _confirmRetract(ChatMessage message) async {
     final actions = _actions;
-    if (actions == null) return;
+    if (actions == null || _hasPendingSelection(allowRetainedFiles: true)) return;
     final plan = await _freshPlan(actions, message);
-    if (plan == null || !mounted) return;
+    if (plan == null || !mounted || !identical(actions, _actions)) return;
     final choice = await showRetractDialog(
       context,
       plan: plan,
-      hasDraft: !_draft.isBlank,
+      hasDraft: !_draft.isBlank || widget.controller.attachments.isNotEmpty,
     );
     // The dialog lives on the root navigator, so it outlives a rebuilt page: the
     // screen that asked may be gone by the time a choice comes back.
     if (choice == null || !mounted) return;
+    if (!identical(actions, _actions)) return;
     await actions.retract(
       message,
+      preview: plan,
+      refreshPreview: () => _confirmRetract(message),
       includeFiles: choice.includeFiles,
       replaceDraft: choice.replaceDraft,
     );
@@ -551,9 +571,9 @@ class _ChatShellState extends State<ChatShell> with WidgetsBindingObserver {
 
   Future<void> _confirmEdit(ChatMessage message) async {
     final actions = _actions;
-    if (actions == null) return;
+    if (actions == null || _hasPendingSelection()) return;
     if (!actions.isEditing) {
-      actions.beginEdit(message);
+      if (!await actions.beginHistoricalEdit(message)) return;
       // The composer really moved into this message: that is the only edit
       // entry that ticks on this path. A row already open returns earlier, and
       // the tick sits after the state change, never in a build.
@@ -571,8 +591,8 @@ class _ChatShellState extends State<ChatShell> with WidgetsBindingObserver {
       confirmLabel: '编辑这条',
     );
     if (choice == null || !mounted) return;
-    actions.cancelEdit();
-    actions.beginEdit(message);
+    if (!identical(actions, _actions) ||
+        !await actions.beginHistoricalEdit(message)) return;
     // Cancelling the dialog returns above, so this is exactly one tick for the
     // one confirmed switch - not one for the cancel and another for the entry.
     InteractionHaptics.editEntered();
@@ -583,6 +603,7 @@ class _ChatShellState extends State<ChatShell> with WidgetsBindingObserver {
     actions?.recordEditText(text);
     final edit = actions?.editing;
     if (actions == null || edit == null || !(actions.hasUnsavedEdit)) return;
+    if (_hasPendingSelection()) return;
     final message = widget.controller.state.messages
         .where(
           (message) => message.id == edit.messageId && message.seq == edit.seq,
@@ -602,7 +623,14 @@ class _ChatShellState extends State<ChatShell> with WidgetsBindingObserver {
       confirmLabel: '重新发送',
     );
     if (choice == null || !mounted || !identical(actions.editing, edit)) return;
+    if (!identical(actions, _actions)) return;
     await actions.submitEdit(
+      preview: plan,
+      refreshPreview: () async {
+        if (identical(actions.editing, edit) && actions.editingText == text) {
+          await _submitEdit(text);
+        }
+      },
       includeFiles: choice.includeFiles,
       replaceDraft: false,
     );
@@ -702,10 +730,7 @@ class _ChatShellState extends State<ChatShell> with WidgetsBindingObserver {
   Future<void> _regenerate(ChatMessage answer) async {
     final actions = _actions;
     if (actions == null) return;
-    if (widget.controller.attachments.isNotEmpty) {
-      _notice('草稿中还有未发送的附件，请先处理这些附件再重新输出', isError: true);
-      return;
-    }
+    if (_hasPendingSelection()) return;
     final plan = await _freshPlan(actions, answer);
     if (plan == null || !mounted || !identical(actions, _actions)) return;
     final start = actions.openingSeq(plan);
@@ -716,10 +741,16 @@ class _ChatShellState extends State<ChatShell> with WidgetsBindingObserver {
       _notice('找不到这一轮的问题，请先加载更早消息', isError: true);
       return;
     }
+    final prepared = await actions.prepareReplay(answer, prompt, plan);
+    if (!mounted || !identical(_actions, actions) || prepared == null) return;
     final choice = await showRetractDialog(
       context,
       plan: plan,
       hasDraft: !_draft.isBlank,
+      replayText: [
+        for (final file in prepared.attachments) '附件：' + file.name,
+        prepared.text,
+      ].join('\n'),
       regenerate: true,
       title: '重新输出这一轮？',
       confirmLabel: '重新输出',
@@ -729,6 +760,9 @@ class _ChatShellState extends State<ChatShell> with WidgetsBindingObserver {
     await actions.regenerate(
       answer,
       prompt,
+      preview: plan,
+      prepared: prepared,
+      refreshPreview: () => _regenerate(answer),
       includeFiles: choice.includeFiles,
       replaceDraft: choice.replaceDraft,
     );
@@ -1317,6 +1351,7 @@ class _ChatShellState extends State<ChatShell> with WidgetsBindingObserver {
                   draft: _draft,
                   editing: _actions?.isEditing ?? false,
                   editText: _actions?.editingText,
+                  editAttachments: _actions?.editAttachments ?? const [],
                   inlineApproval: true,
                   onEditChanged: _actions?.recordEditText,
                   onCancelEdit: () => _actions?.cancelEdit(),

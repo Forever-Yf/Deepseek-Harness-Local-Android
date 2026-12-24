@@ -42,76 +42,177 @@ internal object BackupSessionFormat {
         }
     }
 
-    /**
-     * Feed only log entries to one isolated decoder, before opening any destination.
-     * Every log is streamed in full, including the frames after the header. No temporary
-     * copy of the user's conversations and no aggregate archive size limit.
-     */
-    fun validateHeaders(zip: ZipFile, plan: List<Pair<ZipEntry, File>>, node: File?, cacheDir: File?) {
+    internal class Source(
+        val name: String, val size: Long, val crc: Long?, val prefixOnly: Boolean = false, val open: () -> java.io.InputStream,
+    )
+
+    fun validateLogs(
+        zip: ZipFile, plan: List<Pair<ZipEntry, File>>, node: File?, cacheDir: File?,
+        allowMissingAttachments: Boolean, recoverTail: Boolean,
+    ): Map<String, Long> {
+        val recovered = mutableMapOf<String, Long>()
         val logs = plan.asSequence().map { it.first }.filter {
             it.name.startsWith("sessions/") && it.name.count { c -> c == '/' } == 3 &&
                 isGeneration(it.name.substringAfterLast('/'))
+        }.map { entry ->
+            val length = if (recoverTail) completePrefix(zip, entry) else entry.size
+            if (length < entry.size) recovered[entry.name] = length
+            Source(entry.name, length, entry.crc, length < entry.size) { zip.getInputStream(entry) }
         }.toList()
-        if (logs.isEmpty()) return
+        val needed = inspect(logs, node, cacheDir)
+        if (!allowMissingAttachments && needed.isNotEmpty()) {
+            val present = plan.mapNotNullTo(hashSetOf()) { (e, _) ->
+                e.name.takeIf { !e.isDirectory && BackupAttachments.digest(it) != null }
+            }
+            SelectedAttachments.checkComplete(needed, present, importing = true)
+        }
+        return recovered
+    }
+
+    // Only after explicit consent: locate complete Zstandard frames by following
+    // block sizes. Verify the full archived bytes (including the tail) against
+    // the ZIP CRC, then run the normal strict decoder on the proposed prefix.
+    // Never modify the archive or attempt to repair invalid JSON or event order.
+    private fun completePrefix(zip: ZipFile, entry: ZipEntry): Long {
+        val crc = CRC32()
+        var offset = 0L
+        var complete = 0L
+        val buffer = ByteArray(65536)
+        zip.getInputStream(entry).buffered().use { input ->
+            fun byte(): Int {
+                val n = input.read()
+                if (n < 0) throw java.io.EOFException()
+                crc.update(n)
+                offset++
+                return n
+            }
+            fun consume(length: Int) {
+                var left = length
+                while (left > 0) {
+                    val n = input.read(buffer, 0, minOf(left, buffer.size))
+                    if (n <= 0) throw java.io.EOFException()
+                    crc.update(buffer, 0, n)
+                    offset += n
+                    left -= n
+                }
+            }
+            try {
+                while (offset < entry.size) {
+                    if (byte() != 0x28 || byte() != 0xb5 || byte() != 0x2f || byte() != 0xfd)
+                        throw DataExport.ImportException(ERROR)
+                    val flags = byte()
+                    if (flags and 24 != 0) throw DataExport.ImportException(ERROR)
+                    val single = flags and 32 != 0
+                    if (!single) consume(1)
+                    val dict = flags and 3
+                    consume(if (dict == 3) 4 else dict)
+                    val field = flags ushr 6
+                    if (field != 0 || single) consume(1 shl field)
+                    do {
+                        val block = byte() or (byte() shl 8) or (byte() shl 16)
+                        val type = (block ushr 1) and 3
+                        if (type == 3 || block ushr 3 > 131072) throw DataExport.ImportException(ERROR)
+                        consume(if (type == 1) 1 else block ushr 3)
+                    } while (block and 1 == 0)
+                    if (flags and 4 != 0) consume(4)
+                    complete = offset
+                }
+            } catch (_: java.io.EOFException) {
+                if (complete == 0L) throw DataExport.ImportException(ERROR)
+            }
+            if (offset != entry.size || input.read() != -1 || crc.value != entry.crc)
+                throw DataExport.ImportException(ERROR)
+        }
+        return complete
+    }
+
+    // Stream one physical log at a time. The private result file contains only
+    // reference paths and line numbers. Never pipe an unbounded reply back to
+    // a process that is still writing its input, or duplicate text in the cache.
+    internal fun inspect(logs: List<Source>, node: File?, cacheDir: File?): Map<String, String> {
+        if (logs.isEmpty()) return emptyMap()
         if (node == null || !node.canExecute() || cacheDir == null || !cacheDir.isDirectory) {
             throw DataExport.ImportException("Engine runtime required to verify session logs")
         }
         val root = node.absoluteFile.parentFile?.parentFile ?: throw IOException("Invalid engine path")
         val catalog = root.resolve("lib/node_modules/@deepseek-ai/dsh-session-format-catalog/lib/index.js")
-        val builder = ProcessBuilder(node.absolutePath, "--max-old-space-size=96", "--input-type=module",
-            "-e", VALIDATE, logs.size.toString(), if (catalog.isFile) catalog.path else "")
-            .directory(cacheDir).redirectError(File("/dev/null"))
-        builder.environment().apply {
-            put("LD_LIBRARY_PATH", "$root/lib:$root/usr/lib")
-            put("HOME", cacheDir.path)
-            put("TMPDIR", cacheDir.path)
-            root.resolve("etc/tls/openssl.cnf").takeIf { it.isFile }?.let { put("OPENSSL_CONF", it.path) }
-        }
-        val process = builder.start()
-        // A stalled decoder must not block the maintenance guard on a full stdin pipe.
-        val writer = FutureTask {
-            val buffer = ByteArray(64 * 1024)
-            DataOutputStream(process.outputStream.buffered()).use { output ->
-                for (entry in logs) {
-                    val path = entry.name.toByteArray()
-                    output.writeInt(path.size)
-                    output.writeLong(entry.size)
-                    output.write(path)
-                    val crc = CRC32()
-                    zip.getInputStream(entry).use { input ->
-                        var remaining = entry.size
-                        while (remaining > 0) {
-                            val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                            if (count <= 0) throw IOException(ERROR)
-                            output.write(buffer, 0, count)
-                            crc.update(buffer, 0, count)
-                            remaining -= count
+        val result = File.createTempFile("dsh-refs-", ".out", cacheDir)
+        try {
+            // An application runtime must have the codec. Standalone JVM fixtures can
+            // use the v4 structural reader when running with an ordinary host Node.
+            val engine = root.resolve("lib/node_modules/@deepseek-ai/dsh/package.json")
+            if (engine.isFile && !catalog.isFile && logs.first().crc != null) throw DataExport.ImportException(ERROR)
+            val builder = ProcessBuilder(node.absolutePath, "--max-old-space-size=384", "--input-type=module",
+                "-e", VALIDATE, logs.size.toString(), if (catalog.isFile) catalog.path else "", result.path)
+                .directory(cacheDir).redirectError(File("/dev/null"))
+            builder.environment().apply {
+                put("LD_LIBRARY_PATH", "$root/lib:$root/usr/lib")
+                put("HOME", cacheDir.path)
+                put("TMPDIR", cacheDir.path)
+                root.resolve("etc/tls/openssl.cnf").takeIf { it.isFile }?.let { put("OPENSSL_CONF", it.path) }
+            }
+            val process = builder.start()
+            val writer = FutureTask {
+                val buffer = ByteArray(64 * 1024)
+                DataOutputStream(process.outputStream.buffered()).use { output ->
+                    for (entry in logs) {
+                        val path = entry.name.toByteArray()
+                        output.writeInt(path.size)
+                        output.writeLong(entry.size)
+                        output.write(path)
+                        val crc = CRC32()
+                        entry.open().use { input ->
+                            var remaining = entry.size
+                            while (remaining > 0) {
+                                val n = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                                if (n <= 0) throw IOException(ERROR)
+                                output.write(buffer, 0, n)
+                                if (entry.crc != null) crc.update(buffer, 0, n)
+                                remaining -= n
+                            }
+                            if (!entry.prefixOnly && (input.read() != -1 || entry.crc != null && crc.value != entry.crc)) {
+                                throw IOException(ERROR)
+                            }
                         }
-                        if (input.read() != -1 || crc.value != entry.crc) throw IOException(ERROR)
                     }
                 }
             }
-        }
-        val thread = Thread(writer, "verify-session-logs").apply { isDaemon = true }
-        try {
-            thread.start()
-            if (!process.waitFor(10, TimeUnit.MINUTES)) throw IOException("Session verification timed out")
-            if (process.exitValue() != 0 || process.inputStream.bufferedReader().use { it.readText() } != "ok") {
-                throw DataExport.ImportException(ERROR)
-            }
+            val thread = Thread(writer, "verify-session-logs").apply { isDaemon = true }
             try {
-                writer.get()
-            } catch (_: ExecutionException) {
-                throw DataExport.ImportException(ERROR)
+                thread.start()
+                if (!process.waitFor(10, TimeUnit.MINUTES)) throw IOException("Session verification timed out")
+                val reply = process.inputStream.bufferedReader().use { it.readText() }
+                if (process.exitValue() != 0 || reply != "ok") {
+                    val safe = Regex("""backup_session_(?:invalid|tail):[a-zA-Z0-9~_.-]{1,255}:[0-9]{1,12}""")
+                    throw DataExport.ImportException(reply.takeIf(safe::matches) ?: ERROR)
+                }
+                try {
+                    writer.get()
+                } catch (_: ExecutionException) {
+                    throw DataExport.ImportException(ERROR)
+                }
+            } finally {
+                if (process.isAlive) process.destroyForcibly()
+                writer.cancel(true)
+                thread.join()
             }
+            val references = linkedMapOf<String, String>()
+            result.forEachLine { line ->
+                val ref = org.json.JSONArray(line)
+                val path = ref.getString(0)
+                if (BackupAttachments.digest(path) == null) throw DataExport.ImportException(ERROR)
+                val source = logs[ref.getInt(1)].name.substringBeforeLast('/').substringAfterLast('/')
+                val id = source.takeIf { it.matches(Regex("[a-zA-Z0-9~_.-]{1,255}")) } ?: "unknown"
+                references.putIfAbsent(path, "$id:${ref.getLong(2)}")
+            }
+            return references
         } finally {
-            if (process.isAlive) process.destroyForcibly()
-            writer.cancel(true)
-            thread.join()
+            result.delete()
         }
     }
 
     private const val VALIDATE = """
+import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { pipeline } from 'node:stream/promises';
@@ -161,30 +262,97 @@ function validate(text, path) {
     const key = encode(h.cwd.replace(/[\\/:]+/g, '-')).replace(/^-+/, '') || 'root';
     check(project === '--' + key.slice(0, 251) + '--');
   }
+  return catalog ? catalog.createRestore(h, { recovery: 'strict', validation: 'current' }) : null;
 }
-for (let i = 0; i < Number(process.argv[1]); i++) {
+const dst = process.argv[3] ? fs.openSync(process.argv[3], 'w') : undefined;
+let index = 0, line = 1, session = 'unknown';
+const emitted = new Set();
+function requireObject(path) {
+  if (dst === undefined || emitted.has(path)) return;
+  const bytes = Buffer.from(JSON.stringify(['attachments/v1/' + path, index, line]) + '\n');
+  check(fs.writeSync(dst, bytes) === bytes.length);
+  emitted.add(path);
+}
+function collect(row) {
+  // Follow actual serialized content blocks, never arbitrary text, paths,
+  // file tool arguments, model reasoning, or literal checksum strings.
+  const data = row?.data;
+  const messages = row.type === 'user/message' ? [data] :
+    row.type === 'agent/inbox/spliced' ? data?.inserted :
+    row.type === 'session/title-llm-request' ? data?.messages :
+    ['assistant/message','system/message','developer/message','tool/result'].includes(row.type) ? [data?.message] : [];
+  function visit(blocks) {
+    if (!Array.isArray(blocks)) return;
+    for (const block of blocks) {
+      if (block?.type === 'tool-result') { visit(block.content); continue; }
+      if ((block?.type !== 'file' && block?.type !== 'image') || !block.attachment) continue;
+      const ref = block.attachment;
+      const id = /^sha256:([a-f0-9]{64})$/.exec(ref.attachmentId)?.[1];
+      check(id);
+      const key = id.slice(0, 2) + '/' + id;
+      if (block.type === 'image') requireObject('objects/' + key);
+      else {
+        check(typeof ref.name === 'string' && ref.name && ref.name !== '.' && ref.name !== '..' &&
+          !/[\/\\\x00-\x1f\x7f]/.test(ref.name));
+        requireObject('file-objects/' + key);
+        requireObject('files/' + key + '/' + ref.name);
+      }
+    }
+  }
+  if (Array.isArray(messages)) for (const message of messages) visit(message?.content);
+}
+async function inspectLog() {
   const frame = await read(12);
   const size = Number(frame.readBigUInt64BE(4));
   const path = (await read(frame.readUInt32BE(0))).toString('utf8');
+  const id = path.split('/')[2];
+  session = /^[a-zA-Z0-9~_.-]{1,255}$/.test(id) ? id : 'unknown';
   check(Number.isSafeInteger(size) && size > 0);
   const decoder = zlib.createZstdDecompress({params:{[zlib.constants.ZSTD_d_windowLogMax]:25}});
+  let restore, seen = false, count = 0;
+  const utf8 = new TextDecoder('utf-8', {fatal:true});
   await pipeline(take(size), decoder, async chunks => {
-    let prefix = '', seen = false, ended = false;
-    const utf8 = new TextDecoder('utf-8', { fatal: true });
+    let rest = '';
     for await (const chunk of chunks) {
-      const text = utf8.decode(chunk, {stream:true});
-      if (!seen) {
-        const lf = text.indexOf('\n');
-        prefix += lf < 0 ? text : text.slice(0, lf);
-        check(prefix.length <= 65536);
-        if (lf >= 0) { validate(prefix, path); seen = true; }
+      const records = (rest + utf8.decode(chunk, {stream:true})).split('\n');
+      rest = records.pop();
+      for (const record of records) {
+        ++count;
+        line = count;
+        if (!seen) {
+          check(record.length <= 65536);
+          restore = validate(record, path);
+          seen = true;
+          continue;
+        }
+        const value = JSON.parse(record);
+        if (restore) restore.decodeRow(value);
+        else check(value && typeof value.type === 'string' && value.seq === count - 2);
+        collect(value);
       }
-      if (text.length) ended = text.endsWith('\n');
+      line = count + 1;
+      if (!seen) check(rest.length <= 65536);
     }
-    check(seen && ended && !utf8.decode() && decoder.bytesWritten === size);
+    check(seen && !rest.length && !utf8.decode() && decoder.bytesWritten === size);
   });
+  line = count;
+  if (restore) restore.finish();
 }
-check(!pending.length && (await source.next()).done);
-process.stdout.write('ok');
+try {
+  for (; index < Number(process.argv[1]); index++) {
+    line = 1;
+    session = 'unknown';
+    await inspectLog();
+  }
+  check(!pending.length && (await source.next()).done);
+  if (dst !== undefined) fs.closeSync(dst);
+  process.stdout.write('ok');
+} catch (err) {
+  const tail = line > 1 && (err.code === 'Z_BUF_ERROR' || /unexpected end|incomplete frame/i.test(err.message));
+  const code = tail ? 'backup_session_tail' : 'backup_session_invalid';
+  // Do not leak JSON, message bodies, absolute paths or library exception details.
+  fs.writeSync(1, code + ':' + session + ':' + line);
+  process.exit(1);
+}
 """
 }

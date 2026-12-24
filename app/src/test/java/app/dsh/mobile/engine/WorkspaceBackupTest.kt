@@ -139,6 +139,92 @@ class WorkspaceBackupTest {
         assertFalse(other.parentFile!!.resolve("native-workspaces/Restored/cHJvamVjdA").exists())
     }
 
+    @Test fun independentSharedBackupsCannotMergeByPathAnd598CanStillBeUpdated() {
+        val dir = storage.resolve("Documents/project").dir()
+        val source = BackupLayout(home, storage, null, legacy, BackupWorkspaceGrants(setOf(dir.path)))
+        val other = tmp.root.canonicalFile.resolve("receiving/files/dsh-home")
+        val target = BackupLayout(other, tmp.root.resolve("receiving/storage"), null, other.resolve("workspaces"))
+        fun transfer(id: String, label: String) {
+            source.registry.parentFile!!.mkdirs()
+            source.registry.writeText(registry(id to dir))
+            dir.resolve("readme").writeText(label)
+            val note = dir.resolve(label).apply { writeText(id) }
+            val zip = tmp.newFile()
+            zip.outputStream().use { DataExport.exportTo(source, it, "app", "engine") }
+            assertTrue(note.delete())
+            val result = DataExport.importFrom(target, zip)
+            assertTrue(result.skipped.isEmpty())
+        }
+        // A signed 598 import used just the path digest. Only the matching owner
+        // can keep that destination when it returns, even if it arrives last.
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(dir.path.toByteArray())
+        val old = other.parentFile!!.resolve("native-workspaces/Restored/shared." +
+            java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(hash)).dir()
+        old.resolve("readme").writeText("local edit")
+        target.registry.parentFile!!.mkdirs()
+        target.registry.writeText(registry("old" to old))
+        transfer("a", "A")
+        transfer("b", "B")
+        transfer("old", "legacy")
+        transfer("a", "A2")
+        val restored = target.registry.readText()
+        val first = File(restored.path("a"))
+        val second = File(restored.path("b"))
+        assertEquals(3, setOf(first, second, old).size)
+        assertEquals("A", first.resolve("readme").readText())
+        assertEquals("B", second.resolve("readme").readText())
+        assertEquals("local edit", old.resolve("readme").readText())
+        assertEquals("old", old.resolve("legacy").readText())
+        assertEquals("a", first.resolve("A2").readText())
+        assertFalse(first.resolve("B").exists() || second.resolve("A").exists() || old.resolve("A").exists())
+    }
+
+    @Test fun sharedAliasesStayTogetherAcrossReorderingAndPartialTransfers() {
+        val source = storage.resolve("Documents/Project").dir()
+        fun transfer(local: String?, vararg ids: String): String {
+            val doc = JSONObject(registry(*ids.map { it to source }.toTypedArray()))
+            doc.put("unit", JSONObject().put("name", "workspace").put("version", 3))
+            doc.getJSONObject("global").put("initialized", true)
+            val rows = doc.getJSONObject("tables").getJSONObject("workspaces")
+            for (id in ids) {
+                val row = rows.getJSONObject(id)
+                WorkspaceRegistrySchema.addDirectory(doc, row, source.path)
+            }
+            val text = doc.toString()
+            val prefix = plan(source).exportRoots(text, false).keys.single() + "/"
+            val target = if (local == null) plan() else plan(source)
+            val mapped = target.restore(local, text, sequenceOf(prefix, prefix + "note"))
+            assertNotNull(mapped.resolve(prefix + "note"))
+            val result = JSONObject(requireNotNull(mapped.registry))
+            // Return the mapped v3 document, including intentional directory aliases.
+            assertEquals(ids.size, result.getJSONObject("tables").getJSONObject("workspaces").length())
+            return result.toString()
+        }
+        fun directory(text: String, id: String): String {
+            val doc = JSONObject(text)
+            val row = doc.getJSONObject("tables").getJSONObject("workspaces").getJSONObject(id)
+            return WorkspaceRegistrySchema.paths(doc, row).single()
+        }
+        val first = transfer(null, "a", "b")
+        val alias = directory(first, "b")
+        assertEquals(directory(first, "a"), alias)
+        assertEquals(alias, directory(transfer(first, "b", "a"), "a"))
+        assertEquals(alias, directory(transfer(first, "b"), "b"))
+        assertEquals(alias, directory(transfer(first, "new", "b"), "new"))
+        assertNotEquals(alias, directory(transfer(first, "c"), "c"))
+    }
+
+    @Test fun unrelatedLocalGrantDoesNotCaptureAnotherProjectsFiles() {
+        val source = storage.resolve("Documents/Project").dir()
+        val text = registry("incoming" to source)
+        val prefix = plan(source).exportRoots(text, false).keys.single() + "/"
+        val mapped = plan(source).restore(registry("local" to source), text, sequenceOf(prefix))
+        val fallback = requireNotNull(mapped.resolve(prefix))
+        assertTrue(fallback.toPath().startsWith(native.toPath()))
+        assertEquals(fallback.path, mapped.registry.path("incoming"))
+        assertEquals(source.path, mapped.local.path("local"))
+    }
+
     @Test fun movedLocalWorkspaceOfTheSameIdReceivesItsFiles() {
         val old = native.resolve("old").dir()
         val local = native.resolve("renamed").dir()
@@ -255,7 +341,7 @@ class WorkspaceBackupTest {
         assertTrue(SessionListCache.put(home, "s", """{"version":7,"record":{
             "identity":{"formatVersion":4,"createdAt":1},"rows":{"title":{"ver":1,"seq":0,"val":"Saved"}}}}"""))
         val zip = tmp.newFile()
-        assertEquals(1, zip.outputStream().use { DataExport.exportTo(layout, it, "app", "engine") }.titleFiles)
+        assertEquals(1, zip.outputStream().use { DataExport.exportTo(layout, it, "app", "engine", node = verificationNode(), cacheDir = tmp.root) }.titleFiles)
         assertTrue(title.delete())
 
         val a = native.resolve("A").dir()

@@ -228,4 +228,17 @@
     <string name="backup_memory">記憶體不足，無法處理備份索引。請減少勾選的工作區，分批匯出。</string>
     <string name="backup_space">可用儲存空間不足。請清出空間或改用其他匯出位置後再試。</string>
     <string name="import_err_session_format">工作階段記錄格式不相容，未匯入任何資料。請保留原備份，使用支援 Zstd 的版本重新匯出（.jsonl.zstd）。</string>
+    <string name="backup_missing_alias">缺少以原始檔名儲存的附件副本。</string>
+    <string name="backup_attachment_question">繼續還原其餘資料嗎？受影響的附件可能無法開啟。原始 ZIP 檔案不會變更。</string>
+    <string name="backup_tail_question">所有結尾不完整的對話都只還原最後一筆殘缺記錄之前的完整事件，是否繼續？原始 ZIP 檔案不會變更。</string>
+    <string name="backup_restore_rest">還原其餘資料</string>
+    <string name="backup_restore_prefix">只還原完整事件</string>
+    <string name="backup_bad_session">對話記錄格式有誤。請保留原備份，並在來源裝置重新匯出。</string>
+    <string name="backup_truncated_session">對話記錄末尾不完整。請保留原件，並在來源裝置另存一份新備份。</string>
+    <string name="backup_missing_attachment">對話引用的附件不完整。請在來源裝置找回原附件後重新匯出。</string>
+    <string name="backup_bad_crc">備份檔案校驗失敗。請保留原備份，重新傳輸一份副本。</string>
+    <string name="backup_error_line">第 %1$d 行</string>
+    <string name="recover_skip_unmapped">有 %1$d 個對話無法確認所屬工作區，已略過。</string>
+    <string name="recover_skip_changed">有 %1$d 個對話在掃描後發生變化，已略過。請重新掃描。</string>
+    <string name="recover_engine_busy">無法確認引擎已安全停止。請在引擎閒置時重試。</string>
 </resources>

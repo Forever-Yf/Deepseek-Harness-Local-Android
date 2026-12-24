@@ -374,7 +374,7 @@ jobs:
             test/chat_reducer_test.dart test/engine_session_test.dart test/dsh_session_projection_test.dart \
             test/connection_recovery_test.dart test/maintenance_settings_test.dart
           flutter test --no-pub --reporter expanded \
-            --name 'regenerat|load earlier history|oldest visible page|missing explicit handoff|incompatible Hub' \
+            --name 'regenerat|load earlier history|oldest visible page|missing explicit handoff|incompatible Hub|599 |retry after a lost prompt receipt|retract dialog|confirming reports' \
             test/message_actions_test.dart test/native_session_transport_test.dart \
             test/conversation_flow_test.dart test/engine_home_test.dart test/connections_page_test.dart
 
@@ -725,6 +725,20 @@ jobs:
             echo "::notice::no release signing material (RELEASE_* secrets); skipping assembleRelease"
           fi
 
+      - name: Summarize Android unit tests
+        if: always() && matrix.abi == 'arm64-v8a' && matrix.package == 'noruntime'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          reports = [ET.parse(p).getroot() for p in Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml")]
+          print("Android unit tests", {k:sum(int(r.get(k,"0")) for r in reports) for k in ("tests","failures","errors","skipped")})
+          for root in reports:
+              for case in root.findall("testcase"):
+                  for failure in case.findall("failure"):
+                      print(case.get("classname"), case.get("name"), (failure.text or "")[:1400])
+          PY
+
       - name: Gradle-Log hochladen（Fehlerfall）
         if: failure()
         uses: actions/upload-artifact@v4
@@ -1070,7 +1084,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        install: ${{ fromJSON(github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-598' && '["fresh","upgrade","from597"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/rc6-build580' && '["fresh","upgrade","rc6"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/integrate/')) && '["fresh","upgrade"]' || '["fresh"]') }}
+        install: ${{ fromJSON(github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-599' && '["fresh","upgrade","from597","from598"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-598' && '["fresh","upgrade","from597"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/rc6-build580' && '["fresh","upgrade","rc6"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/integrate/')) && '["fresh","upgrade"]' || '["fresh"]') }}
     timeout-minutes: 21
     permissions:
       contents: read
@@ -1117,6 +1131,22 @@ jobs:
           grep -F 'certificate SHA-256 digest: 0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443' previous-cert.txt
           "$tools/aapt" dump badging previous.apk > previous-info.txt
           grep -F "package: name='app.dsh.mobile' versionCode='597'" previous-info.txt
+          echo "VERIFY_WORKSPACE_04=from597" >> "$GITHUB_ENV"
+      - name: Verify the signed build 598 on the 0.4 integration branch
+        if: matrix.install == 'from598'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17728333780/zip" >previous.zip
+          echo '0378eeaced10fe73bb70c989e8da14c9e6d3b444b9a4d4a2fb81f856c6185d6e  previous.zip' | sha256sum -c -
+          unzip -p previous.zip '*-release.apk' >previous.apk
+          tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
+          "$tools/apksigner" verify --print-certs previous.apk >previous-cert.txt
+          grep -F 'certificate SHA-256 digest: 0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443' previous-cert.txt
+          "$tools/aapt" dump badging previous.apk > previous-info.txt
+          grep -F "package: name='app.dsh.mobile' versionCode='598'" previous-info.txt
+          # 597 and 598 both have v3 workspace registries.
           echo "VERIFY_WORKSPACE_04=from597" >> "$GITHUB_ENV"
       - name: Verify the signed rc.6 build 579 emulator artifact
         if: matrix.install == 'rc6'

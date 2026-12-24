@@ -17,6 +17,7 @@ import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.util.zip.CRC32
 import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -169,7 +170,8 @@ object DataExport {
         val logStamps = mutableMapOf<File, Pair<Long, Long>>()
         // BackupLayout enumerates sessions first. Collect references once, before walking
         // the shared attachment store. An empty selection must never fall back to all.
-        val selectedDigests by lazy {
+        val attachmentNames = hashSetOf<String>()
+        val required by lazy {
             SelectedAttachments.collect(logStamps.keys.toList(), node, cacheDir)
         }
         for ((prefix, root) in roots) {
@@ -213,11 +215,11 @@ object DataExport {
                     }
                     f.isFile -> {
                         if (attachment) {
-                            val hash = BackupAttachments.digest(rel) ?: return@walkNoFollow
-                            if (snapshot != null && hash !in selectedDigests) return@walkNoFollow
+                            if (BackupAttachments.digest(rel) == null) return@walkNoFollow
+                            if (snapshot != null && rel !in required) return@walkNoFollow
+                            attachmentNames.add(rel)
                         }
-                        if (chats && f.name.startsWith("session.") &&
-                            (f.name.endsWith(".jsonl.zstd") || f.name.endsWith(".jsonl"))) {
+                        if (chats && relative.count { it == '/' } == 2 && BackupSessionFormat.isGeneration(f.name)) {
                             logStamps[f] = f.length() to f.lastModified()
                         }
                         entries += Entry(rel, f)
@@ -232,6 +234,8 @@ object DataExport {
                     "symlink=${EngineConfig.isSymbolicLink(root)})",
             )
         }
+        // Force the check even when the attachment store is missing entirely.
+        SelectedAttachments.checkComplete(required, attachmentNames, importing = false)
         if (registryText == null) trace("warning: $REGISTRY not found; exporting without the workspace registry")
         val titles = SessionListCache.export(layout.home, entries.asSequence().map { it.name to it.file })
         val preferences = BackupPreferences.encode(readPreferences)
@@ -440,6 +444,8 @@ object DataExport {
         ctx: Context,
         zip: File,
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+        allowMissingAttachments: Boolean = false,
+        recoverTail: Boolean = false,
     ): ImportSummary {
         try {
             val sum = importFrom(
@@ -447,6 +453,7 @@ object DataExport {
                 restorePreferences = { BackupPreferences.restore(ctx, it) },
                 rebuild = { SessionListRebuild.run(ctx, it) },
                 node = EngineConfig.nodeBin(ctx), cacheDir = ctx.cacheDir,
+                allowMissingAttachments = allowMissingAttachments, recoverTail = recoverTail,
                 onProgress = onProgress,
             )
             log(ctx, "import done: sessions=${sum.sessionFiles} workspaces=${sum.workspaceFiles} " +
@@ -456,7 +463,7 @@ object DataExport {
             log(ctx, "import FAILED: ${e.javaClass.simpleName}: ${e.message}")
             // 加密 zip：JDK 只会抛 "encrypted ZIP entry not supported"，
             // 换成稳定原因码，UI 侧好映射成本地化文案。
-            if (e.message.orEmpty().contains("encrypted", ignoreCase = true)) {
+            if (e !is ImportException && e.message.orEmpty().contains("encrypted", ignoreCase = true)) {
                 throw ImportException("encrypted_zip")
             }
             throw e
@@ -470,6 +477,8 @@ object DataExport {
         rebuild: ((List<File>) -> Int)? = null,
         node: File? = null,
         cacheDir: File? = null,
+        allowMissingAttachments: Boolean = false,
+        recoverTail: Boolean = false,
         onProgress: (Int, Int) -> Unit = { _, _ -> },
     ): ImportSummary {
         requireZipContainer(zip)
@@ -485,7 +494,7 @@ object DataExport {
                 if (index % 1024 == 0) BackupLimits.checkIndex(zf.size())
             }.toList()
             val publicDefault = entries.none { it.name.startsWith(WorkspaceBackup.PUBLIC) } &&
-                layout.usePublicDefault(entries.asSequence().filterNot { it.isDirectory }.map { it.name })
+                layout.usePublicDefault(entries.asSequence().map { it.name })
 
             // ① 全量校验路径、大小与登记文件。在第一份用户文件落盘前拒绝无效的登记。
             var totalUnpacked = 0L
@@ -531,6 +540,7 @@ object DataExport {
                 if (name == "manifest.json" || name == REGISTRY || name == BackupPreferences.ENTRY ||
                     SessionListCache.isEntry(name)) continue
                 // 只为工作区保留空目录，避免空 sessions、附件和元数据目录扩大写入范围。
+                if (e.isDirectory && name == "workspaces/") continue
                 if (e.isDirectory && !name.startsWith(WorkspaceBackup.PREFIX) &&
                     !(name.startsWith("workspaces/") && (!publicDefault || name.startsWith("workspaces/${BackupLayout.DEFAULT}/")))) continue
                 val dest = resolve(name)
@@ -567,7 +577,36 @@ object DataExport {
                 }
                 BackupLimits.checkSpace(missing, cacheDir.usableSpace)
             }
-            BackupSessionFormat.validateHeaders(zf, plan, node, cacheDir)
+            // ZipFile streams do not consistently check the central directory CRC.
+            // Verify before creating *any* output, including unrelated earlier entries.
+            for (entry in entries) {
+                val name = entry.name
+                if (entry.isDirectory || name == "manifest.json") continue
+                if (name != REGISTRY && name != BackupPreferences.ENTRY && !SessionListCache.isEntry(name) &&
+                    !name.startsWith("workspaces/") && !name.startsWith(WorkspaceBackup.PREFIX) &&
+                    !name.startsWith("sessions/") && BackupAttachments.digest(name) == null) continue
+                if (name.startsWith("sessions/") && name.count { it == '/' } == 3 &&
+                    BackupSessionFormat.isGeneration(name.substringAfterLast('/'))) continue // checked by validateLogs
+                val crc = CRC32()
+                try {
+                    zf.getInputStream(entry).use { stream ->
+                        var left = entry.size
+                        while (left > 0) {
+                            val n = stream.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
+                            if (n <= 0) throw IOException()
+                            crc.update(buffer, 0, n)
+                            left -= n
+                        }
+                        if (stream.read() != -1 || crc.value != entry.crc) throw IOException()
+                    }
+                } catch (_: IOException) {
+                    val leaf = name.substringAfterLast('/').filter { it.isLetterOrDigit() || it in "._- " }.take(96)
+                    throw ImportException("backup_crc:" + leaf.ifBlank { "file" })
+                }
+            }
+            val recovered = BackupSessionFormat.validateLogs(
+                zf, plan, node, cacheDir, allowMissingAttachments, recoverTail,
+            )
             val patches = SessionHeaderMove.prepare(zf, moves, node, cacheDir)
             // ② 写入（合并式，不覆盖已存在的本地文件）。落盘前再次检查路径。
             val logs = mutableMapOf<String, File>()
@@ -600,7 +639,7 @@ object DataExport {
                     val created = Files.newOutputStream(dest.toPath(), StandardOpenOption.CREATE_NEW)
                     try {
                         created.use { output ->
-                            var remaining = entry.size
+                            var remaining = recovered[name] ?: entry.size
                             patches[name]?.let { patch ->
                                 DataInputStream(input).readFully(buffer, 0, patch.skip)
                                 output.write(patch.bytes)
@@ -612,7 +651,7 @@ object DataExport {
                                 output.write(buffer, 0, n)
                                 remaining -= n
                             }
-                            if (input.read() != -1) throw ImportException("invalid entry size: $name")
+                            if (name !in recovered && input.read() != -1) throw ImportException("invalid entry size: $name")
                         }
                     } catch (error: IOException) {
                         dest.delete()
@@ -638,7 +677,7 @@ object DataExport {
                 if (needsWrite) writeRegistry(layout.registry, text)
                 needsWrite
             } else false
-            val titleFiles = SessionListCache.restore(layout.home, zf, logs, newlyRestored, sessions.moves, rebuild)
+            val titleFiles = SessionListCache.restore(layout.home, zf, logs, newlyRestored - recovered.keys, sessions.moves, rebuild)
             val preferenceCount = if (preferences.isEmpty()) 0 else restorePreferences(preferences)
             return ImportSummary(
                 sessionFiles, workspaceFiles, incoming != null, overwritten, skipped, changed, preferenceCount,

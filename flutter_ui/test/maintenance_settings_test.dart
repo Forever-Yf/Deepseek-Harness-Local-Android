@@ -105,6 +105,69 @@ void main() {
     });
   }
 
+  testWidgets('backup shows only the validated diagnostic', (tester) async {
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'backupPick') {
+        throw PlatformException(
+          code: 'backup_validation',
+          message: 'raw log text',
+          details: '会话日志末尾不完整 · session-a · 第 3 行',
+        );
+      }
+      return call.method == 'backupInfo' ? <String, Object>{} : null;
+    });
+    await tester.pumpWidget(const MaterialApp(home: BackupSettingsPage()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('导入备份'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('session-a · 第 3 行'), findsOneWidget);
+    expect(find.textContaining('raw log text'), findsNothing);
+  });
+
+  testWidgets('no workspace match leaves the engine alone', (tester) async {
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return switch (call.method) {
+        'backupInfo' => <String, Object>{},
+        'backupScan' => {'recoverable': 0, 'skipped': 2},
+        _ => null,
+      };
+    });
+    await tester.pumpWidget(const MaterialApp(home: BackupSettingsPage()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('恢复对话'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('2 个会话无法确认所属工作区'), findsOneWidget);
+    expect(calls.where((call) => call.method == 'backupRecover'), isEmpty);
+  });
+
+  testWidgets('recovery confirms eligible count and reports changes', (
+    tester,
+  ) async {
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return switch (call.method) {
+        'backupInfo' => <String, Object>{},
+        'backupScan' => {'recoverable': 1, 'skipped': 2},
+        'backupRecover' => 0,
+        _ => null,
+      };
+    });
+    await tester.pumpWidget(const MaterialApp(home: BackupSettingsPage()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('恢复对话'));
+    // The progress bar keeps animating while the modal awaits confirmation.
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('恢复 1 个会话？'), findsOneWidget);
+    expect(find.textContaining('2 个会话无法确认所属工作区'), findsOneWidget);
+    expect(calls.where((call) => call.method == 'backupRecover'), isEmpty);
+    await tester.tap(find.text('恢复'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('1 个会话在扫描后发生变化'), findsOneWidget);
+    expect(calls.where((call) => call.method == 'backupRecover'), hasLength(1));
+  });
+
   testWidgets('backup cancellation does not report an import', (tester) async {
     await tester.pumpWidget(const MaterialApp(home: BackupSettingsPage()));
     await tester.pumpAndSettle();

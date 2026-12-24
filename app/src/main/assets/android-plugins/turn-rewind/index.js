@@ -26,6 +26,7 @@
  */
 
 import fsp from "node:fs/promises";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -99,6 +100,46 @@ function success(value) {
   return Object.freeze({ ok: true, value: Object.freeze(value) });
 }
 
+/** 预览和执行共用事件边界和同一份快照。自动回合也有文件，但不能借用前一条人类输入。 */
+export function turnPreview(sessionId, events, manifests) {
+  const rows = new Map();
+  const digest = createHash("sha256").update(JSON.stringify(sessionId));
+  let row;
+  for (const event of events) {
+    const { type, seq, data } = event;
+    digest.update(JSON.stringify([seq, type, event.time, data?.turn,
+      type === "user/message" || type === "workspace-root/change" ? data : null]));
+    if (type === "turn/start") {
+      row = { turn: data.turn, startSeq: null, endSeq: seq, userSeqs: [] };
+      rows.set(row.turn, row);
+    }
+    if (!row) continue;
+    row.endSeq = seq;
+    if (type === "user/message" && data?.source?.kind === "user") {
+      row.startSeq ??= seq;
+      row.userSeqs.push(seq);
+    }
+    if (type === "turn/end") row = undefined;
+  }
+  const byTurn = new Map();
+  let valid = true;
+  for (const manifest of manifests) {
+    digest.update(JSON.stringify(manifest));
+    if (!rows.has(manifest.turn) || byTurn.has(manifest.turn)) valid = false;
+    byTurn.set(manifest.turn, manifest);
+  }
+  const previewId = digest.digest("hex");
+  const turns = Array.from(rows.values(), (anchor) => {
+    // 执行使用整个后缀，不能把路径摘要当作待确认的完整清单。
+    const entry = turnRow(anchor.turn, anchor.startSeq, byTurn.get(anchor.turn), Infinity);
+    return {
+      ...entry, ...anchor, previewId, canReplay: anchor.userSeqs.length === 1,
+      incomplete: entry.incomplete || !valid,
+    };
+  });
+  return { previewId, turns, valid };
+}
+
 /**
  * 插件体。
  * @param {object} ctx - 宿主上下文。
@@ -122,6 +163,9 @@ export async function apply(ctx) {
   const execOwner = new WeakMap();
   /** 每会话串行队列。 */
   const tails = new Map();
+  // 在计划核对、分叉和落盘期间跟踪同会话事件。回合可能在两次 await
+  // 之间完整开始并结束，单独查询当前是否 running 会漏掉这种变化。
+  const revisions = new Map();
 
   /** 读取会话事件（用于定位目标 seq 与它所属的回合号）。 */
   /**
@@ -189,6 +233,7 @@ export async function apply(ctx) {
   ctx.on("session/event", (session, event) => {
     const sessionId = session.id;
     if (!safeId(sessionId)) return;
+    if (revisions.has(sessionId)) revisions.set(sessionId, true);
     if (event.type === "turn/start") {
       const original = eligible(session);
       if (!original) return;
@@ -237,6 +282,13 @@ export async function apply(ctx) {
     return next();
   }, { prepend: true });
 
+  // pre-execute 的 next() 可能只完成权限检查。等工具最终结束（包括拒绝、
+  // 预检失败、取消）再释放尚无回执的预留，避免误清理正在执行的写操作。
+  ctx.on("tools/result", (exec) => {
+    execOwner.get(exec)?.changes.finish(exec);
+    execOwner.delete(exec);
+  });
+
   // hardssh 的远端键带命名空间，即使远端路径和手机路径同名也不能写本机。
   function localPath(target) {
     const absolute = ctx.fs.processPath(target);
@@ -250,7 +302,9 @@ export async function apply(ctx) {
         try {
           const file = localPath(target);
           if (file) await state.changes.prepare(actor, file, operation, guard);
+          else state.changes.skipped.set(".", "untracked-target");
         } catch (error) {
+          state.changes.skipped.set(".", "intent-failed");
           ctx.logger.warn("turn-rewind: intent capture failed", error);
         }
       }
@@ -265,6 +319,7 @@ export async function apply(ctx) {
       const file = localPath(target);
       if (file) state.changes.observed(actor, file, observation);
     } catch (error) {
+      state.changes.skipped.set(".", "observation-failed");
       ctx.logger.warn("turn-rewind: observation skipped", error);
     }
   });
@@ -291,58 +346,28 @@ export async function apply(ctx) {
     await fsp.rename(temp, target);
   };
 
-  /**
-   * 会话日志里每个回合号 → 开启该回合的用户消息 seq。
-   *
-   * 客户端只按人类输入定位撤回目标，但 Web 端的"重新输出"入口拿到的 owner 是
-   * 回合号（turnTail 槽），所以由宿主把这层对应关系算好，两边都不用自己猜。
-   * @param {Array<object>} events - 该会话的完整事件列表（按 seq 递增）。
-   * @returns {Map<number, number>} turn → 该回合首条用户消息的 seq。
-   */
-  const turnAnchors = (events) => {
-    const anchors = new Map();
-    let turn = undefined;
-    for (const event of events) {
-      if (event.type === "turn/start") turn = event.data.turn;
-      if (
-        turn !== undefined &&
-        event.type === "user/message" &&
-        event.data.source !== undefined &&
-        event.data.source.kind === "user" &&
-        !anchors.has(turn)
-      ) {
-        anchors.set(turn, event.seq);
-      }
+  // 损坏清单不能静默消失，尤其不能令一半的文件移动看起来完整。
+  const previewOf = async (sessionId, events) => {
+    try {
+      const manifests = await readManifests(sessionDirOf(sessionId), true);
+      return { ...turnPreview(sessionId, events, manifests), manifests };
+    } catch (error) {
+      ctx.logger.warn("turn-rewind: unreadable snapshot", error);
+      const preview = turnPreview(sessionId, events, []);
+      for (const entry of preview.turns) entry.incomplete = true;
+      return { ...preview, valid: false, manifests: [] };
     }
-    return anchors;
   };
 
-  /**
-   * 业务实现：列出每个回合的落点与文件变更摘要。
-   *
-   * 回合只要开过就一定出现（哪怕没改文件），因为"重新输出"必须能定位到它；
-   * 文件数、新建/修改/删除来自本地快照，没有快照的回合如实报 0，而不是
-   * 假装"没有变化可回滚"以外的东西。
-   */
   const listTurns = async (request) => {
     const sessionId = request.sessionId;
     if (!safeId(sessionId)) return rejected("bad-request");
     const events = await eventsOf(sessionId);
     if (events === undefined) return rejected("query-unavailable");
-    const manifests = new Map(
-      (await readManifests(sessionDirOf(sessionId))).map((manifest) => [manifest.turn, manifest]),
-    );
-    const store = storeOf(sessionId);
-    const usage = await store.usage();
-    const anchors = turnAnchors(events);
-    const turns = [];
-    for (const [turn, startSeq] of [...anchors.entries()].sort((a, b) => a[0] - b[0])) {
-      turns.push(turnRow(turn, startSeq, manifests.get(turn)));
-    }
+    const { previewId, turns } = await previewOf(sessionId, events);
     return success({
-      sessionId: sessionId,
-      turns: turns,
-      usage: usage,
+      sessionId, previewId, turns,
+      usage: await storeOf(sessionId).usage(),
       quotaBytes: DEFAULT_LIMITS.quotaBytes,
     });
   };
@@ -353,7 +378,6 @@ export async function apply(ctx) {
     const requestId = request.requestId;
     const seq = request.seq;
     const includeFiles = request.includeFiles === true;
-    const force = request.force === true;
     if (!safeId(sessionId)) return rejected("bad-request");
     if (!safeId(requestId)) return rejected("bad-request");
     if (!Number.isSafeInteger(seq) || seq < 0) return rejected("bad-request");
@@ -383,15 +407,16 @@ export async function apply(ctx) {
     // events 数组下标与 seq 一一对应（Session 保证连续），但仍显式校验一次。
     if (events[target.seq] !== target) return rejected("target-not-found");
 
-    const turnOfTarget = (() => {
-      let turn = undefined;
-      for (const event of events) {
-        if (event.seq > target.seq) break;
-        if (event.type === "turn/start") turn = event.data.turn;
-      }
-      return turn;
-    })();
-    if (turnOfTarget === undefined) return rejected("target-not-in-turn");
+    const preview = await previewOf(sessionId, events);
+    const owner = preview.turns.find((entry) => entry.userSeqs.includes(seq));
+    if (!owner) return rejected("target-not-in-turn");
+    const turnOfTarget = owner.turn;
+    if ((includeFiles || request.previewId !== undefined) && request.previewId !== preview.previewId) {
+      return rejected("preview-changed");
+    }
+    // 对话能切在插话之前，文件只有整轮的旧值。不能删除这轮前面已经完成的工作。
+    if (includeFiles && owner.startSeq !== seq) return rejected("partial-turn");
+    if (includeFiles && !preview.valid) return rejected("snapshot-incomplete");
 
     // 切在目标回合开始之前，子会话不继承半开的回合（见 forkBoundaryFor）。
     const boundary = forkBoundaryFor(events, target.seq);
@@ -401,30 +426,39 @@ export async function apply(ctx) {
     // 一次注定要撤销的 fork。
     let planned;
     if (includeFiles) {
-      const manifests = await readManifests(sessionDirOf(sessionId));
-      if (manifests.length > 0) {
-        let cwd = stored.header.cwd;
-        for (const event of events) {
-          if (event.type === "workspace-root/change") cwd = event.data.host ? undefined : event.data.cwd;
-        }
-        if (!cwd) return rejected("no-cwd");
-        const plan = planRewind(manifests, turnOfTarget, sessionId);
-        const conflicts = await detectConflicts({ cwd: cwd, plan: plan.plan });
-        if (conflicts.length > 0 && !force) {
-          return success({
-            status: "conflict",
-            turn: turnOfTarget,
-            conflicts: conflicts,
-            turnCount: plan.turns.length,
-          });
-        }
-        const store = storeOf(sessionId);
-        planned = {
-          items: plan.plan,
-          conflicts: conflicts,
-          restore: (entry) => restoreFile({ cwd: cwd, store: store, item: entry.item }),
-        };
+      let cwd = stored.header.cwd;
+      for (const event of events) {
+        if (event.type === "workspace-root/change") cwd = event.data.host ? undefined : event.data.cwd;
       }
+      if (!cwd) return rejected("no-cwd");
+      const plan = planRewind(preview.manifests, turnOfTarget, sessionId);
+      const store = storeOf(sessionId);
+      const verify = () => detectConflicts({ cwd, plan: plan.plan, store });
+      const conflicts = plan.skipped.length ? plan.skipped : await verify();
+      if (conflicts.length > 0) {
+        return success({
+          status: "conflict", turn: turnOfTarget, conflicts,
+          turnCount: plan.turns.length, files: { applied: false, restored: [], skipped: conflicts, conflicts },
+        });
+      }
+      const changed = () => revisions.get(sessionId) || active.has(sessionId) || isRunning(sessionId);
+      const stillCurrent = async () => {
+        if (changed()) return false;
+        const latest = await eventsOf(sessionId);
+        if (!latest) return false;
+        const current = await previewOf(sessionId, latest);
+        return current.valid && current.previewId === preview.previewId && !changed();
+      };
+      if (!await stillCurrent()) return rejected("preview-changed");
+      planned = {
+        items: plan.plan, conflicts, changed,
+        recheck: async () => {
+          const changed = await verify();
+          if (changed.length) return changed;
+          return await stillCurrent() ? [] : [{ path: ".", reason: "preview-changed" }];
+        },
+        restore: (entry) => restoreFile({ cwd, store, item: entry.item, changed }),
+      };
     }
 
     const controller = ctx.get("sessionController");
@@ -432,7 +466,6 @@ export async function apply(ctx) {
     // fork 在还原文件之前（core.rewindForkFirst 的注释说明了为什么顺序不能反）。
     const outcome = await rewindForkFirst({
       plan: planned,
-      force: force,
       fork: () => controller.fork({ sessionId: sessionId, atSeq: boundary }),
       restore: planned === undefined ? undefined : planned.restore,
     });
@@ -481,11 +514,18 @@ export async function apply(ctx) {
 
     /**
      * 撤回指定用户消息及其之后的回合（可选回滚文件）。
-     * @param {object} request - {sessionId, requestId, seq, includeFiles?, force?}。
+     * @param {object} request - {sessionId, requestId, seq, includeFiles?, previewId?}。
      * @returns {Promise<object>} 业务结果。
      */
     rewind(request) {
-      return enqueue(request.sessionId, () => rewind(request));
+      return enqueue(request.sessionId, async () => {
+        revisions.set(request.sessionId, false);
+        try {
+          return await rewind(request);
+        } finally {
+          revisions.delete(request.sessionId);
+        }
+      });
     }
   }
 

@@ -33,6 +33,7 @@ Future<RetractChoice?> showRetractDialog(
   required TurnPlan plan,
   required bool hasDraft,
   bool regenerate = false,
+  String? replayText,
   String title = '撤回这条消息？',
   String confirmLabel = '撤回',
 }) {
@@ -46,6 +47,7 @@ Future<RetractChoice?> showRetractDialog(
       plan: plan,
       hasDraft: hasDraft,
       regenerate: regenerate,
+      replayText: replayText,
       title: title,
       confirmLabel: confirmLabel,
     ),
@@ -57,6 +59,7 @@ class _RetractDialog extends StatefulWidget {
     required this.plan,
     required this.hasDraft,
     required this.regenerate,
+    required this.replayText,
     required this.title,
     required this.confirmLabel,
   });
@@ -64,6 +67,7 @@ class _RetractDialog extends StatefulWidget {
   final TurnPlan plan;
   final bool hasDraft;
   final bool regenerate;
+  final String? replayText;
   final String title;
   final String confirmLabel;
 
@@ -72,8 +76,7 @@ class _RetractDialog extends StatefulWidget {
 }
 
 class _RetractDialogState extends State<_RetractDialog> {
-  late bool _includeFiles =
-      !widget.regenerate && widget.plan.canRestoreFiles && !widget.plan.incomplete;
+  bool _includeFiles = false;
   late bool _replaceDraft = !widget.regenerate;
 
   @override
@@ -85,6 +88,14 @@ class _RetractDialogState extends State<_RetractDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (widget.replayText case final text?) ...[
+              Text(widget.plan.userSeqs.length > 1
+                  ? '将按顺序合并原问题和插话，作为一条新消息发送'
+                  : '将重新发送以下内容'),
+              const SizedBox(height: 6),
+              Text(text, key: const ValueKey('regenerate-content')),
+              const SizedBox(height: 12),
+            ],
             Text(
               !_includeFiles && widget.plan.canRestoreFiles
                   ? '仅撤回对话。记录中有 ${widget.plan.files} 项文件改动，不会自动恢复。'
@@ -92,7 +103,7 @@ class _RetractDialogState extends State<_RetractDialog> {
               key: const ValueKey('retract-summary'),
               style: TextStyle(color: palette.inkSoft, fontSize: DshTokens.of(context).text.label, height: 1.5),
             ),
-            if (widget.plan.paths.isNotEmpty) ...[
+            if (widget.plan.canRestoreFiles && widget.plan.paths.isNotEmpty) ...[
               const SizedBox(height: 8),
               _FileList(plan: widget.plan),
             ],
@@ -153,12 +164,18 @@ class _RetractDialogState extends State<_RetractDialog> {
 }
 /// The files a restore would touch, each with what happens to it, so the
 /// person sees the names before agreeing. A few are listed; the rest counted.
-class _FileList extends StatelessWidget {
+class _FileList extends StatefulWidget {
   const _FileList({required this.plan});
-
-  static const shown = 6;
-
   final TurnPlan plan;
+
+  @override
+  State<_FileList> createState() => _FileListState();
+}
+
+class _FileListState extends State<_FileList> {
+  TurnPlan get plan => widget.plan;
+  bool expanded = false;
+  static const shown = 6;
 
   static String _verb(RecordedFileStatus status) => switch (status) {
     RecordedFileStatus.created => '删除',
@@ -169,7 +186,7 @@ class _FileList extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = DshPalette.of(context);
-    final listed = plan.paths.take(shown).toList();
+    final listed = expanded ? plan.paths : plan.paths.take(shown).toList();
     final total = plan.files > plan.paths.length ? plan.files : plan.paths.length;
     final rest = total - listed.length;
     final style = TextStyle(
@@ -186,14 +203,15 @@ class _FileList extends StatelessWidget {
           Text(
             _verb(file.status) + '  ' + file.path,
             key: ValueKey('retract-file-' + file.path),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
             style: style,
           ),
-        if (rest > 0)
-          Text(
-            '另有 ' + rest.toString() + ' 个文件',
-            style: TextStyle(color: palette.inkFaint, fontSize: DshTokens.of(context).text.meta),
+        if (rest > 0 || expanded)
+          TextButton(
+            onPressed: () => setState(() => expanded = !expanded),
+            child: Text(
+              expanded ? '收起文件列表' : '另有 ' + rest.toString() + ' 个文件',
+              style: TextStyle(color: palette.inkSoft, fontSize: DshTokens.of(context).text.meta),
+            ),
           ),
       ],
     );

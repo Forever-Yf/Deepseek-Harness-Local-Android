@@ -56,6 +56,11 @@ class TurnChangeSummary {
     required this.incomplete,
     required this.truncated,
     this.startSeq,
+    this.endSeq,
+    this.userSeqs = const [],
+    this.previewId,
+    this.pathsTruncated = false,
+    this.skipped = const [],
     this.paths = const [],
   });
 
@@ -64,6 +69,11 @@ class TurnChangeSummary {
   /// The user-message seq that opens this Turn, or null when the Host could
   /// not attribute one (the Turn then cannot be addressed by a message).
   final int? startSeq;
+  final int? endSeq;
+  final List<int> userSeqs;
+  final String? previewId;
+  final bool pathsTruncated;
+  final List<String> skipped;
   final int files, created, modified, deleted;
   final bool incomplete, truncated;
 
@@ -79,6 +89,14 @@ class TurnChangeSummary {
     return TurnChangeSummary(
       turn: (value['turn'] as num).toInt(),
       startSeq: value['startSeq'] is num ? (value['startSeq'] as num).toInt() : null,
+      endSeq: value['endSeq'] as int?,
+      userSeqs: List<int>.unmodifiable((value['userSeqs'] as List?) ?? const []),
+      previewId: value['previewId'] as String?,
+      pathsTruncated: value['pathsTruncated'] == true,
+      skipped: [
+        for (final item in (value['skipped'] as List?) ?? const [])
+          if (item is Map && item['path'] is String) item['path'] as String,
+      ],
       files: count('files'),
       created: count('created'),
       modified: count('modified'),
@@ -199,6 +217,17 @@ abstract interface class MessageActionTransport {
   Future<Map<String, bool>> readRatings();
 }
 
+/// A confirmation authorizes one exact snapshot, never whatever happens to
+/// be present when the host eventually receives the request.
+abstract interface class PreviewRewind {
+  Future<RewindOutcome> rewindPreview({
+    required int seq,
+    required bool includeFiles,
+    required String requestId,
+    required String previewId,
+  });
+}
+
 /// Bridge to the Host's own turn-rewind and message-feedback namespaces.
 class NativeMessageActions implements MessageActionTransport {
   NativeMessageActions(this.rpc, {required this.sessionId});
@@ -234,9 +263,11 @@ class NativeMessageActions implements MessageActionTransport {
     );
     final turns = value['turns'];
     if (turns is! List) throw _invalid;
-    return List.unmodifiable(
-      turns.map(TurnChangeSummary.fromJson).whereType<TurnChangeSummary>(),
-    );
+    return List.unmodifiable(turns.map((raw) {
+      final row = TurnChangeSummary.fromJson(raw);
+      if (row == null) throw _invalid;
+      return row;
+    }));
   }
 
   @override
@@ -245,7 +276,11 @@ class NativeMessageActions implements MessageActionTransport {
     required bool includeFiles,
     required String requestId,
     bool force = false,
+    String? previewId,
   }) async {
+    if (includeFiles && (previewId == null || previewId.isEmpty)) {
+      throw const DshRpcException('rewind/preview-changed', 'preview-changed');
+    }
     final value = _value(
       await rpc.call('turnRewind/rewind', {
         'request': {
@@ -253,6 +288,7 @@ class NativeMessageActions implements MessageActionTransport {
           'requestId': requestId,
           'seq': seq,
           'includeFiles': includeFiles,
+          if (previewId != null) 'previewId': previewId,
           'force': force,
         },
       }),

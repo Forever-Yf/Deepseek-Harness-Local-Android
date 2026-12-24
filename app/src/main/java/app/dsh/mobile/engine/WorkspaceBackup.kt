@@ -171,14 +171,10 @@ internal class WorkspaceBackup(
         return if (valid(relative)) native.resolve(relative) else null
     }
 
-    // The ZIP key contains the position in one snapshot. It must never identify a
-    // directory on disk: v3 lets users reorder, add or remove environment resources.
-    // Keep one bounded, path-derived name even when another workspace exports an alias.
-    private fun sharedDestination(source: File): File {
-        val digest = MessageDigest.getInstance("SHA-256").digest(source.path.toByteArray())
-        val token = Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
-        return native.resolve("Restored/shared.$token")
-    }
+    // Resource positions change when directories are reordered. A source path
+    // alone is not an identity either: two phones can both have Documents/Project.
+    private fun token(value: String): String = Base64.getUrlEncoder().withoutPadding()
+        .encodeToString(MessageDigest.getInstance("SHA-256").digest(value.toByteArray()))
 
     fun restore(
         original: String?, incoming: String?, names: Sequence<String>, usePublicDefault: Boolean = false,
@@ -191,8 +187,34 @@ internal class WorkspaceBackup(
         if (entries.isEmpty() && !hasLegacyDefault) return Restore(original, incoming, emptyMap())
         val local = original?.let(::JSONObject)
         val backup = incoming?.let(::JSONObject)
-        val current = resources(local).groupBy { it.id }
+        val localProjects = resources(local)
+        val current = localProjects.groupBy { it.id }
+        val owners = localProjects.groupBy { it.dir }
         val projects = resources(backup)
+        val aliases = projects.groupBy { it.dir }
+        val restored = native.resolve("Restored")
+
+        // A shared root has one ZIP entry even when multiple workspaces use it.
+        // Reuse an existing mapping if any of those owners proves continuity.
+        // This also recognizes path-only folders written by build 598. Never
+        // adopt a path-only folder merely because another archive names it.
+        fun sharedDestination(source: File): File {
+            val members = aliases.getValue(source)
+            val stem = "shared." + token(source.path)
+            val previous = members.asSequence().flatMap { current[it.id].orEmpty().asSequence() }
+                .mapNotNull { it.dir }
+                .filter { it.parentFile == restored && (it.name == stem || it.name.startsWith("$stem.")) }
+                .distinct().toList()
+            if (previous.size > 1) throw IOException("Conflicting shared workspace copies")
+            return previous.singleOrNull() ?: restored.resolve("$stem." + token(members.minOf { it.id }))
+        }
+
+        fun claimedByOthers(source: File, destination: File): Boolean {
+            val localOwners = owners[destination] ?: return false
+            val ids = aliases.getValue(source).mapTo(hashSetOf()) { it.id }
+            return localOwners.none { it.id in ids }
+        }
+
         // An environment can be reordered after a backup. Never route a file into an
         // unrelated directory solely because it now occupies the same slot.
         fun localResource(resource: Resource, destination: File?): Resource? {
@@ -236,8 +258,14 @@ internal class WorkspaceBackup(
             val prefix = if (isShared) sharedPrefix else privatePrefix
             val fallback = if (isShared) sharedDestination(source) else privateDestination(source)
             val target = localResource(resource, fallback)?.dir?.takeIf(::localTarget)
-            // SAF grants cannot be transferred in a ZIP. Keep ungranted projects distinct.
-            val dest = target ?: source.takeIf { isShared && granted(it) } ?: fallback ?: continue
+            // A newly selected alias can be the first row in a later archive.
+            // Keep its existing sibling's mapping even if a grant has since appeared.
+            val prior = fallback?.takeIf { isShared && it in owners && !claimedByOthers(source, it) }
+            val dest = target ?: prior
+                ?: source.takeIf { isShared && granted(it) && !claimedByOthers(source, it) }
+                ?: fallback ?: continue
+            // A re-exported private copy can also collide with another registry.
+            if (claimedByOthers(source, dest)) throw IOException("Conflicting workspace destination")
             if (!dest.safe()) throw IOException("Unexpected symbolic link in workspace: $dest")
             roots[prefix] = dest
             moved[source] = dest

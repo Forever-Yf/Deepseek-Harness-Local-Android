@@ -7,7 +7,7 @@ import 'conversation_actions.dart';
 /// Both clients call the same two namespaces (turnRewind for the recorded Turns
 /// and their snapshots, messageFeedback for the authoritative rating), so a
 /// retraction or a thumbs up made here is the same record the Web client reads.
-class NativeConversationActions implements ConversationActions {
+class NativeConversationActions implements ConversationActions, PreviewRewind {
   NativeConversationActions({
     required this.transport,
     required this.openForkHandler,
@@ -25,6 +25,25 @@ class NativeConversationActions implements ConversationActions {
 
   @override
   Future<List<TurnChangeSummary>> turnChanges() => transport.listTurnChanges();
+
+  @override
+  Future<RewindOutcome> rewindPreview({
+    required int seq,
+    required bool includeFiles,
+    required String requestId,
+    required String previewId,
+  }) {
+    final host = transport;
+    if (host is! NativeMessageActions) {
+      throw StateError('当前连接无法核对回滚预览。');
+    }
+    return host.rewindTo(
+      seq: seq,
+      includeFiles: includeFiles,
+      requestId: requestId,
+      previewId: previewId,
+    );
+  }
 
   @override
   Future<RewindOutcome> rewind({

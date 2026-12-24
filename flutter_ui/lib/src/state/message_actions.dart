@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../model/chat_model.dart';
 import '../model/composer_model.dart';
+import '../transport/dsh_rpc_connection.dart';
 import '../transport/native_action_transport.dart';
 import 'composer_draft.dart';
 import 'failure_text.dart';
@@ -29,6 +30,7 @@ class MessageActions extends ChangeNotifier {
     required this.draft,
     required this.onOpenFork,
     this.promptSource,
+    this.keepDraftFiles,
     required this.onNotice,
   });
 
@@ -38,6 +40,7 @@ class MessageActions extends ChangeNotifier {
   /// Open the Session a rewind produced, optionally sending [prompt] at once.
   final OpenFork onOpenFork;
   final HistoricalPromptTransport? promptSource;
+  final void Function(String sessionId)? keepDraftFiles;
 
   /// Show one line to the person (snackbar or inline notice).
   final void Function(String text, {bool isError}) onNotice;
@@ -82,6 +85,8 @@ class MessageActions extends ChangeNotifier {
   String? _lastCopiedId;
   EditTarget? _edit;
   String? _editText;
+  List<PromptAttachment> _editAttachments = const [];
+  List<PromptAttachment> get editAttachments => _editAttachments;
   bool get hasUnsavedEdit => isEditing && _editText != null;
   String? get editingText => _editText;
 
@@ -115,7 +120,8 @@ class MessageActions extends ChangeNotifier {
   }
 
   /// The Turn that owns [seq], for callers that hold a seq rather than a row.
-  TurnPlan planForSeqValue(int seq) => planForSeq(_turns, seq);
+  TurnPlan planForSeqValue(int seq) =>
+      planForSeq(_turns, seq, requirePreview: backend is PreviewRewind);
 
   /// The Turn a message belongs to, asked of the Host right now.
   ///
@@ -141,7 +147,7 @@ class MessageActions extends ChangeNotifier {
     if (seq == null) {
       return const TurnPlan(turn: null, files: 0, incomplete: false);
     }
-    return planForSeq(_turns, seq);
+    return planForSeqValue(seq);
   }
 
   Future<void> copy(String text, {String? messageId}) async {
@@ -169,6 +175,40 @@ class MessageActions extends ChangeNotifier {
   int? openingSeq(TurnPlan plan) =>
       plan.turn == null ? null : startSeqOfTurn(_turns, plan.turn!);
 
+  Future<RewindOutcome> _rewind({
+    required int seq,
+    required bool includeFiles,
+    required String requestId,
+    required TurnPlan? preview,
+  }) {
+    final host = backend;
+    final version = preview?.previewId;
+    if (host is PreviewRewind) {
+      if (includeFiles && (preview == null || version == null || !preview.canRestoreFiles ||
+          preview.userSeqs.firstOrNull != seq)) {
+        throw StateError('回滚范围无法核对，请重新打开预览。');
+      }
+      if (version != null) {
+        return (host as PreviewRewind).rewindPreview(
+          seq: seq, includeFiles: includeFiles, requestId: requestId,
+          previewId: version,
+        );
+      }
+    }
+    return host.rewind(
+      seq: seq, includeFiles: includeFiles, requestId: requestId,
+    );
+  }
+
+  void _handleRefusal(Object error, Future<void> Function()? refreshPreview) {
+    if (_disposed || refreshPreview == null || error is! DshRpcException ||
+        error.code != 'rewind/preview-changed') return;
+    // Let the busy flag clear before asking for a new, independent choice.
+    unawaited(Future<void>.microtask(() async {
+      if (!_disposed) await refreshPreview();
+    }));
+  }
+
   /// Retract [message] and everything after it.
   ///
   /// [includeFiles] additionally restores the files those Turns changed. The
@@ -178,6 +218,8 @@ class MessageActions extends ChangeNotifier {
     ChatMessage message, {
     required bool includeFiles,
     required bool replaceDraft,
+    TurnPlan? preview,
+    Future<void> Function()? refreshPreview,
   }) async {
     if (_disposed) return;
     final seq = message.seq;
@@ -185,7 +227,8 @@ class MessageActions extends ChangeNotifier {
     _busyMessageId = message.id;
     _notify();
     try {
-      final outcome = await backend.rewind(
+      final outcome = await _rewind(
+        preview: preview,
         seq: seq,
         includeFiles: includeFiles,
         requestId: NativeMessageActions.newRequestId('retract'),
@@ -215,6 +258,7 @@ class MessageActions extends ChangeNotifier {
       final carried = replaceDraft
           ? message.text
           : ComposerDraft.joined(draft.text, message.text);
+      if (!replaceDraft) keepDraftFiles?.call(outcome.childSessionId!);
       final opened = await onOpenFork(
         outcome.childSessionId!,
         '',
@@ -226,6 +270,7 @@ class MessageActions extends ChangeNotifier {
       }
     } on Object catch (error) {
       _say('撤回失败：' + readableFailure(error), isError: true);
+      _handleRefusal(error, refreshPreview);
     } finally {
       _busyMessageId = null;
       _notify();
@@ -233,13 +278,47 @@ class MessageActions extends ChangeNotifier {
   }
 
   /// Begin editing [message] without modifying the ordinary Session draft.
+  Future<bool> beginHistoricalEdit(ChatMessage message) async {
+    if (_disposed || message.seq == null || _busyMessageId != null) return false;
+    final source = promptSource;
+    if (source == null) {
+      beginEdit(message);
+      return isEditing;
+    }
+    _busyMessageId = message.id;
+    _notify();
+    final previous = _edit;
+    try {
+      final original = await source.readHistoricalPrompt(message.seq!);
+      if (_disposed || !identical(previous, _edit)) return false;
+      _beginEdit(message, original);
+      return true;
+    } on Object catch (error) {
+      _say('无法编辑原消息，请重新附加后另发。' + readableFailure(error), isError: true);
+      return false;
+    } finally {
+      _busyMessageId = null;
+      _notify();
+    }
+  }
+
+  // Plain transcript previews do not have a historical-content transport.
   void beginEdit(ChatMessage message) {
+    if (promptSource != null) {
+      unawaited(beginHistoricalEdit(message));
+      return;
+    }
+    _beginEdit(message, (text: message.text, attachments: const <PromptAttachment>[]));
+  }
+
+  void _beginEdit(ChatMessage message, HistoricalPrompt original) {
     if (_disposed || message.seq == null) return;
-    _editText = message.text;
+    _editAttachments = List.unmodifiable(original.attachments);
+    _editText = original.text;
     _edit = EditTarget(
       messageId: message.id,
       seq: message.seq!,
-      text: message.text,
+      text: original.text,
     );
     _notify();
   }
@@ -249,6 +328,7 @@ class MessageActions extends ChangeNotifier {
     if (_disposed || _edit == null) return;
     _edit = null;
     _editText = null;
+    _editAttachments = const [];
     _notify();
   }
 
@@ -263,15 +343,20 @@ class MessageActions extends ChangeNotifier {
   Future<void> submitEdit({
     required bool includeFiles,
     required bool replaceDraft,
+    TurnPlan? preview,
+    Future<void> Function()? refreshPreview,
   }) async {
     if (_disposed) return;
     final edit = _edit;
     final text = _editText;
-    if (edit == null || text == null || text.trim().isEmpty || _busyMessageId != null) return;
+    final attachments = _editAttachments;
+    if (edit == null || text == null || _busyMessageId != null ||
+        (text.trim().isEmpty && attachments.isEmpty)) return;
     _busyMessageId = edit.messageId;
     _notify();
     try {
-      final outcome = await backend.rewind(
+      final outcome = await _rewind(
+        preview: preview,
         seq: edit.seq,
         includeFiles: includeFiles,
         requestId: NativeMessageActions.newRequestId('edit'),
@@ -294,18 +379,65 @@ class MessageActions extends ChangeNotifier {
       final accepted = await onOpenFork(
         outcome.childSessionId!,
         text,
+        attachments: attachments,
         draft: replaceDraft ? '' : draft.text,
       );
       if (accepted && identical(_edit, edit) && _editText == text) {
         _edit = null;
         _editText = null;
+        _editAttachments = const [];
       }
     } on Object catch (error) {
       // The edit stays open with the text intact: the person can retry or cancel.
       _say('编辑后的发送失败：' + readableFailure(error), isError: true);
+      _handleRefusal(error, refreshPreview);
     } finally {
       _busyMessageId = null;
       _notify();
+    }
+  }
+
+  /// Return the exact content to display and send. Multiple text inputs from
+  /// one turn include steering instructions, in their original order. A mixed
+  /// sequence cannot be represented by the composer's files-then-text format.
+  Future<HistoricalPrompt?> prepareReplay(
+    ChatMessage answer, ChatMessage prompt, TurnPlan plan,
+  ) async {
+    final seq = prompt.seq;
+    final source = promptSource;
+    if (seq == null || answer.seq == null || seq >= answer.seq! ||
+        prompt.role != ChatRole.user || openingSeq(plan) != seq ||
+        (backend is PreviewRewind && (plan.previewId == null ||
+            source == null || plan.userSeqs.firstOrNull != seq))) {
+      _say('无法核对这一轮的问题，请重新加载后再试。', isError: true);
+      return null;
+    }
+    if (source == null) {
+      return (text: prompt.text, attachments: const <PromptAttachment>[]);
+    }
+    final inputs = plan.userSeqs.isEmpty ? [seq] : plan.userSeqs;
+    final text = <String>[];
+    var last = -1;
+    try {
+      for (final id in inputs) {
+        if (id <= last || id >= answer.seq!) {
+          _say('无法核对这一轮的输入顺序，请另发消息。', isError: true);
+          return null;
+        }
+        last = id;
+        final input = await source.readHistoricalPrompt(id);
+        if (_disposed) return null;
+        if (inputs.length == 1) return input;
+        if (input.attachments.isNotEmpty) {
+          _say('这一轮同时包含插话和附件，请核对内容后重新附加并另发。', isError: true);
+          return null;
+        }
+        text.add(input.text);
+      }
+      return (text: text.join('\n\n'), attachments: const <PromptAttachment>[]);
+    } on Object catch (error) {
+      _say('无法完整读取原问题。' + readableFailure(error), isError: true);
+      return null;
     }
   }
 
@@ -316,12 +448,15 @@ class MessageActions extends ChangeNotifier {
     ChatMessage prompt, {
     required bool includeFiles,
     required bool replaceDraft,
+    TurnPlan? preview,
+    Future<void> Function()? refreshPreview,
+    HistoricalPrompt? prepared,
   }) async {
     if (_disposed || answer.seq == null || _busyMessageId != null) return;
     _busyMessageId = answer.id;
     _notify();
     try {
-      final plan = await planForFresh(answer);
+      final plan = preview ?? await planForFresh(answer);
       if (_disposed) return;
       if (!plan.hasSnapshot) {
         _say('这一轮没有留下回合记录，无法重新输出', isError: true);
@@ -334,12 +469,10 @@ class MessageActions extends ChangeNotifier {
         _say('找不到这一轮的开头，无法重新输出', isError: true);
         return;
       }
-      final source = promptSource;
-      final original = source == null
-          ? (text: prompt.text, attachments: const <PromptAttachment>[])
-          : await source.readHistoricalPrompt(seq);
-      if (_disposed) return;
-      final outcome = await backend.rewind(
+      final original = prepared ?? await prepareReplay(answer, prompt, plan);
+      if (_disposed || original == null) return;
+      final outcome = await _rewind(
+        preview: plan,
         seq: startSeq,
         includeFiles: includeFiles && plan.canRestoreFiles,
         requestId: NativeMessageActions.newRequestId('regenerate'),
@@ -365,6 +498,7 @@ class MessageActions extends ChangeNotifier {
       );
     } on Object catch (error) {
       _say('重新输出失败：' + readableFailure(error), isError: true);
+      _handleRefusal(error, refreshPreview);
     } finally {
       _busyMessageId = null;
       _notify();

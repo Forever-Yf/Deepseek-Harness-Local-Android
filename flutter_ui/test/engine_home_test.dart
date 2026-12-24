@@ -504,6 +504,7 @@ void main() {
           fail('A previous host must not open a local panel');
         }
         if (call.method == 'readSessionDraft') {
+          if ((call.arguments as Map)['attachmentMarker'] == true) return null;
           draftReads.add((call.arguments as Map)['id'] as String);
           return '手机草稿';
         }

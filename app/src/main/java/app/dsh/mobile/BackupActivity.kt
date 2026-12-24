@@ -14,6 +14,81 @@ import app.dsh.mobile.engine.ChatRecovery
 import app.dsh.mobile.engine.EngineConfig
 import app.dsh.mobile.engine.WorkspaceExportRequest
 import com.google.android.material.materialswitch.MaterialSwitch
+import java.util.concurrent.CompletableFuture
+
+/** Only display bounded identifiers produced by backup validation, never a log row. */
+internal fun android.content.Context.backupDiagnostic(message: String?): String? {
+    val parts = message?.split(':', limit = 3) ?: return null
+    val label = when (parts.first()) {
+        "backup_session_invalid" -> R.string.backup_bad_session
+        "backup_session_tail" -> R.string.backup_truncated_session
+        "backup_attachment_missing" -> R.string.backup_missing_attachment
+        "backup_attachment_alias" -> R.string.backup_missing_alias
+        "backup_crc" -> R.string.backup_bad_crc
+        else -> return null
+    }
+    val details = mutableListOf<String>()
+    val key = parts.getOrNull(1).orEmpty()
+    if (parts.first() == "backup_crc") {
+        val name = key.substringAfterLast('/').substringAfterLast('\\')
+        if (name.matches(Regex("""[\p{L}\p{M}\p{N} ._~()\-]{1,128}"""))) details.add(name)
+    } else {
+        if (key.matches(Regex("[A-Za-z0-9_.~-]{1,255}"))) details.add(key)
+        parts.getOrNull(2)?.toLongOrNull()?.takeIf { it > 0 }?.let {
+            details.add(getString(R.string.backup_error_line, it))
+        }
+    }
+    return (listOf(getString(label)) + details).joinToString(" · ")
+}
+
+/** Both restore entry points run on a worker. Never keep the engine stopped after the host closes. */
+internal class RestorePrompt(private val activity: android.app.Activity) {
+    // Accessed only on the main thread.
+    private var closed = false
+    private var cancelPending: (() -> Unit)? = null
+
+    fun confirm(code: String): Boolean {
+        check(android.os.Looper.myLooper() != android.os.Looper.getMainLooper())
+        val (question, action) = when (code.substringBefore(':')) {
+            "backup_session_tail" -> R.string.backup_tail_question to R.string.backup_restore_prefix
+            "backup_attachment_missing", "backup_attachment_alias" ->
+                R.string.backup_attachment_question to R.string.backup_restore_rest
+            else -> return false
+        }
+        val answer = CompletableFuture<Boolean>()
+        activity.runOnUiThread {
+            val diagnostic = activity.backupDiagnostic(code)
+            if (closed || activity.isFinishing || activity.isDestroyed || diagnostic == null || cancelPending != null) {
+                answer.complete(false)
+                return@runOnUiThread
+            }
+            runCatching {
+                var approved = false
+                val dialog = app.dsh.mobile.ui.DshDialog(activity)
+                    .title(R.string.setting_import_data)
+                    .message(diagnostic + "\n\n" + activity.getString(question))
+                    .negative(R.string.action_cancel)
+                    .positive(action) { approved = true }
+                    .onDismiss {
+                        cancelPending = null
+                        answer.complete(approved)
+                    }
+                    .show()
+                cancelPending = {
+                    answer.complete(false)
+                    dialog.dismiss()
+                }
+            }.onFailure { answer.complete(false) }
+        }
+        return answer.get()
+    }
+
+    fun close() {
+        closed = true
+        cancelPending?.invoke()
+        cancelPending = null
+    }
+}
 
 /**
  * 备份与恢复（v1.4.46）：从设置主页数据区收拢的低频数据操作子页。
@@ -34,7 +109,9 @@ class BackupActivity : ThemedActivity() {
     private var importSub: TextView? = null
     @Volatile private var importing = false
     @Volatile private var exporting = false
+    private var recovering = false
     private val workspacePicker = WorkspaceExportPicker(this)
+    private val restorePrompt = RestorePrompt(this)
     private var pendingWorkspaces: WorkspaceExportRequest? = null
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -47,6 +124,7 @@ class BackupActivity : ThemedActivity() {
     }
 
     override fun onDestroy() {
+        restorePrompt.close()
         workspacePicker.close()
         super.onDestroy()
     }
@@ -70,7 +148,7 @@ class BackupActivity : ThemedActivity() {
         }
         exportSub = findViewById(R.id.txtExportSub)
         findViewById<LinearLayout>(R.id.rowExportData).setOnClickListener {
-            if (exporting || importing || pendingWorkspaces != null || workspacePicker.busy) return@setOnClickListener
+            if (recovering || exporting || importing || pendingWorkspaces != null || workspacePicker.busy) return@setOnClickListener
             fun failed(error: Throwable) {
                 pendingWorkspaces = null
                 exportSub?.text = getString(R.string.export_failed, sizeError(error) ?: error.message ?: error.javaClass.simpleName)
@@ -90,7 +168,7 @@ class BackupActivity : ThemedActivity() {
         // —— 数据导入（v1.4.29，issue #31 第二步）：合并式恢复，不覆盖现有数据 ——
         importSub = findViewById(R.id.txtImportSub)
         findViewById<LinearLayout>(R.id.rowImportData).setOnClickListener {
-            if (importing || exporting || pendingWorkspaces != null || workspacePicker.busy) return@setOnClickListener
+            if (recovering || importing || exporting || pendingWorkspaces != null || workspacePicker.busy) return@setOnClickListener
             val pick = Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("application/zip")
@@ -109,52 +187,58 @@ class BackupActivity : ThemedActivity() {
         // —— 对话恢复（v1.4.4）：扫描未登记进工作区的会话，确认后登记回去 ——
         val recoverSub = findViewById<TextView>(R.id.txtRecoverSub)
         findViewById<LinearLayout>(R.id.rowRecoverChats).setOnClickListener {
+            if (recovering || exporting || importing || pendingWorkspaces != null || workspacePicker.busy) {
+                return@setOnClickListener
+            }
+            recovering = true
             recoverSub.text = getString(R.string.recover_scanning)
+            fun failure() = getString(R.string.recover_failed, getString(R.string.file_editor_read_failed))
             Thread({
-                val result = runCatching { ChatRecovery.scan(this) }.getOrNull()
+                val plan = runCatching { ChatRecovery.preview(this) }.getOrNull()
                 runOnUiThread {
-                    if (result == null) {
-                        recoverSub.text = getString(
-                            R.string.recover_failed, getString(R.string.file_editor_read_failed),
-                        )
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    recovering = false
+                    if (plan == null) {
+                        recoverSub.text = failure()
                         return@runOnUiThread
                     }
-                    if (result.orphans.isEmpty()) {
-                        recoverSub.text = getString(R.string.recover_none)
+                    val count = plan.eligible.size
+                    val skipped = if (plan.skipped > 0) getString(R.string.recover_skip_unmapped, plan.skipped) else ""
+                    if (count == 0) {
+                        recoverSub.text = skipped.ifEmpty { getString(R.string.recover_none) }
                         return@runOnUiThread
                     }
+                    val prompt = listOf(getString(R.string.recover_confirm, count), skipped)
+                        .filter { it.isNotBlank() }.joinToString("\n")
+                    recoverSub.text = prompt
                     app.dsh.mobile.ui.DshDialog(this)
                         .title(R.string.setting_recover_chats)
-                        .message(getString(R.string.recover_confirm, result.orphans.size))
+                        .message(prompt)
                         .positive(R.string.recover_confirm_yes) {
+                            if (recovering || importing || exporting) return@positive
+                            recovering = true
                             recoverSub.text = getString(R.string.recover_scanning)
                             Thread({
-                                // ⚠️ v1.4.7（用户实测反馈，关键）：**必须先把引擎停掉**。
-                                // 引擎把 workspace.json 当独占文件：启动时读一次进内存，
-                                // 之后每次变更整份写回，既不监视文件也不比对时间戳。
-                                // 在引擎运行期间改这个文件，改动会被它的旧内存状态抹掉 ——
-                                // 用户实测：写进 7 个工作区，3 分钟后回落到 1 个，日志无记录。
-                                // 于是「恢复成功 → 重启 → 什么都没有 → 卸载」，
-                                // 私有目录被清空，历史真的丢了。
-                                val sup = (application as DshApp).supervisor
-                                runCatching { sup.stop(graceMs = 3_000, explicit = false) }
-                                // 给引擎一点时间真正退出并落盘
-                                Thread.sleep(800)
-                                val n = runCatching {
-                                    ChatRecovery.recover(this, result.orphans)
-                                }.getOrElse { -1 }
-                                // 恢复完再启动：引擎这次启动会重新从磁盘读 registry
-                                runCatching { sup.start((application as DshApp).appScope) }
-                                runOnUiThread {
-                                    recoverSub.text = if (n >= 0) {
-                                        getString(R.string.recover_done, n) + " · " +
-                                            getString(R.string.recover_restart_hint)
-                                    } else {
-                                        getString(
-                                            R.string.recover_failed,
-                                            getString(R.string.file_editor_read_failed),
-                                        )
+                                val result = runCatching {
+                                    (application as DshApp).withEngineStopped {
+                                        ChatRecovery.recover(this, plan.eligible)
                                     }
+                                }
+                                runOnUiThread finish@{
+                                    if (isFinishing || isDestroyed) return@finish
+                                    recovering = false
+                                    recoverSub.text = result.fold({ added ->
+                                        buildList {
+                                            add(getString(R.string.recover_done, added))
+                                            if (skipped.isNotEmpty()) add(skipped)
+                                            if (count > added) add(getString(R.string.recover_skip_changed, count - added))
+                                            if (added > 0) add(getString(R.string.recover_restart_hint))
+                                        }.joinToString("\n")
+                                    }, { error ->
+                                        if (error is app.dsh.mobile.engine.EngineSupervisor.MaintenanceStopException) {
+                                            getString(R.string.recover_engine_busy)
+                                        } else failure()
+                                    })
                                 }
                             }, "chat-recover-write").start()
                         }
@@ -306,7 +390,7 @@ class BackupActivity : ThemedActivity() {
                         BackupLimits.cache(ins, cache)
                     } ?: throw java.io.IOException("cannot open $uri")
                     var lastShown = 0L
-                    (application as DshApp).restoreBackup(cache) { done, total ->
+                    (application as DshApp).restoreBackup(cache, { done, total ->
                         val now = System.currentTimeMillis()
                         if (done == total || now - lastShown >= 200) {
                             lastShown = now
@@ -314,7 +398,7 @@ class BackupActivity : ThemedActivity() {
                                 importSub?.text = getString(R.string.import_progress, done, total)
                             }
                         }
-                    }
+                    }, confirm = restorePrompt::confirm)
                 } finally {
                     runCatching { cache.delete() }
                 }
@@ -342,7 +426,7 @@ class BackupActivity : ThemedActivity() {
                     }
                 }.onFailure { e ->
                     val msg = e.message.orEmpty()
-                    val text = sizeError(e) ?: when (msg) {
+                    val text = sizeError(e) ?: backupDiagnostic(msg) ?: when (msg) {
                         "not_a_zip" -> getString(R.string.import_err_not_zip)
                         "encrypted_zip" -> getString(R.string.import_err_encrypted)
                         app.dsh.mobile.engine.BackupSessionFormat.ERROR -> getString(R.string.import_err_session_format)
@@ -400,7 +484,7 @@ class BackupActivity : ThemedActivity() {
                             .show()
                     }
                 }.onFailure { e ->
-                    val failed = getString(R.string.export_failed, sizeError(e) ?: e.message ?: e.javaClass.simpleName)
+                    val failed = getString(R.string.export_failed, sizeError(e) ?: backupDiagnostic(e.message) ?: e.message ?: e.javaClass.simpleName)
                     exportSub?.text = failed
                     // 失败也弹窗：只改行内小字很容易看漏（真机实测反馈）
                     if (!isFinishing && !isDestroyed) {

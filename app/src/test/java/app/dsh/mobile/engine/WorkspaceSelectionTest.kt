@@ -84,6 +84,8 @@ class WorkspaceSelectionTest {
         val skip = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         val selectedFiles = listOf("attachments/v1/file-objects/ba/$keep", "attachments/v1/files/ba/$keep/note.txt")
         val otherFiles = listOf("attachments/v1/file-objects/2c/$skip", "attachments/v1/files/2c/$skip/note.txt")
+        val alias = "attachments/v1/files/ba/$keep/other-project.txt"
+        layout.home.resolve(alias).save("abc".toByteArray())
         for (name in selectedFiles) layout.home.resolve(name).save("abc".toByteArray())
         for (name in otherFiles) layout.home.resolve(name).save("hello".toByteArray())
         for (id in listOf("keep1", "keep2")) session(layout, child, id, keep)
@@ -107,6 +109,7 @@ class WorkspaceSelectionTest {
             assertTrue("workspace-projects/private/Y2hpbGQ/readme.txt" in names)
             assertFalse(names.any { it.endsWith("/private.txt") || "skip1" in it || "skip2" in it })
             assertTrue(names.containsAll(selectedFiles))
+            assertFalse(alias in names)
             assertTrue(otherFiles.none { it in names })
             for (id in listOf("keep1", "keep2")) {
                 assertTrue(logPath(child, id) in names)
@@ -162,6 +165,8 @@ class WorkspaceSelectionTest {
         c.resolve("excluded.txt").save("3".toByteArray())
         layout.registry.save(v3(a, b, c).toByteArray())
         val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        layout.home.resolve("attachments/v1/file-objects/ba/$digest").save("abc".toByteArray())
+        val alias = layout.home.resolve("attachments/v1/files/ba/$digest/note.txt")
         session(layout, b, "saved", digest)
         session(layout, a, "other", digest)
         val choices = DataExport.workspaceChoices(layout)
@@ -169,6 +174,14 @@ class WorkspaceSelectionTest {
         val first = choices.single { it.label == "First" }
         assertEquals(listOf(a.path, b.path), first.path.lines())
         val request = WorkspaceExportRequest(setOf(first.id), choices.map { it.id }.toSet(), false)
+        for (scope in listOf(request, null)) {
+            val failure = assertThrows(DataExport.ExportException::class.java) {
+                DataExport.exportTo(layout, java.io.ByteArrayOutputStream(), "app", "engine",
+                    request = scope, node = node, cacheDir = tmp.root)
+            }
+            assertTrue(failure.message, failure.message.orEmpty().startsWith("backup_attachment_alias:"))
+        }
+        alias.save("abc".toByteArray())
         val zip = tmp.newFile()
         val summary = zip.outputStream().use {
             DataExport.exportTo(layout, it, "app", "engine", request = request, node = node, cacheDir = tmp.root)
@@ -265,12 +278,12 @@ class WorkspaceSelectionTest {
         val registry = v3(a, b, c)
         layout.registry.save(registry.toByteArray())
         val log = layout.home.resolve(logPath(a, "saved"))
-        log.save(testSessionFrame("first"))
+        log.save(testSessionFrame("""{"type":"session","version":4,"id":"saved","createdAt":1,"isSeeded":false,"delegationDepth":0,"cwd":${JSONObject.quote(a.path)}}""" + "\n"))
         for (change in listOf("membership", "log")) {
             layout.registry.writeText(registry)
             assertThrows(DataExport.ExportException::class.java) {
                 DataExport.exportTo(layout, java.io.ByteArrayOutputStream(), "app", "engine",
-                    onProgress = { done, total ->
+                    node = verificationNode(), cacheDir = tmp.root, onProgress = { done, total ->
                         if (change == "membership" && done == 0) {
                             layout.registry.writeText(registry.replace("[\"saved\"]", "[\"saved\",\"new\"]"))
                         } else if (change == "log" && done == total) {

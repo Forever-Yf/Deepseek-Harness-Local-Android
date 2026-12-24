@@ -399,12 +399,35 @@ export class TurnChanges {
     this.files = new Map();
     this.skipped = new Map();
     this.pending = new WeakMap();
+    this.lastWrite = new WeakMap();
     this.bytes = 0;
+    this.reserved = 0;
     this.truncated = false;
+  }
+
+  // apply_patch 在预检和执行时各询问一次意图。待定内容占用内存，
+  // 但只有成功回执才消耗回合预算。替换待定意图或工具失败必须释放预留。
+  takePending(actor, absolute) {
+    const pending = this.pending.get(actor);
+    const intent = pending?.get(absolute);
+    if (intent) {
+      pending.delete(absolute);
+      this.reserved -= intent.reserved;
+    }
+    return intent;
+  }
+
+  finish(actor) {
+    this.lastWrite.delete(actor);
+    const pending = this.pending.get(actor);
+    if (!pending) return;
+    for (const intent of pending.values()) this.reserved -= intent.reserved;
+    this.pending.delete(actor);
   }
 
   // 只记第一份旧内容。编辑同一路径时要求每次前后版本首尾相接。
   async prepare(actor, absolute, operation, guard) {
+    this.lastWrite.delete(actor);
     if (!path.isAbsolute(absolute) || !isInside(this.cwd, absolute)) {
       this.skipped.set(".", "outside-workspace");
       return;
@@ -413,32 +436,41 @@ export class TurnChanges {
     if (this.skipped.has(rel)) return;
     let pending = this.pending.get(actor);
     if (!pending) this.pending.set(actor, pending = new Map());
-    pending.delete(absolute);
-    const before = await readLocal(this.cwd, rel, true);
+    this.takePending(actor, absolute);
+    let before;
+    try {
+      before = await readLocal(this.cwd, rel, true);
+    } catch (error) {
+      // 无法读取的一端也可能是移动的源文件。不能只记录并撤回另一端。
+      this.skipped.set(rel, describeFsError(error));
+      return;
+    }
     if (guard?.kind === "createIfAbsent" && before !== null) return;
     if (guard?.version !== undefined && guard.version !== before?.version) return;
     if (before === null && operation !== "write") return;
-    if (before?.bytes && !this.files.has(rel)) {
-      if (this.bytes + before.size > this.limits.maxTurnBytes) {
-        this.truncated = true;
-        this.skipped.set(rel, "turn-limit");
-        return;
-      }
-      this.bytes += before.size;
+    const reserved = before?.bytes && !this.files.has(rel) ? before.size : 0;
+    if (this.bytes + this.reserved + reserved > this.limits.maxTurnBytes) {
+      pending.set(absolute, { rel, operation, reserved: 0, unavailable: "turn-limit" });
+      return;
     }
-    pending.set(absolute, { rel, before, operation });
+    if (before && this.files.has(rel)) delete before.bytes;
+    this.reserved += reserved;
+    pending.set(absolute, { rel, before, operation, reserved });
   }
 
   // fs/observed 是同步通知，必须在返回前绑定到本次执行，不能异步重读后猜测。
   observed(actor, absolute, observation) {
-    const pending = this.pending.get(actor);
-    const intent = pending?.get(absolute);
+    const intent = this.takePending(actor, absolute);
     if (!intent) return;
-    pending.delete(absolute);
     const { rel, before, operation } = intent;
     if (observation.kind === "absent") {
       if (operation === "write") return;
     } else if (observation.kind !== "present" || !observation.version || operation === "delete") return;
+    if (intent.unavailable) {
+      this.truncated = true;
+      this.skipped.set(rel, intent.unavailable);
+      return;
+    }
     const version = observation.kind === "absent" ? null : observation.version;
     const previous = this.files.get(rel);
     if (previous && previous.version !== (before?.version ?? null)) {
@@ -447,9 +479,20 @@ export class TurnChanges {
     }
     if (this.files.size >= this.limits.maxScanFiles && !previous) {
       this.truncated = true;
+      this.skipped.set(rel, "file-count-limit");
       return;
     }
-    this.files.set(rel, { before: previous ? previous.before : before, version });
+    // 0.4 在同一 apply_patch 执行中连续通知：目标 write/present，
+    // 原件 edit/absent。即使原路径稍后又被工具写入，也先恢复这份原件。
+    const moved = operation === "edit" && version === null;
+    if (moved && !this.lastWrite.has(actor)) {
+      this.skipped.set(rel, "unpaired-move");
+      return;
+    }
+    if (operation === "write") this.lastWrite.set(actor, rel);
+    else this.lastWrite.delete(actor);
+    if (!previous) this.bytes += intent.reserved;
+    this.files.set(rel, { before: previous ? previous.before : before, version, moved: moved || previous?.moved });
   }
 }
 
@@ -457,7 +500,7 @@ export class TurnChanges {
 export async function diffTurn({ changes, store, baseline }) {
   if (!changes) return { files: [], skipped: baseline?.skipped ?? [], truncated: baseline?.truncated === true };
   const files = [];
-  for (const [rel, { before, version }] of changes.files) {
+  for (const [rel, { before, version, moved }] of changes.files) {
     if (changes.skipped.has(rel)) continue;
     let after;
     try {
@@ -474,6 +517,7 @@ export async function diffTurn({ changes, store, baseline }) {
     if (after) delete after.bytes;
     const status = before === null ? "created" : after === null ? "deleted" : "modified";
     const record = { path: rel, status, before, after };
+    if (moved) record.moveSource = true;
     if (before?.unavailable || after?.unavailable) record.incomplete = true;
     files.push(record);
   }
@@ -500,9 +544,10 @@ export const LIST_PATH_LIMIT = 200;
  * @param {number} turn - 回合号。
  * @param {number} startSeq - 回合开场输入的 seq。
  * @param {object|undefined} manifest - 该回合的 manifest；没有快照时为 undefined。
+ * @param {number} pathLimit - 普通摘要限制路径数量，交互确认请求所有路径。
  * @returns {object} 列表行。
  */
-export function turnRow(turn, startSeq, manifest) {
+export function turnRow(turn, startSeq, manifest, pathLimit = LIST_PATH_LIMIT) {
   const files = manifest === undefined ? [] : (manifest.files ?? []);
   return {
     turn: turn,
@@ -515,7 +560,9 @@ export function turnRow(turn, startSeq, manifest) {
       || files.some((f) => f.incomplete === true),
     truncated: manifest !== undefined && manifest.truncated === true,
     snapshot: manifest !== undefined,
-    paths: files.slice(0, LIST_PATH_LIMIT).map((f) => (f.incomplete === true
+    pathsTruncated: files.length > pathLimit,
+    skipped: (manifest?.skipped ?? []).map(({ path, reason }) => ({ path, reason })),
+    paths: files.slice(0, pathLimit).map((f) => (f.incomplete === true
       ? { path: f.path, status: f.status, incomplete: true }
       : { path: f.path, status: f.status })),
   };
@@ -624,9 +671,14 @@ export function forkBoundaryFor(events, targetSeq) {
 export function planRewind(manifests, targetTurn, sessionId) {
   const suffix = manifests.filter((m) => m.turn >= targetTurn);
   const items = new Map();
+  const skipped = [];
   const valid = (state) => state === null || (validHash(state?.blob)
     && typeof state.version === "string" && !!state.version && !state.unavailable);
   for (const manifest of suffix) {
+    // 0.4 用独立的 edit / write 回执表示移动，没有可持久化的配对 ID。
+    // 只要一端遗漏，整个操作范围就不能安全地执行部分恢复。
+    if (manifest.skipped?.length) skipped.push(...manifest.skipped);
+    else if (manifest.truncated) skipped.push({ path: ".", reason: "snapshot-truncated" });
     for (const file of manifest.files ?? []) {
       const prior = items.get(file.path);
       const item = prior ?? {
@@ -643,11 +695,14 @@ export function planRewind(manifests, targetTurn, sessionId) {
         || prior.last?.blob !== file.before?.blob)) {
         item.blocked = "interleaved-write";
       }
+      if (file.moveSource) item.moveSource = true;
       item.last = file.after;
       items.set(file.path, item);
     }
   }
-  return { plan: [...items.values()].sort((a, b) => String(a.path).localeCompare(String(b.path))), turns: suffix.map((m) => m.turn) };
+  const plan = [...items.values()].sort((a, b) => String(a.path).localeCompare(String(b.path)));
+  if (skipped.length) for (const item of plan) item.blocked ??= "snapshot-incomplete";
+  return { plan, turns: suffix.map((m) => m.turn), skipped };
 }
 
 /**
@@ -680,20 +735,45 @@ export async function rewindForkFirst(input) {
   }
   const files = { applied: false, restored: [], skipped: [], conflicts: [] };
   if (plan !== undefined) {
-    const conflicts = new Set(plan.conflicts.map((conflict) => conflict.path));
-    for (const item of plan.items) {
-      if (conflicts.has(item.path)) {
-        files.skipped.push({ path: item.path, reason: "conflict-skipped" });
+    files.conflicts = plan.conflicts;
+    if (!files.conflicts.length && plan.recheck) {
+      try {
+        files.conflicts = await plan.recheck();
+      } catch {
+        files.conflicts = [{ path: ".", reason: "preview-changed" }];
+      }
+    }
+    const conflicts = new Map(files.conflicts.map((entry) => [entry.path, entry.reason]));
+    // 移动的源和目标在清单中可能根本不相邻。先恢复已删除的原件，再处理
+    // 覆盖，最后才允许删除新文件。任何一步失败都保留剩下的文件。
+    const phase = (item) => item.target === null ? 2 : (item.last === null || item.moveSource) ? 0 : 1;
+    const items = [...plan.items].sort((a, b) => phase(a) - phase(b));
+    let stopped = conflicts.size > 0;
+    for (const item of items) {
+      if (plan.changed?.()) stopped = true;
+      if (stopped) {
+        files.skipped.push({ path: item.path, reason: conflicts.get(item.path) ?? "restore-stopped" });
         continue;
       }
-      const outcome = await restore({ item: item });
+      if (item.target === null && item.last === null) continue; // 新建又删除，已是目标状态。
+      const outcome = await restore({ item });
       if (outcome.ok) files.restored.push(outcome);
-      else files.skipped.push({ path: outcome.path, reason: outcome.reason ?? outcome.action });
+      else {
+        files.skipped.push({ path: outcome.path, reason: outcome.reason ?? outcome.action });
+        stopped = true;
+      }
     }
     files.applied = files.restored.length > 0;
-    files.conflicts = plan.conflicts;
   }
   return { ok: true, forked: forked, files: files };
+}
+
+async function loadTarget(store, target) {
+  if (!validHash(target?.blob)) return { reason: "snapshot-incomplete" };
+  const blob = await store.read(target.blob);
+  if (blob === null) return { reason: "blob-missing" };
+  if (sha256(blob) !== target.blob || blob.length !== target.size) return { reason: "blob-invalid" };
+  return { blob };
 }
 
 /**
@@ -701,7 +781,7 @@ export async function rewindForkFirst(input) {
  * @param {object} input - cwd / store / item。
  * @returns {Promise<object>} 单项结果。
  */
-export async function restoreFile({ cwd, store, item }) {
+export async function restoreFile({ cwd, store, item, changed }) {
   const skip = (reason) => ({ path: item.path, action: "skip", ok: false, reason });
   const absolute = filePath(cwd, item.path);
   if (!absolute) return skip("outside-workspace");
@@ -712,10 +792,9 @@ export async function restoreFile({ cwd, store, item }) {
   try {
     let blob;
     if (target !== null) {
-      if (!validHash(target?.blob)) return skip("snapshot-incomplete");
-      blob = await store.read(target.blob);
-      if (blob === null) return skip("blob-missing");
-      if (sha256(blob) !== target.blob || blob.length !== target.size) return skip("blob-invalid");
+      const loaded = await loadTarget(store, target);
+      if (loaded.reason) return skip(loaded.reason);
+      blob = loaded.blob;
     }
     if (!item.cwd || item.cwd !== cwd) return skip("workspace-changed");
     if (target && item.last !== null) {
@@ -726,6 +805,7 @@ export async function restoreFile({ cwd, store, item }) {
     // fork 可能很慢。写盘前再次核对，避免用 fork 前的检查结果覆盖期间的修改。
     const reason = await conflictReason(cwd, item);
     if (reason) return skip(reason);
+    if (changed?.()) return skip("preview-changed");
     if (target === null) {
       if (!item.last) return skip("snapshot-incomplete");
       fs.unlinkSync(absolute);
@@ -738,6 +818,8 @@ export async function restoreFile({ cwd, store, item }) {
       fs.renameSync(temp, absolute);
       temp = undefined;
     }
+    // 核实已经落盘的原件，再允许同一计划清理移动目标。
+    if ((await readLocal(cwd, item.path))?.blob !== target.blob) return skip("restore-unverified");
     return { path: item.path, action: "restored", ok: true };
   } catch (error) {
     return skip(describeFsError(error));
@@ -760,10 +842,18 @@ async function conflictReason(cwd, item) {
 }
 
 /** 冲突预检是只读的。实际还原时会再核对一次。 */
-export async function detectConflicts({ cwd, plan }) {
+export async function detectConflicts({ cwd, plan, store }) {
   const conflicts = [];
   for (const item of plan) {
-    const reason = await conflictReason(cwd, item);
+    let reason = await conflictReason(cwd, item);
+    if (!reason && store) {
+      try {
+        await fsp.access(path.dirname(filePath(cwd, item.path)), fs.constants.W_OK);
+        if (item.target) reason = (await loadTarget(store, item.target)).reason;
+      } catch (error) {
+        reason = describeFsError(error);
+      }
+    }
     if (reason) conflicts.push({ path: item.path, reason });
   }
   return conflicts;

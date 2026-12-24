@@ -114,6 +114,50 @@ class _History implements HistoricalPromptTransport {
   }
 }
 
+class _Inputs implements HistoricalPromptTransport {
+  @override
+  Future<HistoricalPrompt> readHistoricalPrompt(int seq) async => (
+    text: seq == 5 ? 'start' : 'correct',
+    attachments: const <PromptAttachment>[],
+  );
+}
+
+class _BoundActions extends StaticConversationActions implements PreviewRewind {
+  final versions = <String>[];
+
+  @override
+  Future<RewindOutcome> rewindPreview({
+    required int seq,
+    required bool includeFiles,
+    required String requestId,
+    required String previewId,
+  }) async {
+    versions.add(previewId);
+    if (previewId != changes.first.previewId) {
+      throw const DshRpcException('rewind/preview-changed', 'preview-changed');
+    }
+    return rewind(seq: seq, includeFiles: includeFiles, requestId: requestId);
+  }
+}
+
+TurnChangeSummary _manifest({
+  String version = 'before',
+  bool automatic = false,
+  bool truncated = false,
+}) => TurnChangeSummary.fromJson({
+  'turn': automatic ? 2 : 1,
+  'previewId': version,
+  'startSeq': automatic ? null : 5,
+  'endSeq': automatic ? 12 : 8,
+  'userSeqs': automatic ? <int>[] : [5, 7],
+  'files': automatic ? 2 : 1,
+  'truncated': truncated,
+  'paths': [
+    {'path': 'a', 'status': automatic ? 'modified' : 'created'},
+    if (automatic) {'path': 'b', 'status': 'modified'},
+  ],
+})!;
+
 /// A backend whose rewind only completes when the test lets it.
 class _GateActions extends StaticConversationActions {
   _GateActions();
@@ -674,6 +718,92 @@ void main() {
     expect(harness.opened.single.sessionId, 'fork-2');
   });
 
+  test('599 preview counts each file once and includes automatic turns', () {
+    final rows = [_manifest(), _manifest(automatic: true)];
+    final opening = planForSeq(rows, 5, requirePreview: true);
+    expect(opening.canRestoreFiles, isTrue);
+    expect(opening.files, 2);
+    expect(opening.paths, [
+      const RecordedFile('a', RecordedFileStatus.created),
+      const RecordedFile('b', RecordedFileStatus.modified),
+    ]);
+    expect(planForSeq(rows, 7).canRestoreFiles, isFalse);
+    expect(planForSeq(rows, 8).canRestoreFiles, isTrue);
+    expect(planForSeq(rows, 10).hasSnapshot, isFalse);
+    expect(planForSeq([_turn(1, 5, 2)], 5, requirePreview: true)
+        .canRestoreFiles, isFalse);
+    expect(planForSeq([rows.first, _manifest(automatic: true, truncated: true)],
+        5).canRestoreFiles, isFalse);
+    expect(planForSeq([rows.first, _manifest(automatic: true, version: 'new')],
+        5).canRestoreFiles, isFalse);
+  });
+
+  test('599 confirmation never substitutes a refreshed preview', () async {
+    final backend = _BoundActions()..changes = [_manifest()];
+    final harness = _Harness(backend: backend);
+    final message = _user('u', 'question', seq: 5);
+    final preview = await harness.actions.planForFresh(message);
+    backend.changes = [_manifest(version: 'after')];
+    await harness.actions.refresh();
+    final refreshed = Completer<TurnPlan>();
+    await harness.actions.retract(message, includeFiles: true,
+        replaceDraft: true, preview: preview, refreshPreview: () async {
+          refreshed.complete(await harness.actions.planForFresh(message));
+        });
+    expect((await refreshed.future).previewId, 'after');
+    expect(backend.versions, ['before']);
+    expect(harness.opened, isEmpty);
+    await harness.actions.retract(message, includeFiles: true, replaceDraft: true);
+    expect(backend.rewinds, isEmpty);
+    final steering = _user('s', 'correct', seq: 7);
+    await harness.actions.retract(steering, includeFiles: true,
+        replaceDraft: true, preview: harness.actions.planFor(steering));
+    expect(backend.versions, ['before']);
+    expect(backend.rewinds, isEmpty);
+    await harness.actions.retract(steering, includeFiles: false,
+        replaceDraft: true, preview: harness.actions.planFor(steering));
+    expect(backend.rewinds.single.seq, 7);
+    expect(backend.rewinds.single.includeFiles, isFalse);
+  });
+
+  test('599 replay includes steering text and never silently drops files', () async {
+    final answer = _answer('a', 'reply', seq: 8, messageId: 'm');
+    final prompt = _user('u', 'display text', seq: 5);
+    final backend = _BoundActions()..changes = [_manifest(), _manifest(automatic: true)];
+    final plain = _Harness(backend: backend, promptSource: _Inputs());
+    await plain.actions.regenerate(answer, prompt,
+        includeFiles: true, replaceDraft: false);
+    expect(plain.opened.single.prompt, 'start\n\ncorrect');
+    expect(backend.rewinds.single.seq, 5);
+    final mixed = _Harness(backend: backend, promptSource: _History());
+    await mixed.actions.regenerate(answer, prompt,
+        includeFiles: true, replaceDraft: false);
+    await plain.actions.regenerate(_answer('b', 'auto', seq: 10, messageId: 'n'),
+        prompt, includeFiles: true, replaceDraft: false);
+    expect(mixed.opened, isEmpty);
+    expect(backend.rewinds, hasLength(1));
+  });
+
+  test('599 historical edit resolves the original attachment before rewind', () async {
+    final history = _History()..available = false;
+    final harness = _Harness(promptSource: history, draft: 'private');
+    final message = _user('u', '附件：chart.png\ndescribe', seq: 5);
+    expect(await harness.actions.beginHistoricalEdit(message), isFalse);
+    expect(harness.actions.isEditing, isFalse);
+    expect(harness.backend.rewinds, isEmpty);
+    history.available = true;
+    expect(await harness.actions.beginHistoricalEdit(message), isTrue);
+    expect(harness.actions.editingText, 'describe');
+    final file = harness.actions.editAttachments.single;
+    harness.actions.recordEditText('new caption');
+    await harness.actions.submitEdit(includeFiles: false, replaceDraft: false);
+    expect(harness.opened.single.prompt, 'new caption');
+    expect(harness.opened.single.draft, 'private');
+    expect(harness.forwarded.single, same(file));
+    expect(harness.actions.editAttachments, isEmpty);
+    expect(harness.draft.text, 'private');
+  });
+
   test('regenerate honors text-only rewind and keeps the draft unsent', () async {
     final harness = _Harness(
       draft: 'private draft',
@@ -888,7 +1018,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         tester.widget<Text>(find.byKey(const ValueKey('retract-summary'))).data,
-        '将回滚 3 个文件的改动',
+        '仅撤回对话。记录中有 3 项文件改动，不会自动恢复。',
       );
       expect(find.byKey(const ValueKey('retract-draft-keep')), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('retract-cancel')));
@@ -923,14 +1053,19 @@ void main() {
     );
     await tester.tap(find.text('open'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('retract-include-files')));
+    final option = find.byKey(const ValueKey('retract-include-files'));
+    expect(tester.widget<CheckboxListTile>(option).value, isFalse);
+    await tester.ensureVisible(option);
+    await tester.tap(option);
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const ValueKey('retract-draft-keep')));
     await tester.tap(find.byKey(const ValueKey('retract-draft-keep')));
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const ValueKey('retract-confirm')));
     await tester.tap(find.byKey(const ValueKey('retract-confirm')));
     await tester.pumpAndSettle();
     expect(choice, isNotNull);
-    expect(choice!.includeFiles, isFalse);
+    expect(choice!.includeFiles, isTrue);
     expect(choice!.replaceDraft, isFalse);
   });
 

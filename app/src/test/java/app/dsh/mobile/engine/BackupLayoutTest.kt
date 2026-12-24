@@ -42,7 +42,7 @@ class BackupLayoutTest {
     }
 
     private fun export(dirs: BackupLayout): File = tmp.newFile().also { file ->
-        file.outputStream().use { DataExport.exportTo(dirs, it, "test", "test") }
+        file.outputStream().use { DataExport.exportTo(dirs, it, "test", "test", node = verificationNode(), cacheDir = tmp.root) }
     }
 
     @Test fun registryReplacedAfterScanIsExportedAsACompleteFile() {
@@ -124,6 +124,34 @@ class BackupLayoutTest {
         assertEquals(3, result.workspaceFiles)
         assertEquals("project", legacy.resolve("${BackupLayout.DEFAULT}/old").readText())
         assertFalse(downloads.exists())
+    }
+
+    @Test fun legacyEmptyProjectsStayWithTheirDefaultOnAPublicDevice() {
+        val zip = archive(
+            "workspaces/" to "",
+            "workspaces/deepseek-harness/" to "",
+            "workspaces/${BackupLayout.DEFAULT}/note" to "default",
+            "workspaces/empty/" to "",
+            "workspaces/empty/child/" to "",
+        )
+        val result = DataExport.importFrom(layout(downloads), zip)
+        assertTrue(result.skipped.isEmpty())
+        assertTrue(legacy.resolve("empty/child").isDirectory)
+        assertEquals("default", legacy.resolve("${BackupLayout.DEFAULT}/note").readText())
+        assertFalse(downloads.exists())
+    }
+
+    @Test fun defaultAncestorsAloneDoNotForceLegacyStorage() {
+        val zip = archive(
+            "workspaces/" to "",
+            "workspaces/deepseek-harness/" to "",
+            "workspaces/${BackupLayout.DEFAULT}/" to "",
+            "workspaces/${BackupLayout.DEFAULT}/docs/" to "",
+        )
+        val result = DataExport.importFrom(layout(downloads), zip)
+        assertTrue(result.skipped.isEmpty())
+        assertTrue(default.resolve("docs").isDirectory)
+        assertFalse(legacy.exists())
     }
 
     @Test fun rejectsUntrustedBrokenAndCrossedRootLinks() {

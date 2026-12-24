@@ -315,6 +315,14 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
   final _queues = <String, SessionPromptQueue>{};
   final _pendingReceiptIds = Expando<String>();
 
+  SessionPromptQueue _queueFor(String id) => _queues.putIfAbsent(
+    id,
+    () => _remote ? SessionPromptQueue() : SessionPromptQueue(
+      readMarker: () => HostBridge.readAttachmentMarker(id),
+      writeMarker: (pending) => HostBridge.writeAttachmentMarker(id, pending),
+    ),
+  );
+
   bool get _remote => widget.remote != null;
   late final _panelShortcuts = NativeWebPanelShortcuts(
     isCurrent: () => mounted && widget.current() && !_remote,
@@ -1199,7 +1207,7 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
           });
         },
       ),
-      queue: _queues.putIfAbsent(row.id, SessionPromptQueue.new),
+      queue: _queueFor(row.id),
     );
     _closeChatPeer();
     _chatRpc = rpc;
@@ -1259,8 +1267,11 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
       updatedAt: DateTime.now().millisecondsSinceEpoch,
       blank: !send,
     );
+    final request = _openRequest;
+    final source = _controller;
     final composer = await _drafts.open(sessionId);
-    if (!mounted || !widget.current()) return false;
+    if (!mounted || !widget.current() || request != _openRequest ||
+        !identical(_controller, source)) return false;
     if (send) {
       composer.replace(prompt);
     } else if (draft.trim().isNotEmpty) {
@@ -1502,6 +1513,10 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
           turnChanges: _turnChanges,
           draft: _draft,
           onOpenForkSession: _openFork,
+          retainDraftFiles: (childId) {
+            final files = controller.attachments;
+            if (files.isNotEmpty) _queueFor(childId).replaceFiles(files);
+          },
           onOpenWebFallback: _remote ? null : () => openSettingsWeb(context),
         ),
       ),

@@ -29,6 +29,9 @@ String readableFailure(Object error) {
 
 /// Known failure code → one sentence. Nothing here may leak the code itself.
 const _failureText = <String, String>{
+  'preview-changed': '会话或文件记录已变化，请重新打开预览并确认范围。',
+  'snapshot-incomplete': '文件快照不完整，请手动核对文件。',
+  'partial-turn': '无法单独恢复插话后的文件，请仅撤回对话。',
   'session-busy': '这一轮还在进行，等它停下来再试。',
   'session-not-found': '找不到这个会话了，可能已经被归档。',
   'target-not-found': '没有找到这条消息对应的记录，可能已经被撤回。',

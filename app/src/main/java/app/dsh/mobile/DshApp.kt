@@ -24,14 +24,43 @@ class DshApp : Application() {
     val extensionManager: ExtensionManager by lazy { ExtensionManager(this) }
 
     /** Restore can be the first action on a new install, before the first engine boot. */
-    internal fun restoreBackup(archive: java.io.File, progress: (Int, Int) -> Unit): DataExport.ImportSummary =
+    internal fun restoreBackup(
+        archive: java.io.File, progress: (Int, Int) -> Unit,
+        confirm: (String) -> Boolean = { false },
+    ): DataExport.ImportSummary =
         withEngineStopped {
-            if (!EngineConfig.nodeBin(this).canExecute()) {
+            val codec = EngineConfig.engineRoot(this).resolve(
+                "lib/node_modules/@deepseek-ai/dsh-session-format-catalog/lib/index.js",
+            )
+            if (!EngineConfig.nodeBin(this).canExecute() || !codec.isFile) {
                 // Only unpack an offline bundle. A lite APK still requires explicit download consent.
                 val installer = RuntimeInstaller(this)
                 if (installer.readManifest().runtime.bundled) installer.ensureInstalled()
             }
-            DataExport.import(this, archive, progress)
+            // Keep the engine stopped across the entire decision and preflight, so
+            // restarting it cannot race a second attempt. Both choices default to no.
+            var attachments = false
+            var tail = false
+            fun attempt(): DataExport.ImportSummary {
+                try {
+                    return DataExport.import(this, archive, progress, attachments, tail)
+                } catch (e: DataExport.ImportException) {
+                    val code = e.message ?: throw e
+                    when (code.substringBefore(':')) {
+                        "backup_attachment_missing", "backup_attachment_alias" -> {
+                            if (attachments || !confirm(code)) throw e
+                            attachments = true
+                        }
+                        "backup_session_tail" -> {
+                            if (tail || !confirm(code)) throw e
+                            tail = true
+                        }
+                        else -> throw e
+                    }
+                    return attempt()
+                }
+            }
+            attempt()
         }
 
     internal fun <T> withEngineStopped(operation: () -> T): T {
