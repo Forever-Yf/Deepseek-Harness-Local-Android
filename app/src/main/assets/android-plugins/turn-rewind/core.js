@@ -8,10 +8,9 @@
  * 依然可还原，只能自己落盘。
  *
  * ## 快照粒度
- * 每个**回合**（turn）一份 manifest：基线 = turn/start 时的目录扫描，
- * 改动 = turn 结束时再扫一次并按 sha256 对比。文件内容进内容寻址 blob 库
- * （同会话同内容只存一份）。fs intent 钩子在写入前抓到精确旧内容，
- * 覆盖扫描被配额截断或文件超限的情形，合并时 intent 优先。
+ * v2 只记录同一执行上下文内配对的本地文件写意图和成功回执。保存写入前
+ * 的字节和回执对应的版本。扫描结果、旧版清单、终端或其他进程的变化
+ * 不能证明文件归属，不参与自动回滚。
  *
  * ## 还原语义（撤回第 T 轮及之后）
  * 每个被 T 轮及之后改过的路径取**最早**那条记录的 before 作为目标：
@@ -93,6 +92,11 @@ export function describeFsError(error) {
   return typeof code === "string" ? code : "unreadable";
 }
 
+// 每个会话只有一个引擎写入。不同回合/请求可能创建多个 BlobStore 实例，
+// 检查配额与发布新 blob 必须在同一条队列里进行。
+const blobWrites = new Map();
+const validHash = (hash) => typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash);
+
 /** 内容寻址 blob 库。 */
 export class BlobStore {
   /**
@@ -111,6 +115,7 @@ export class BlobStore {
    * @returns {Promise<Buffer|null>} blob 字节；缺失返回 null。
    */
   async read(hash) {
+    if (!validHash(hash)) return null;
     try {
       return await fsp.readFile(path.join(this.blobDir, hash));
     } catch (error) {
@@ -122,16 +127,49 @@ export class BlobStore {
   /**
    * 写入一个 blob（幂等：同内容同 hash 只存一次）。
    * @param {Buffer} buf - 内容。
-   * @returns {Promise<{hash: string, created: boolean, bytes: number}>} 写入结果。
+   * @returns {Promise<object>} 配额不足时返回 unavailable，不淘汰仍有引用的快照。
    */
   async write(buf) {
+    return (await this.writeMany([buf]))[0];
+  }
+
+  // 一批写入只统计一次目录。在数千个快照的会话中避免反复全量 stat。
+  async writeMany(buffers) {
+    if (buffers.length === 0) return [];
+    const key = path.resolve(this.blobDir);
+    const previous = blobWrites.get(key) ?? Promise.resolve();
+    const write = previous.then(async () => {
+      let { bytes } = await this.usage();
+      const results = [];
+      for (const buf of buffers) {
+        const result = await this.writeUnderLock(buf, bytes);
+        if (result.created) bytes += result.bytes;
+        results.push(result);
+      }
+      return results;
+    });
+    const tail = write.catch(() => {});
+    blobWrites.set(key, tail);
+    try {
+      return await write;
+    } finally {
+      if (blobWrites.get(key) === tail) blobWrites.delete(key);
+    }
+  }
+
+  async writeUnderLock(buf, bytes) {
     const hash = sha256(buf);
     const target = path.join(this.blobDir, hash);
     if (fs.existsSync(target)) return { hash, created: false, bytes: buf.length };
+    if (buf.length > this.quotaBytes - bytes) return { created: false, bytes: 0, unavailable: "quota" };
     await fsp.mkdir(this.blobDir, { recursive: true });
-    const temp = path.join(this.blobDir, "." + hash + "." + process.pid + "." + Date.now() + ".tmp");
-    await fsp.writeFile(temp, buf);
-    await fsp.rename(temp, target);
+    const temp = path.join(this.blobDir, "." + crypto.randomUUID() + ".tmp");
+    try {
+      await fsp.writeFile(temp, buf, { flag: "wx" });
+      await fsp.rename(temp, target);
+    } finally {
+      await fsp.rm(temp, { force: true });
+    }
     return { hash, created: true, bytes: buf.length };
   }
 
@@ -156,8 +194,8 @@ export class BlobStore {
         if (!stat.isFile()) continue;
         bytes += stat.size;
         count += 1;
-      } catch {
-        // 并发清理导致的瞬时缺失：忽略。
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
       }
     }
     return { bytes, count };
@@ -179,7 +217,7 @@ export class BlobStore {
       throw error;
     }
     for (const entry of names) {
-      if (entry.startsWith(".") || referenced.has(entry)) continue;
+      if (!validHash(entry) || referenced.has(entry)) continue;
       const target = path.join(this.blobDir, entry);
       try {
         const stat = await fsp.stat(target);
@@ -299,6 +337,13 @@ export async function captureBaseline(cwd, store, options = {}) {
       continue;
     }
     const written = await store.write(buf);
+    if (written.unavailable) {
+      scan.skipped.push({ path: rel, reason: written.unavailable });
+      info.hash = "";
+      info.oversized = true;
+      cappedByBytes = true;
+      continue;
+    }
     info.hash = written.hash;
     info.size = buf.length;
     if (looksBinary(buf)) info.binary = true;
@@ -308,46 +353,141 @@ export async function captureBaseline(cwd, store, options = {}) {
   return { files: scan.files, skipped: scan.skipped, truncated: scan.truncated, bytes, cappedByBytes };
 }
 
-/**
- * 计算一回合的改动清单。
- * @param {object} input - baseline / cwd / store / intents / options。
- * @returns {Promise<object>} 改动清单。
- */
-export async function diffTurn(input) {
-  const baseline = input.baseline;
-  const cwd = input.cwd;
-  const intents = input.intents ?? new Map();
-  const options = input.options ?? {};
-  const current = await scanTree(cwd, options);
+// 与 0.4 本地 fs/observed 的版本格式一致。未知的远程版本不能匹配。
+function localVersion(stat) {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
+function filePath(cwd, rel) {
+  if (typeof rel !== "string" || !rel || path.isAbsolute(rel) || path.normalize(rel) !== rel) return undefined;
+  const absolute = path.resolve(cwd, rel);
+  if (absolute === cwd || !isInside(cwd, absolute)) return undefined;
+  return absolute;
+}
+
+/** 只把确认不存在的叶子节点视为 absent，错误、符号链接、缺少父目录均不可视为已删除。 */
+async function readLocal(cwd, rel, allowMissingParent = false) {
+  const absolute = filePath(cwd, rel);
+  if (!absolute) throw new Error("outside-workspace");
+  const parent = path.dirname(absolute);
+  try {
+    if (await fsp.realpath(parent) !== parent) throw new Error("symlink-parent");
+  } catch (error) {
+    // 文件工具可以在不存在的子目录内新建文件。写后要重新核实父目录。
+    if (allowMissingParent && error.code === "ENOENT") return null;
+    throw error;
+  }
+  const stat = await fsp.lstat(absolute, { bigint: true }).catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!stat) return null;
+  if (!stat.isFile()) throw new Error("not-regular-file");
+  const version = localVersion(stat);
+  const size = Number(stat.size);
+  if (size > DEFAULT_LIMITS.maxFileBytes) return { version, size, unavailable: "oversized" };
+  const bytes = await fsp.readFile(absolute);
+  if (version !== localVersion(await fsp.lstat(absolute, { bigint: true }))) throw new Error("unstable");
+  return { version, size, bytes, blob: sha256(bytes), binary: looksBinary(bytes), mode: Number(stat.mode & 0o777n) };
+}
+
+/** 每回合只保存本地文件工具真正操作的目标。未成功写入的意图不归入回合。 */
+export class TurnChanges {
+  constructor(cwd, options = {}) {
+    this.cwd = cwd;
+    this.limits = { ...DEFAULT_LIMITS, ...options };
+    this.files = new Map();
+    this.skipped = new Map();
+    this.pending = new WeakMap();
+    this.bytes = 0;
+    this.truncated = false;
+  }
+
+  // 只记第一份旧内容。编辑同一路径时要求每次前后版本首尾相接。
+  async prepare(actor, absolute, operation, guard) {
+    if (!path.isAbsolute(absolute) || !isInside(this.cwd, absolute)) {
+      this.skipped.set(".", "outside-workspace");
+      return;
+    }
+    const rel = toPosix(path.relative(this.cwd, absolute));
+    if (this.skipped.has(rel)) return;
+    let pending = this.pending.get(actor);
+    if (!pending) this.pending.set(actor, pending = new Map());
+    pending.delete(absolute);
+    const before = await readLocal(this.cwd, rel, true);
+    if (guard?.kind === "createIfAbsent" && before !== null) return;
+    if (guard?.version !== undefined && guard.version !== before?.version) return;
+    if (before === null && operation !== "write") return;
+    if (before?.bytes && !this.files.has(rel)) {
+      if (this.bytes + before.size > this.limits.maxTurnBytes) {
+        this.truncated = true;
+        this.skipped.set(rel, "turn-limit");
+        return;
+      }
+      this.bytes += before.size;
+    }
+    pending.set(absolute, { rel, before, operation });
+  }
+
+  // fs/observed 是同步通知，必须在返回前绑定到本次执行，不能异步重读后猜测。
+  observed(actor, absolute, observation) {
+    const pending = this.pending.get(actor);
+    const intent = pending?.get(absolute);
+    if (!intent) return;
+    pending.delete(absolute);
+    const { rel, before, operation } = intent;
+    if (observation.kind === "absent") {
+      if (operation === "write") return;
+    } else if (observation.kind !== "present" || !observation.version || operation === "delete") return;
+    const version = observation.kind === "absent" ? null : observation.version;
+    const previous = this.files.get(rel);
+    if (previous && previous.version !== (before?.version ?? null)) {
+      this.skipped.set(rel, "interleaved-write");
+      return;
+    }
+    if (this.files.size >= this.limits.maxScanFiles && !previous) {
+      this.truncated = true;
+      return;
+    }
+    this.files.set(rel, { before: previous ? previous.before : before, version });
+  }
+}
+
+/** 绝不根据扫描差异推断创建或删除。仅对已确认的写入逐个核对最终状态。 */
+export async function diffTurn({ changes, store, baseline }) {
+  if (!changes) return { files: [], skipped: baseline?.skipped ?? [], truncated: baseline?.truncated === true };
   const files = [];
-  const skipped = [...baseline.skipped, ...current.skipped];
-  const known = new Set([...baseline.files.keys(), ...current.files.keys(), ...intents.keys()]);
-  for (const rel of [...known].sort()) {
-    const before = baseline.files.get(rel);
-    const after = current.files.get(rel);
-    const intent = intents.get(rel);
-    // intent 是写入前抓到的权威旧状态，比扫描基线更精确。
-    // intent 抓取时文件超限会带空的 blob；那等于"没有可用基线"，标成不可用，
-    // 让还原阶段如实报 snapshot-oversized 而不是拿空内容覆盖文件。
-    const beforeState = intent !== undefined
-      ? (intent.absent === true ? null : (intent.blob === "" ? { unavailable: "oversized", size: intent.size } : { blob: intent.blob, size: intent.size, binary: intent.binary === true }))
-      : (before === undefined ? null : (before.oversized ? { unavailable: "oversized" } : { blob: before.hash, size: before.size, binary: before.binary === true }));
-    const afterState = after === undefined
-      ? null
-      : (after.oversized ? { unavailable: "oversized" } : { blob: after.hash, size: after.size, binary: after.binary === true });
-    const beforeKey = beforeState === null ? "absent" : JSON.stringify(beforeState);
-    const afterKey = afterState === null ? "absent" : JSON.stringify(afterState);
-    if (beforeKey === afterKey) continue;
-    const status = beforeState === null && afterState !== null ? "created"
-      : beforeState !== null && afterState === null ? "deleted"
-        : "modified";
-    const incomplete = (beforeState !== null && beforeState.unavailable !== undefined)
-      || (afterState !== null && afterState.unavailable !== undefined);
-    const record = { path: rel, status, before: beforeState, after: afterState };
-    if (incomplete) record.incomplete = true;
+  for (const [rel, { before, version }] of changes.files) {
+    if (changes.skipped.has(rel)) continue;
+    let after;
+    try {
+      after = await readLocal(changes.cwd, rel);
+    } catch (error) {
+      changes.skipped.set(rel, describeFsError(error));
+      continue;
+    }
+    if ((after?.version ?? null) !== version) {
+      changes.skipped.set(rel, "changed-during-turn");
+      continue;
+    }
+    if (before === null && after === null) continue;
+    if (after) delete after.bytes;
+    const status = before === null ? "created" : after === null ? "deleted" : "modified";
+    const record = { path: rel, status, before, after };
+    if (before?.unavailable || after?.unavailable) record.incomplete = true;
     files.push(record);
   }
-  return { files, skipped, truncated: baseline.truncated || current.truncated };
+  const snapshots = files.filter((file) => file.before?.bytes);
+  const written = await store.writeMany(snapshots.map((file) => file.before.bytes));
+  for (const [index, file] of snapshots.entries()) {
+    delete file.before.bytes;
+    if (written[index].unavailable) {
+      file.before.unavailable = written[index].unavailable;
+      file.incomplete = true;
+    }
+  }
+  const skipped = Array.from(changes.skipped, ([path, reason]) => ({ path, reason }));
+  return { files, skipped, truncated: changes.truncated };
 }
 
 /** 列表行里随带的文件路径上限；计数始终是全部文件。 */
@@ -371,7 +511,8 @@ export function turnRow(turn, startSeq, manifest) {
     created: files.filter((f) => f.status === "created").length,
     modified: files.filter((f) => f.status === "modified").length,
     deleted: files.filter((f) => f.status === "deleted").length,
-    incomplete: files.some((f) => f.incomplete === true),
+    incomplete: (manifest !== undefined && (manifest.version !== 2 || manifest.skipped?.length > 0))
+      || files.some((f) => f.incomplete === true),
     truncated: manifest !== undefined && manifest.truncated === true,
     snapshot: manifest !== undefined,
     paths: files.slice(0, LIST_PATH_LIMIT).map((f) => (f.incomplete === true
@@ -400,7 +541,7 @@ export async function writeManifest(sessionDir, manifest) {
  * @param {string} sessionDir - 会话快照根目录。
  * @returns {Promise<Array<object>>} manifest 列表；目录缺失返回空。
  */
-export async function readManifests(sessionDir) {
+export async function readManifests(sessionDir, strict = false) {
   const dir = path.join(sessionDir, "turns");
   let names;
   try {
@@ -414,7 +555,8 @@ export async function readManifests(sessionDir) {
     if (!entry.endsWith(".json")) continue;
     try {
       out.push(JSON.parse(await fsp.readFile(path.join(dir, entry), "utf8")));
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       // 半个 manifest（断电）视为不可用：跳过但保留文件供人工排查。
     }
   }
@@ -479,40 +621,33 @@ export function forkBoundaryFor(events, targetSeq) {
  * @param {number} targetTurn - 目标回合号（含）。
  * @returns {{plan: Array<object>, turns: number[]}} 每路径的目标状态与涉及回合。
  */
-export function planRewind(manifests, targetTurn) {
+export function planRewind(manifests, targetTurn, sessionId) {
   const suffix = manifests.filter((m) => m.turn >= targetTurn);
-  const earliest = new Map();
+  const items = new Map();
+  const valid = (state) => state === null || (validHash(state?.blob)
+    && typeof state.version === "string" && !!state.version && !state.unavailable);
   for (const manifest of suffix) {
     for (const file of manifest.files ?? []) {
-      if (!earliest.has(file.path)) earliest.set(file.path, { file, turn: manifest.turn });
+      const prior = items.get(file.path);
+      const item = prior ?? {
+        path: file.path, target: file.before, firstTurn: manifest.turn, cwd: manifest.cwd,
+      };
+      // v1 把整个目录的扫描差异当成了会话改动。保留清单以供查看，禁止执行。
+      if (manifest.version !== 2 || !manifest.cwd || (sessionId && manifest.sessionId !== sessionId)) {
+        item.blocked = "snapshot-unverified";
+      } else if (file.incomplete || !valid(file.before) || !valid(file.after)
+        || (file.before === null && file.after === null)
+        || file.status !== (file.before === null ? "created" : file.after === null ? "deleted" : "modified")) {
+        item.blocked = "snapshot-incomplete";
+      } else if (prior && (prior.cwd !== manifest.cwd || prior.last?.version !== file.before?.version
+        || prior.last?.blob !== file.before?.blob)) {
+        item.blocked = "interleaved-write";
+      }
+      item.last = file.after;
+      items.set(file.path, item);
     }
   }
-  const plan = [];
-  for (const [rel, entry] of earliest) {
-    const before = entry.file.before ?? null;
-    plan.push({
-      path: rel,
-      target: before === null ? null : (before.unavailable !== undefined ? { unavailable: before.unavailable } : { blob: before.blob, size: before.size, binary: before.binary === true }),
-      firstTurn: entry.turn,
-      last: latestStateFor(suffix, rel),
-    });
-  }
-  plan.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return { plan, turns: suffix.map((m) => m.turn) };
-}
-
-/**
- * 找出某路径在给定 manifest 序列里最后一次改动后的状态（用于冲突检测）。
- * @param {Array<object>} manifests - manifest 序列。
- * @param {string} rel - 相对路径。
- * @returns {object|null} after 状态。
- */
-function latestStateFor(manifests, rel) {
-  let last = null;
-  for (const manifest of manifests) {
-    for (const file of manifest.files ?? []) if (file.path === rel) last = file.after ?? null;
-  }
-  return last;
+  return { plan: [...items.values()].sort((a, b) => String(a.path).localeCompare(String(b.path))), turns: suffix.map((m) => m.turn) };
 }
 
 /**
@@ -535,7 +670,6 @@ function latestStateFor(manifests, rel) {
  */
 export async function rewindForkFirst(input) {
   const plan = input.plan;
-  const force = input.force === true;
   const restore = input.restore;
   let forked;
   try {
@@ -546,8 +680,9 @@ export async function rewindForkFirst(input) {
   }
   const files = { applied: false, restored: [], skipped: [], conflicts: [] };
   if (plan !== undefined) {
+    const conflicts = new Set(plan.conflicts.map((conflict) => conflict.path));
     for (const item of plan.items) {
-      if (force && plan.conflicts.some((c) => c.path === item.path)) {
+      if (conflicts.has(item.path)) {
         files.skipped.push({ path: item.path, reason: "conflict-skipped" });
         continue;
       }
@@ -555,7 +690,7 @@ export async function rewindForkFirst(input) {
       if (outcome.ok) files.restored.push(outcome);
       else files.skipped.push({ path: outcome.path, reason: outcome.reason ?? outcome.action });
     }
-    files.applied = true;
+    files.applied = files.restored.length > 0;
     files.conflicts = plan.conflicts;
   }
   return { ok: true, forked: forked, files: files };
@@ -566,91 +701,70 @@ export async function rewindForkFirst(input) {
  * @param {object} input - cwd / store / item。
  * @returns {Promise<object>} 单项结果。
  */
-export async function restoreFile(input) {
-  const cwd = input.cwd;
-  const store = input.store;
-  const item = input.item;
-  const root = await fsp.realpath(cwd);
-  const absolute = path.resolve(root, item.path);
-  if (!isInside(root, absolute)) return { path: item.path, action: "skip", ok: false, reason: "outside-workspace" };
-  const parent = path.dirname(absolute);
-  let parentReal;
+export async function restoreFile({ cwd, store, item }) {
+  const skip = (reason) => ({ path: item.path, action: "skip", ok: false, reason });
+  const absolute = filePath(cwd, item.path);
+  if (!absolute) return skip("outside-workspace");
+  const { target } = item;
+  if (target?.unavailable) return skip("snapshot-" + target.unavailable);
+  if (item.blocked) return skip(item.blocked);
+  let temp;
   try {
-    parentReal = await fsp.realpath(parent);
-  } catch {
-    parentReal = parent;
-    while (!isInside(root, parentReal) && parentReal !== path.dirname(parentReal)) parentReal = path.dirname(parentReal);
-    if (!isInside(root, parentReal)) return { path: item.path, action: "skip", ok: false, reason: "symlink-escape" };
-  }
-  if (!isInside(root, parentReal)) return { path: item.path, action: "skip", ok: false, reason: "symlink-escape" };
-  const target = item.target;
-  if (target !== null && target.unavailable !== undefined) {
-    return { path: item.path, action: "skip", ok: false, reason: "snapshot-" + target.unavailable };
-  }
-  if (target === null) {
-    try {
-      const stat = await fsp.lstat(absolute);
-      if (stat.isDirectory()) return { path: item.path, action: "skip", ok: false, reason: "is-directory" };
-      await fsp.unlink(absolute);
-      return { path: item.path, action: "deleted", ok: true };
-    } catch (error) {
-      if (error && error.code === "ENOENT") return { path: item.path, action: "already-absent", ok: true };
-      return { path: item.path, action: "delete-failed", ok: false, reason: describeFsError(error) };
+    let blob;
+    if (target !== null) {
+      if (!validHash(target?.blob)) return skip("snapshot-incomplete");
+      blob = await store.read(target.blob);
+      if (blob === null) return skip("blob-missing");
+      if (sha256(blob) !== target.blob || blob.length !== target.size) return skip("blob-invalid");
     }
+    if (!item.cwd || item.cwd !== cwd) return skip("workspace-changed");
+    if (target && item.last !== null) {
+      temp = path.join(path.dirname(absolute), ".turn-rewind." + crypto.randomUUID() + ".tmp");
+      if (await fsp.realpath(path.dirname(temp)) !== path.dirname(temp)) return skip("symlink-parent");
+      await fsp.writeFile(temp, blob, { flag: "wx", mode: target.mode });
+    }
+    // fork 可能很慢。写盘前再次核对，避免用 fork 前的检查结果覆盖期间的修改。
+    const reason = await conflictReason(cwd, item);
+    if (reason) return skip(reason);
+    if (target === null) {
+      if (!item.last) return skip("snapshot-incomplete");
+      fs.unlinkSync(absolute);
+      return { path: item.path, action: "deleted", ok: true };
+    }
+    if (item.last === null) {
+      // 恢复被删除的文件时绝不覆盖刚被其他程序新建的同名文件。
+      await fsp.writeFile(absolute, blob, { flag: "wx", mode: target.mode });
+    } else {
+      fs.renameSync(temp, absolute);
+      temp = undefined;
+    }
+    return { path: item.path, action: "restored", ok: true };
+  } catch (error) {
+    return skip(describeFsError(error));
+  } finally {
+    if (temp) await fsp.rm(temp, { force: true }).catch(() => {});
   }
-  const blob = await store.read(target.blob);
-  if (blob === null) return { path: item.path, action: "skip", ok: false, reason: "blob-missing" };
-  await fsp.mkdir(parent, { recursive: true });
-  const temp = path.join(parent, ".turn-rewind." + process.pid + "." + Date.now() + ".tmp");
-  await fsp.writeFile(temp, blob);
-  await fsp.rename(temp, absolute);
-  return { path: item.path, action: "restored", ok: true };
 }
 
-/**
- * 冲突检测：当前磁盘状态是否仍等于"该路径在序列中最后一次改动后的状态"。
- * @param {object} input - cwd / plan。
- * @returns {Promise<Array<object>>} 冲突清单；空数组表示可以直接还原。
- */
-export async function detectConflicts(input) {
-  const cwd = input.cwd;
-  const plan = input.plan;
+async function conflictReason(cwd, item) {
+  if (item.blocked) return item.blocked;
+  if (!item.cwd || cwd !== item.cwd) return "workspace-changed";
+  try {
+    const current = await readLocal(cwd, item.path);
+    if (current === null && item.last === null) return undefined;
+    if (!current || !current.blob || current.blob !== item.last?.blob
+      || current.version !== item.last.version) return "changed-after-turn";
+  } catch (error) {
+    return describeFsError(error);
+  }
+}
+
+/** 冲突预检是只读的。实际还原时会再核对一次。 */
+export async function detectConflicts({ cwd, plan }) {
   const conflicts = [];
   for (const item of plan) {
-    const absolute = path.resolve(cwd, item.path);
-    let current = null;
-    try {
-      const stat = await fsp.lstat(absolute);
-      if (stat.isSymbolicLink()) {
-        conflicts.push({ path: item.path, reason: "symlink-now" });
-        continue;
-      }
-      if (!stat.isFile()) {
-        conflicts.push({ path: item.path, reason: "not-regular-file" });
-        continue;
-      }
-      const buf = await fsp.readFile(absolute);
-      current = { blob: sha256(buf), size: buf.length };
-    } catch (error) {
-      if (!(error && error.code === "ENOENT")) {
-        conflicts.push({ path: item.path, reason: describeFsError(error) });
-        continue;
-      }
-      current = null;
-    }
-    const expected = item.last;
-    if (expected === null) {
-      if (current !== null) conflicts.push({ path: item.path, reason: "changed-after-turn" });
-      continue;
-    }
-    if (expected.unavailable !== undefined) {
-      // 记录不完整时无法证明当前状态属于本任务，按冲突处理（可 force 跳过）。
-      conflicts.push({ path: item.path, reason: "snapshot-incomplete" });
-      continue;
-    }
-    if (current === null || current.blob !== expected.blob) {
-      conflicts.push({ path: item.path, reason: "changed-after-turn" });
-    }
+    const reason = await conflictReason(cwd, item);
+    if (reason) conflicts.push({ path: item.path, reason });
   }
   return conflicts;
 }

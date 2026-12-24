@@ -137,8 +137,8 @@ test("describe states exactly what a person is agreeing to", () => {
   const { plugin } = loadPlugin();
   const t = plugin.__test;
   assert.equal(t.describe(t.planFrom(turns(), 7)), "这一轮没有留下文件记录，只能撤回对话文本。");
-  assert.equal(t.describe(t.planFrom(turns(), 2)), "这一轮没有改动文件，只撤回对话文本。");
-  assert.equal(t.describe(t.planFrom(turns(), 0)), "将回滚 3 个文件的改动。其中有文件没留下快照，可能恢复不全。");
+  assert.equal(t.describe(t.planFrom(turns(), 2)), "没有可自动回滚的文件，只撤回对话文本。终端改动、附加目录和旧快照请手动核对。");
+  assert.equal(t.describe(t.planFrom(turns(), 0)), "将回滚 3 个文件的改动。有记录不完整或无法核实，请先核对文件。");
 });
 
 test("promptOfTurn prefers the Turn and falls back to the nearest earlier input", () => {
@@ -379,7 +379,7 @@ test("a conflict aborts before any file, draft or session change", async () => {
         sendNow: false,
       }),
     (error) => {
-      assert.match(error.message, /这些文件在这一轮之后被改过/);
+      assert.match(error.message, /这些文件已变化或快照无法核实/);
       assert.match(error.message, /src\/a\.ts/);
       return true;
     },

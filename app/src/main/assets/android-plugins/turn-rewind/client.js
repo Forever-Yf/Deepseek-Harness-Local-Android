@@ -593,9 +593,9 @@ window.__ModuleLoader__.load({
     /** 一句话说清撤回会改什么文件。 */
     function describe(plan) {
       if (!plan.hasSnapshot) return "这一轮没有留下文件记录，只能撤回对话文本。";
-      if (plan.files === 0) return "这一轮没有改动文件，只撤回对话文本。";
+      if (plan.files === 0) return "没有可自动回滚的文件，只撤回对话文本。终端改动、附加目录和旧快照请手动核对。";
       var base = "将回滚 " + plan.files + " 个文件的改动。";
-      return plan.incomplete ? base + "其中有文件没留下快照，可能恢复不全。" : base;
+      return plan.incomplete ? base + "有记录不完整或无法核实，请先核对文件。" : base;
     }
 
     /** 顶部浮层提示：失败要说清原因，不做静默。 */
@@ -702,7 +702,7 @@ window.__ModuleLoader__.load({
     function ConfirmDialog(props) {
       var plan = props.plan;
       var hasDraft = props.hasDraft;
-      var state = React.useState({ files: plan.files > 0, replace: true });
+      var state = React.useState({ files: plan.files > 0 && !plan.incomplete, replace: true });
       var choice = state[0];
       var setChoice = state[1];
       var busy = React.useState(false);
@@ -757,7 +757,7 @@ window.__ModuleLoader__.load({
                     h(
                       "span",
                       { className: "dsh-rw-note", style: { display: "block" } },
-                      "只恢复记录里的文件；这一轮之后被外部改过的文件不会被覆盖",
+                      "仅恢复通过文件工具修改的主目录文件。终端改动、附加目录和旧快照请手动核对。",
                     ),
                   ),
                 )
@@ -1450,9 +1450,11 @@ window.__ModuleLoader__.load({
         },
       });
       if (value && value.status === "conflict") {
-        var list = conflictsOf(value).slice(0, 4);
+        var list = conflictsOf(value).slice(0, 4).map(function (entry) {
+          return typeof entry === "string" ? entry : entry.path;
+        });
         throw new Error(
-          "这些文件在这一轮之后被改过，没有覆盖：" + (list.length ? list.join("、") : "见宿主记录") + "；可以取消\"回滚文件\"后重试",
+          "这些文件已变化或快照无法核实，没有覆盖：" + (list.length ? list.join("、") : "见宿主记录") + "；可以取消\"回滚文件\"后重试",
         );
       }
       var childId = value && value.childSessionId;
@@ -1509,7 +1511,7 @@ window.__ModuleLoader__.load({
             plan: plan,
             hasDraft: readDraft(sessionId).trim() !== "",
             run: async function (includeFiles, replaceDraft) {
-              await runRewind(ctx, {
+              var value = await runRewind(ctx, {
                 sessionId: sessionId,
                 seq: seq,
                 includeFiles: includeFiles,
@@ -1517,11 +1519,12 @@ window.__ModuleLoader__.load({
                 replaceDraft: replaceDraft,
                 sendNow: false,
               });
-              notify(
-                includeFiles
-                  ? "已撤回，并把这一轮的文件改动还原了"
-                  : "已撤回对话文本",
-              );
+              var restored = value.files && value.files.restored;
+              var skipped = value.files && value.files.skipped;
+              var summary = "已撤回对话文本";
+              if (includeFiles) summary += "，已回滚 " + (restored ? restored.length : 0) + " 个文件";
+              if (skipped && skipped.length) summary += "，跳过 " + skipped.length + " 个文件";
+              notify(summary);
             },
           });
         },

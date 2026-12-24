@@ -29,7 +29,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  BlobStore, DEFAULT_LIMITS, captureBaseline, detectConflicts, diffTurn,
+  BlobStore, DEFAULT_LIMITS, TurnChanges, detectConflicts, diffTurn,
   forkBoundaryFor, planRewind, readManifests, referencedBlobs, restoreFile, rewindForkFirst,
   turnRow, writeManifest,
 } from "./core.js";
@@ -42,6 +42,8 @@ export const inject = ["sessions", "fs", "sessionPersistence"];
 
 /** 快照根目录名（位于 $DSH_HOME 下）。 */
 const ROOT_DIR_NAME = "turn-rewind";
+const safeId = (id) => typeof id === "string" && id !== "" && id !== "." && id !== ".."
+  && !id.includes("/") && !id.includes("\\") && !id.includes("\0");
 
 /** 解析 engine 根：本文件在 engine/android-plugins/turn-rewind/ 下。 */
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -114,9 +116,9 @@ export async function apply(ctx) {
   const sessionDirOf = (sessionId) => path.join(root, sessionId);
   const storeOf = (sessionId) => new BlobStore(sessionDirOf(sessionId), { quotaBytes: DEFAULT_LIMITS.quotaBytes });
 
-  /** 进行中的回合记录：sessionId → { turn, baseline, cwd, intents } */
+  /** 进行中的回合记录。 */
   const active = new Map();
-  /** exec → sessionId，用于把 fs intent 归到会话。 */
+  /** exec → 当次回合，不能让迟到的回执进入下一轮。 */
   const execOwner = new WeakMap();
   /** 每会话串行队列。 */
   const tails = new Map();
@@ -184,97 +186,88 @@ export async function apply(ctx) {
     });
   };
 
-  /** 抓取一个路径在写入前的内容（intent 用）。 */
-  const captureIntent = async (state, absolute) => {
-    const cwd = state.cwd;
-    const rel = path.relative(cwd, absolute);
-    if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) return;
-    if (state.intents.has(rel)) return;
-    try {
-      const stat = await fsp.lstat(absolute);
-      if (!stat.isFile()) return;
-      if (stat.size > DEFAULT_LIMITS.maxFileBytes) {
-        state.intents.set(rel, { absent: false, blob: "", size: stat.size });
-        return;
-      }
-      const buf = await fsp.readFile(absolute);
-      const written = await storeOf(state.sessionId).write(buf);
-      state.intents.set(rel, { absent: false, blob: written.hash, size: buf.length });
-    } catch (error) {
-      if (error && error.code === "ENOENT") state.intents.set(rel, { absent: true });
-    }
-  };
-
   ctx.on("session/event", (session, event) => {
-    const cwd = eligible(session);
-    if (cwd === undefined) return;
     const sessionId = session.id;
+    if (!safeId(sessionId)) return;
     if (event.type === "turn/start") {
-      const turn = event.data.turn;
-      const state = { sessionId: sessionId, cwd: cwd, turn: turn, intents: new Map(), startedAt: event.time };
-      active.set(sessionId, state);
-      void (async () => {
-        try {
-          state.baseline = await captureBaseline(cwd, storeOf(sessionId), DEFAULT_LIMITS);
-        } catch (error) {
-          ctx.logger.warn("turn-rewind: baseline capture failed", error);
-          state.baseline = undefined;
-        }
-      })();
+      const original = eligible(session);
+      if (!original) return;
+      const cwd = ctx.get("workingDirectory")?.get(session) ?? original;
+      if (!path.isAbsolute(cwd)) return;
+      active.set(sessionId, {
+        sessionId, turn: event.data.turn, startedAt: event.time, changes: new TurnChanges(cwd),
+      });
       return;
     }
-    if (event.type === "turn/end") {
-      const state = active.get(sessionId);
-      if (state === undefined || state.turn !== event.data.turn) return;
+    const state = active.get(sessionId);
+    if (!state) return;
+    if (event.type === "workspace-root/change") {
       active.delete(sessionId);
-      void (async () => {
-        try {
-          if (state.baseline === undefined) return;
-          const diff = await diffTurn({
-            baseline: state.baseline, cwd: cwd, store: storeOf(sessionId),
-            intents: state.intents, options: DEFAULT_LIMITS,
-          });
-          if (diff.files.length === 0) return;
-          await writeManifest(sessionDirOf(sessionId), {
-            version: 1,
-            sessionId: sessionId,
-            turn: state.turn,
-            startedAt: state.startedAt,
-            endedAt: event.time,
-            reason: event.data.reason,
-            truncated: diff.truncated,
-            skipped: diff.skipped,
-            files: diff.files,
-          });
-        } catch (error) {
-          ctx.logger.warn("turn-rewind: manifest write failed", error);
-        }
-      })();
+      return;
     }
+    if (event.type !== "turn/end" || state.turn !== event.data.turn) return;
+    active.delete(sessionId);
+    // 与 list/rewind 共用队列。即使模型很快结束，读取也不会越过尚未发布的快照。
+    void enqueue(sessionId, async () => {
+      const { changes } = state;
+      if (!changes.files.size && !changes.skipped.size && !changes.truncated) return;
+      const store = storeOf(sessionId);
+      const dir = sessionDirOf(sessionId);
+      // 旧版本保存过与本次写入无关的整棵目录。只清理未被任何清单引用的内容，
+      // 有清单无法解析时不做清理，也不影响聊天或丢弃已有快照。
+      if ((await store.usage()).bytes + changes.bytes > store.quotaBytes) {
+        try {
+          const existing = await readManifests(dir, true);
+          await store.collect(referencedBlobs(existing));
+        } catch (error) {
+          ctx.logger.warn("turn-rewind: snapshot cleanup skipped", error);
+        }
+      }
+      const diff = await diffTurn({ changes, store });
+      await writeManifest(dir, {
+        version: 2, sessionId, cwd: changes.cwd, turn: state.turn,
+        startedAt: state.startedAt, endedAt: event.time, reason: event.data.reason, ...diff,
+      });
+    }).catch((error) => ctx.logger.warn("turn-rewind: manifest write failed", error));
   });
 
   ctx.on("tools/pre-execute", (exec, next) => {
-    const session = exec.agent === undefined ? undefined : exec.agent.session;
-    if (session !== undefined && active.has(session.id)) execOwner.set(exec, session.id);
+    const state = active.get(exec.agent?.session?.id);
+    if (state && exec.host === undefined) execOwner.set(exec, state);
     return next();
-  });
+  }, { prepend: true });
 
-  /** 三个 fs 写钩子：写入前抓旧内容，覆盖扫描被配额截断的情形。 */
-  const intentHook = async (target, actor, next) => {
-    const sessionId = actor === undefined ? undefined : execOwner.get(actor);
-    const state = sessionId === undefined ? undefined : active.get(sessionId);
-    if (state !== undefined) {
-      try {
-        await captureIntent(state, ctx.fs.processPath(target));
-      } catch (error) {
-        ctx.logger.warn("turn-rewind: intent capture failed", error);
+  // hardssh 的远端键带命名空间，即使远端路径和手机路径同名也不能写本机。
+  function localPath(target) {
+    const absolute = ctx.fs.processPath(target);
+    return target.targetKey === absolute && path.isAbsolute(absolute) ? absolute : undefined;
+  }
+  for (const operation of ["write", "edit", "delete"]) {
+    ctx.on("fs/" + operation + "-intent", async (target, actor, next) => {
+      const guard = await next();
+      const state = execOwner.get(actor);
+      if (state && state === active.get(state.sessionId)) {
+        try {
+          const file = localPath(target);
+          if (file) await state.changes.prepare(actor, file, operation, guard);
+        } catch (error) {
+          ctx.logger.warn("turn-rewind: intent capture failed", error);
+        }
       }
+      return guard;
+    }, { prepend: true });
+  }
+
+  ctx.on("fs/observed", (target, observation, actor) => {
+    const state = execOwner.get(actor);
+    if (!state || state !== active.get(state.sessionId)) return;
+    try {
+      const file = localPath(target);
+      if (file) state.changes.observed(actor, file, observation);
+    } catch (error) {
+      ctx.logger.warn("turn-rewind: observation skipped", error);
     }
-    return next();
-  };
-  ctx.on("fs/write-intent", intentHook, { prepend: true });
-  ctx.on("fs/edit-intent", intentHook, { prepend: true });
-  ctx.on("fs/delete-intent", intentHook, { prepend: true });
+  });
 
   ctx.effect(() => () => {
     active.clear();
@@ -333,7 +326,7 @@ export async function apply(ctx) {
    */
   const listTurns = async (request) => {
     const sessionId = request.sessionId;
-    if (typeof sessionId !== "string" || sessionId === "") return rejected("bad-request");
+    if (!safeId(sessionId)) return rejected("bad-request");
     const events = await eventsOf(sessionId);
     if (events === undefined) return rejected("query-unavailable");
     const manifests = new Map(
@@ -361,8 +354,8 @@ export async function apply(ctx) {
     const seq = request.seq;
     const includeFiles = request.includeFiles === true;
     const force = request.force === true;
-    if (typeof sessionId !== "string" || sessionId === "") return rejected("bad-request");
-    if (typeof requestId !== "string" || requestId === "") return rejected("bad-request");
+    if (!safeId(sessionId)) return rejected("bad-request");
+    if (!safeId(requestId)) return rejected("bad-request");
     if (!Number.isSafeInteger(seq) || seq < 0) return rejected("bad-request");
 
     const cached = await readReceipt(sessionId, requestId);
@@ -376,7 +369,7 @@ export async function apply(ctx) {
     if (persistence === undefined) return rejected("query-unavailable");
     const stored = await persistence.stat(sessionId);
     if (stored === undefined) return rejected("session-not-found");
-    if (isRunning(sessionId)) return rejected("session-busy");
+    if (active.has(sessionId) || isRunning(sessionId)) return rejected("session-busy");
 
     const events = await eventsOf(sessionId);
     if (events === undefined) return rejected("query-unavailable");
@@ -410,9 +403,12 @@ export async function apply(ctx) {
     if (includeFiles) {
       const manifests = await readManifests(sessionDirOf(sessionId));
       if (manifests.length > 0) {
-        const cwd = stored.header.cwd;
-        if (cwd === undefined) return rejected("no-cwd");
-        const plan = planRewind(manifests, turnOfTarget);
+        let cwd = stored.header.cwd;
+        for (const event of events) {
+          if (event.type === "workspace-root/change") cwd = event.data.host ? undefined : event.data.cwd;
+        }
+        if (!cwd) return rejected("no-cwd");
+        const plan = planRewind(manifests, turnOfTarget, sessionId);
         const conflicts = await detectConflicts({ cwd: cwd, plan: plan.plan });
         if (conflicts.length > 0 && !force) {
           return success({
@@ -480,7 +476,7 @@ export async function apply(ctx) {
      * @returns {Promise<object>} 业务结果。
      */
     list(request) {
-      return listTurns(request);
+      return enqueue(request.sessionId, () => listTurns(request));
     }
 
     /**
