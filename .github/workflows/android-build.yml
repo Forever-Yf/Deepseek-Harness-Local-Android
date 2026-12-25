@@ -1260,14 +1260,26 @@ jobs:
           set -euo pipefail
           gh release download v1.7.0-rc.5 -p dsh-android-v1.7.0-rc.5-x86_64-release.apk -O previous.apk
           echo '267d32a5d1747fe6f0571a6daa936b29cdf4f3184b7422c76197d44c784fa80a  previous.apk' | sha256sum -c -
+      # Old job artifacts expire after one day. A hit only supplies bytes:
+      # the pinned SHA-256, release certificate, application ID and version
+      # below are verified on both the cache and download paths.
+      - name: Restore the pinned upgrade fixture
+        if: startsWith(matrix.install, 'from')
+        uses: actions/cache@v4
+        with:
+          path: previous.zip
+          key: signed-upgrade-602-${{ matrix.install }}-v1
+      # Rebuilt from the exact 597 commit 88a6a8f5345cde7ad6e33187679b9116badf281a (run 51700980730).
       - name: Verify the signed build 597 on the 0.4 integration branch
         if: matrix.install == 'from597'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17724262011/zip" >previous.zip
-          echo '87ecdaa14990c38278d3ec5eebfac1bd502ac7ddb0ea86225bd1c636e9a52961  previous.zip' | sha256sum -c -
+          if ! echo 'be1f20cbd7b6a2a10db53707faff5da2403d3a3ab3e311f0d27b4ad4f0d22685  previous.zip' | sha256sum -c --status - 2>/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17815925988/zip" >previous.zip
+          fi
+          echo 'be1f20cbd7b6a2a10db53707faff5da2403d3a3ab3e311f0d27b4ad4f0d22685  previous.zip' | sha256sum -c -
           unzip -p previous.zip '*-release.apk' >previous.apk
           tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
           "$tools/apksigner" verify --print-certs previous.apk >previous-cert.txt
@@ -1281,7 +1293,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17728333780/zip" >previous.zip
+          if ! echo '0378eeaced10fe73bb70c989e8da14c9e6d3b444b9a4d4a2fb81f856c6185d6e  previous.zip' | sha256sum -c --status - 2>/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17728333780/zip" >previous.zip
+          fi
           echo '0378eeaced10fe73bb70c989e8da14c9e6d3b444b9a4d4a2fb81f856c6185d6e  previous.zip' | sha256sum -c -
           unzip -p previous.zip '*-release.apk' >previous.apk
           tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
@@ -1297,7 +1311,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17753536432/zip" >previous.zip
+          if ! echo '38d64b26d0eb8e41576f653c36bae54149576a4ed5d0fc84fe72e5b03c40eeb4  previous.zip' | sha256sum -c --status - 2>/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17753536432/zip" >previous.zip
+          fi
           echo '38d64b26d0eb8e41576f653c36bae54149576a4ed5d0fc84fe72e5b03c40eeb4  previous.zip' | sha256sum -c -
           unzip -p previous.zip '*-release.apk' >previous.apk
           tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
@@ -1313,7 +1329,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17772549679/zip" >previous.zip
+          if ! echo '2836d7892ba8431a7b1b862c24a5252cfcf7e3944ffd6ce2a71411152fb77635  previous.zip' | sha256sum -c --status - 2>/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17772549679/zip" >previous.zip
+          fi
           echo '2836d7892ba8431a7b1b862c24a5252cfcf7e3944ffd6ce2a71411152fb77635  previous.zip' | sha256sum -c -
           unzip -p previous.zip '*-release.apk' >previous.apk
           tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
@@ -1329,7 +1347,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17783236820/zip" >previous.zip
+          if ! echo '7530832a9cd0b995d8727fcc1f8efe3979c66786b3bb2cd6296cc82d89d6805f  previous.zip' | sha256sum -c --status - 2>/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17783236820/zip" >previous.zip
+          fi
           echo '7530832a9cd0b995d8727fcc1f8efe3979c66786b3bb2cd6296cc82d89d6805f  previous.zip' | sha256sum -c -
           unzip -p previous.zip '*-release.apk' >previous.apk
           tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")

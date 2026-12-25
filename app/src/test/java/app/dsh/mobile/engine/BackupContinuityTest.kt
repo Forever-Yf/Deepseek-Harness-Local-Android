@@ -147,6 +147,38 @@ class BackupContinuityTest {
         assertArrayEquals(first, dest.readBytes())
     }
 
+    @Test fun repairedLogCanBeExportedWithItsMatchingCheckpointButNeverRelabelsLocalEdits() {
+        val path = "storages/session_projcache/sessions/s.json"
+        val checkpoint = """{"version":7,"record":{"identity":{"formatVersion":4,"createdAt":1,"isSeeded":false,"inheritedEventCount":0},"rows":{"title":{"ver":1,"seq":0,"val":"original"},"sessionListMetadata":{"ver":1,"seq":0,"val":{"blank":false,"lastPromptAt":2}}}}}"""
+        val first = testSessionFrame(header)
+        val bytes = first + testSessionFrame(event)
+        val backup = archive(log to bytes, path to checkpoint.toByteArray())
+        val record = home.resolve(path)
+        val dest = home.resolve(log)
+        fun export() = SessionListCache.export(home, sequenceOf(log to dest))
+        fun repair(old: String) {
+            dest.store(bytes.copyOf(first.size + 4))
+            record.store(old.toByteArray())
+            assertTrue(record.setLastModified(1_700_000_000_000L))
+            assertFalse(export().containsKey(path))
+            val result = DataExport.importFrom(layout(), backup, node = verificationNode(), cacheDir = root)
+            assertEquals(1, result.sessionFiles)
+            assertArrayEquals(bytes, dest.readBytes())
+            assertEquals(old, record.readText())
+        }
+        repair(checkpoint)
+        assertTrue(export().containsKey(path))
+        repair(checkpoint.replace("original", "local edit"))
+        assertFalse(export().containsKey(path))
+        repair(checkpoint.replace("lastPromptAt\":2", "lastPromptAt\":3"))
+        assertFalse(export().containsKey(path))
+        // A partial recovery may keep bytes that differ from the original log.
+        record.writeText(checkpoint)
+        assertTrue(record.setLastModified(1_700_000_000_000L))
+        ZipFile(backup).use { SessionListCache.restore(home, it, mapOf(log to dest), emptySet()) }
+        assertFalse(export().containsKey(path))
+    }
+
     @Test fun customStorageSupersedesStaleDefaultAndArchiveNeverChoosesTheDestination() {
         val json = """{"unit":{"name":"workspace","version":2},"global":{"workspaceIds":[]},"tables":{"workspaces":{}}}"""
         home.resolve(BackupLayout.REGISTRY).store("stale".toByteArray())

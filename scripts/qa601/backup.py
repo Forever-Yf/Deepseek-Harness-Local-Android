@@ -522,7 +522,10 @@ def check_interrupted_retry(backup,raw,expected):
     idle()
     # Keep the first archive outside the document picker during the second pass.
     assert read(backup)==raw
-    shell('mv '+q(backup)+' '+q(backup+'.qa-first'))
+    original_copy=backup.rsplit('/',1)[0]+'/.qa602-first-export.dat'
+    assert not exists(original_copy)
+    shell('mv '+q(backup)+' '+q(original_copy))
+    assert read(original_copy)==raw
     fresh=export_zip()
     second=read(fresh)
     with zipfile.ZipFile(io.BytesIO(second)) as z:
@@ -546,7 +549,7 @@ def check_interrupted_retry(backup,raw,expected):
     verify_disk(expected,WORKDATA)
     for name,value in original.items():
         assert read(HOME+'/'+name)==keep.get(name,value),name
-    assert read(fresh)==second
+    assert read(fresh)==second and read(original_copy)==raw
     print('PASS full export after two repairs, clean restore and exact attachment checks')
 
 

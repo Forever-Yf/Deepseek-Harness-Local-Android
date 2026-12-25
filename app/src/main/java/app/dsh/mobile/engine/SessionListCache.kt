@@ -66,10 +66,15 @@ internal object SessionListCache {
             val id = logPath.matchEntire(name)?.groupValues?.get(1) ?: continue
             val path = "$DIR/$id.json"
             val target = directory.resolve("$id.json")
-            if (optional {
-                    log.parentFile?.name == id && safeFile(log) &&
-                        !Files.exists(target.toPath(), NOFOLLOW_LINKS) && target.canonicalFile == target
-                } != true) continue
+            if (optional { log.parentFile?.name == id && safeFile(log) && target.canonicalFile == target } != true) continue
+            if (optional { Files.exists(target.toPath(), NOFOLLOW_LINKS) } != false) {
+                // Repairing a torn log moves its mtime past an otherwise valid checkpoint.
+                // A shorter recovered prefix is deliberately absent from newlyRestored.
+                if (name in newlyRestored) optional {
+                    refreshMatchingCheckpoint(target, log, zip, path, moves[id])
+                }
+                continue
+            }
             // A moved header is intentionally different. Only the installed log can tell us
             // the current title when a later restore encounters local edits.
             if (name !in newlyRestored && (id in moves || optional { matchesLocalLog(zip, name, log) } != true)) {
@@ -85,6 +90,24 @@ internal object SessionListCache {
         }
         if (missing.isNotEmpty() && rebuild != null) restored += optional { rebuild(missing) } ?: 0
         return restored
+    }
+
+    /** Keep existing checkpoint bytes, including any nonportable local rows. Only
+     * revalidate the two exported rows for a fully installed, verified log. */
+    private fun refreshMatchingCheckpoint(
+        target: File, log: File, zip: ZipFile, path: String, move: SessionHeaderMove.Move?,
+    ) {
+        val modified = log.lastModified()
+        if (!safeFile(target) || target.lastModified() >= modified) return
+        val size = target.length()
+        if (size !in 1..MAX_SOURCE.toLong()) return
+        val entry = zip.getEntry(path) ?: return
+        if (entry.size !in 1..MAX_RECORD.toLong()) return
+        val archived = zip.getInputStream(entry).use { select(readExact(it, entry.size), move) } ?: return
+        val local = Files.newInputStream(target.toPath(), NOFOLLOW_LINKS).use { select(readExact(it, size)) } ?: return
+        if (local.contentEquals(archived) && safeFile(target) && target.lastModified() < modified) {
+            target.setLastModified(maxOf(modified, System.currentTimeMillis()))
+        }
     }
 
     private fun matchesLocalLog(zip: ZipFile, name: String, log: File): Boolean {
