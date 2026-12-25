@@ -2154,4 +2154,8 @@
     <string name="runtime_patches_notice">บันทึกไฟล์เอนจินเดิมแล้ว ส่งออกได้ในเมนูสำรองและกู้คืนข้อมูล</string>
     <string name="runtime_patches_saved">ส่งออกการเปลี่ยนแปลงของเอนจินแล้ว</string>
     <string name="runtime_patches_failed">ส่งออกการเปลี่ยนแปลงของเอนจินไม่สำเร็จ</string>
+    <string name="backup_no_content">ไม่พบข้อมูล DSH ที่กู้คืนได้ใน ZIP นี้ โปรดเลือกไฟล์สำรองข้อมูล</string>
+    <string name="backup_preserved_attachments">ซ่อมแซมไฟล์แนบที่เสียหายแล้ว %1$d ไฟล์ เก็บต้นฉบับไว้ในโฟลเดอร์ส่วนตัวของแอป attachments/.dsh-restore</string>
+    <string name="share_web_partial">นำเข้าได้เพียง %1$d จาก %2$d ไฟล์ บางไฟล์ว่างเปล่าหรืออ่านไม่ได้</string>
+    <string name="backup_flat_log">พบบันทึกการสนทนารูปแบบเก่าที่ไม่รองรับ โปรดเก็บต้นฉบับไว้และแปลงเป็นรูปแบบเซสชันปัจจุบันของ DSH ก่อนส่งออก</string>
 </resources>

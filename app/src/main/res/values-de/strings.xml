@@ -2210,4 +2210,8 @@ Nur der Entwickler kann ihn lesen. Nicht öffentlich, nicht indexiert, nach 30 T
     <string name="runtime_patches_notice">Alte Engine-Dateien gespeichert. Export über Sichern und Wiederherstellen.</string>
     <string name="runtime_patches_saved">Engine-Änderungen exportiert.</string>
     <string name="runtime_patches_failed">Export der Engine-Änderungen fehlgeschlagen.</string>
+    <string name="backup_no_content">Diese ZIP-Datei enthält keine wiederherstellbaren DSH-Daten. Bitte eine Sicherung auswählen.</string>
+    <string name="backup_preserved_attachments">%1$d beschädigte Anhangsdateien repariert. Die Originale liegen im privaten App-Ordner attachments/.dsh-restore.</string>
+    <string name="share_web_partial">Nur %1$d von %2$d Dateien importiert. Einige Dateien waren leer oder nicht lesbar.</string>
+    <string name="backup_flat_log">Ein altes Chatprotokoll ist inkompatibel. Bitte das Original behalten und vor dem Export in das aktuelle DSH-Sitzungsformat überführen.</string>
 </resources>

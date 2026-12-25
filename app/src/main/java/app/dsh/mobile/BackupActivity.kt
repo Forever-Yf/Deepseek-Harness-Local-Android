@@ -34,6 +34,8 @@ internal fun android.content.Context.exportRuntimePatches(uri: Uri) {
 internal fun android.content.Context.backupDiagnostic(message: String?): String? {
     val parts = message?.split(':', limit = 3) ?: return null
     val label = when (parts.first()) {
+        "backup_no_content" -> R.string.backup_no_content
+        "backup_flat_log" -> R.string.backup_flat_log
         "backup_session_invalid" -> R.string.backup_bad_session
         "backup_session_tail" -> R.string.backup_truncated_session
         "backup_attachment_missing" -> R.string.backup_missing_attachment
@@ -455,6 +457,9 @@ class BackupActivity : ThemedActivity() {
                     val restored = s.sessionFiles + s.workspaceFiles + s.attachmentFiles + s.titleFiles
                     val details = buildString {
                         append(extraFileCounts(s.attachmentFiles, s.titleFiles))
+                        if (s.preservedAttachments > 0) {
+                            append("\n").append(getString(R.string.backup_preserved_attachments, s.preservedAttachments))
+                        }
                         if (s.preferenceCount > 0) append("\n").append(getString(R.string.import_preferences_done, s.preferenceCount))
                         if (s.skipped.isNotEmpty()) append("\n").append(getString(R.string.import_skipped, s.skipped.size))
                     }

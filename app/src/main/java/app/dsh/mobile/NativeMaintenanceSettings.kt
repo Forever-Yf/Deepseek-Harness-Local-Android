@@ -318,6 +318,7 @@ internal class NativeMaintenanceSettings(private val activity: NativeChatActivit
             val summary = app.restoreBackup(temp, ::updateProgress, confirm = restorePrompt::confirm)
             return mapOf("status" to "done", "sessions" to summary.sessionFiles, "workspaces" to summary.workspaceFiles,
                 "attachmentFiles" to summary.attachmentFiles, "titleFiles" to summary.titleFiles,
+                "preservedAttachments" to summary.preservedAttachments,
                 "kept" to summary.overwritten, "preferences" to summary.preferenceCount,
                 "registryChanged" to summary.registryChanged, "skipped" to summary.skipped.size)
         } finally {

@@ -26,6 +26,13 @@ class EngineProcess private constructor(
     val pid: Int get() = Pty.nativeChildPid()
 
     internal val readyLine = EngineReadyLine(LocalPorts.web)
+    internal val attemptOutput = EngineAttemptOutput()
+
+    // waitpid can beat the PTY pump to the last few output bytes. A descendant
+    // can keep the PTY open, so never wait indefinitely for EOF.
+    internal fun drainExitOutput() {
+        if (exitFuture.isDone) pumpThread.join(250L)
+    }
     private val pumpThread = Thread({ pumpLoop() }, "dsh-log-pump").apply {
         isDaemon = true
         start()
@@ -80,6 +87,7 @@ class EngineProcess private constructor(
                     if (cb.hasRemaining()) {
                         val chunk = cb.toString()
                         readyLine.accept(chunk)
+                        attemptOutput.accept(chunk)
                         Log.d(TAG, chunk.trim())
                         EngineLog.append(logFile, chunk)
                     }
@@ -433,5 +441,23 @@ internal class EngineReadyLine(private val port: Int) {
                 return
             }
         }
+    }
+}
+
+/** Diagnostics are owned by this one PTY, unaffected by log rollover, old
+ * engines still draining, and unrelated WebView console messages. */
+internal class EngineAttemptOutput {
+    private val tail = StringBuilder()
+    @Synchronized fun accept(text: String) {
+        // Trim infrequently rather than copying the buffer for every chunk.
+        tail.append(text.takeLast(LIMIT))
+        if (tail.length > LIMIT * 2) tail.delete(0, tail.length - LIMIT)
+    }
+    @Synchronized fun snapshot(): String = tail.substring(maxOf(0, tail.length - LIMIT))
+
+    companion object {
+        private const val LIMIT = 16_384
+        fun portConflict(text: String): Boolean =
+            text.contains("EADDRINUSE") || text.contains("address already in use", ignoreCase = true)
     }
 }

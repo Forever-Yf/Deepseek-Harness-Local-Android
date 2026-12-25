@@ -88,6 +88,7 @@ def page(live=False):
     return ns
 
 def export_zip():
+    adb("logcat", "-c")
     ns = page()
     hit(find(ns, lambda n: rid(n)=='rowExportData'))
     ns = nodes()
@@ -475,9 +476,10 @@ def check_interrupted_retry(backup,raw,expected):
     header=sp.check_output(['zstd','-dcq'],input=original[private]).splitlines(keepends=True)[0]
     complete=seed593.frame(header)
     assert original[private].startswith(complete) and len(complete)<len(original[private])
-    repair={log:original[log][:-7],image:b'',doc:original[doc][:11]}
-    keep={private:complete,alias:b'local edit'}
-    assert not original[alias].startswith(keep[alias])
+    # Copy with a changed filename and interrupted objects are separate paths.
+    repair={log:original[log][:-7],image:b'',doc:original[doc][:11],alias:b'local edit'}
+    assert not original[alias].startswith(repair[alias])
+    keep={private:complete}
     for name,block in {**repair,**keep}.items():
         path=HOME+'/'+name
         assert exists(path) and read(path)==original[name],name
@@ -491,11 +493,61 @@ def check_interrupted_retry(backup,raw,expected):
         parent=path.rsplit('/',1)[0]
         assert not shell('find '+q(parent)+" -maxdepth 1 -name '.dsh-restore-*.part'"),name
         prior=shell('find '+q(parent)+" -maxdepth 1 -name '.dsh-prior-*.part'").splitlines()
-        if name in repair:
+        if name==log:
             assert len(prior)==1 and read(prior[0])==repair[name],(name,prior)
         else:
-            assert prior==[],(name,prior)
-    print('PASS repaired interrupted log and objects, preserved original bytes, complete local frame and differing alias')
+            assert not prior,(name,prior)
+    area=HOME+'/attachments/.dsh-restore'
+    def retained():
+        result={}
+        for entry in shell('find '+q(area)+" -name entry.txt").splitlines():
+            key=read(entry).decode()
+            assert key not in result,key
+            old=shell('find '+q(entry.rsplit('/',1)[0])+" -name '.dsh-prior-*.part'").splitlines()
+            assert len(old)==1,(key,old)
+            result[key]=read(old[0])
+        return result
+    assert retained()=={name:repair[name] for name in (image,doc,alias)}
+    print('PASS repaired interrupted log and objects, preserved prior bytes, complete local frame and differing alias')
+    # The first attempt intentionally excluded the named user file. After it
+    # is installed, truncate it and require a second complete recovery.
+    logical=next(name for name in expected['attachments'] if '/files/' in name)
+    assert read(HOME+'/'+logical)==seed593.FILE
+    idle()
+    write(HOME+'/'+logical,seed593.FILE[:9])
+    import_zip(backup)
+    assert read(HOME+'/'+logical)==seed593.FILE
+    assert retained()[logical]==seed593.FILE[:9]
+    print('PASS repaired a named attachment and retained its old prefix')
+    idle()
+    # Keep the first archive outside the document picker during the second pass.
+    assert read(backup)==raw
+    shell('mv '+q(backup)+' '+q(backup+'.qa-first'))
+    fresh=export_zip()
+    second=read(fresh)
+    with zipfile.ZipFile(io.BytesIO(second)) as z:
+        assert z.testzip() is None
+        assert not any('/.dsh-restore' in n or '/.dsh-prior-' in n for n in z.namelist())
+        for name,value in original.items():
+            assert z.read(name)==keep.get(name,value),name
+        assert z.read(logical)==seed593.FILE
+        seed593.verify(expected, z.read, archive=True)
+    idle()
+    assert shell('getprop ro.kernel.qemu')=='1'
+    assert 'Success' in shell('pm clear '+PKG)
+    for directory in (EXT+'/Download/DSH MOBILE', EXTERNAL):
+        if exists(directory):
+            assert not exists(directory+'-qa602-second')
+            shell('mv '+q(directory)+' '+q(directory+'-qa602-second'))
+    assert not exists(WORKFILE) and not exists(HOME+'/'+logical)
+    assert read(fresh)==second
+    grant()
+    import_zip(fresh)
+    verify_disk(expected,WORKDATA)
+    for name,value in original.items():
+        assert read(HOME+'/'+name)==keep.get(name,value),name
+    assert read(fresh)==second
+    print('PASS full export after two repairs, clean restore and exact attachment checks')
 
 
 def verify_recovery(backup,raw,expected):
@@ -613,7 +665,7 @@ def main():
         write(path, PATCH_PAYLOAD)
         shell('chmod 644 '+q(path))
     assert 'Success' in adb('install','-r','candidate.apk')
-    assert 'versionCode=601 ' in shell('dumpsys package '+PKG)
+    assert 'versionCode=602 ' in shell('dumpsys package '+PKG)
     verify_disk(expected,WORKDATA,before_clear=True)
     if SCENARIO!='legacy':
         # Exercise real DSH's v2 to v3 migration before a v3 backup.
@@ -631,7 +683,7 @@ def main():
         uid=shell("stat -c %u "+DATA)
         shell(f"chown -R {uid}:{uid} {DATA}/files/native-workspaces && restorecon -RF {DATA}/files/native-workspaces")
         verify_disk(expected,WORKDATA,before_clear=True)
-    print('PASS signed 417 to 601 in-place upgrade with chat hashes, titles, prefs and projects')
+    print('PASS signed 417 to 602 in-place upgrade with chat hashes, titles, prefs and projects')
     adb('logcat','-c')
     backup=export_zip()
     raw=read(backup)
@@ -686,7 +738,7 @@ def main():
     grant()
     if SCENARIO=='recovery':
         verify_recovery(backup,raw,expected)
-        print('ALL BACKUP 601 CHECKS PASSED',SCENARIO)
+        print('ALL BACKUP 602 CHECKS PASSED',SCENARIO)
         return
     import_zip(backup)
     verify_disk(expected, WORKDATA)
@@ -718,7 +770,7 @@ def main():
             raise AssertionError('Engine did not resume after live import')
         verify_disk(expected,local)
         print('PASS running-engine restore and resume')
-    print('ALL BACKUP 601 CHECKS PASSED',SCENARIO)
+    print('ALL BACKUP 602 CHECKS PASSED',SCENARIO)
 
 if __name__=='__main__':
     try:

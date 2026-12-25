@@ -2204,4 +2204,8 @@
     <string name="runtime_patches_notice">Сохранены старые файлы движка. Экспорт доступен в разделе резервных копий.</string>
     <string name="runtime_patches_saved">Изменения движка экспортированы.</string>
     <string name="runtime_patches_failed">Не удалось экспортировать изменения движка.</string>
+    <string name="backup_no_content">В ZIP нет данных DSH для восстановления. Выберите резервную копию.</string>
+    <string name="backup_preserved_attachments">Исправлено повреждённых файлов вложений: %1$d. Оригиналы сохранены в закрытой папке приложения attachments/.dsh-restore.</string>
+    <string name="share_web_partial">Импортировано только %1$d из %2$d файлов. Некоторые файлы пусты или недоступны для чтения.</string>
+    <string name="backup_flat_log">Найден несовместимый старый журнал чата. Сохраните оригинал и преобразуйте его в текущий формат сеансов DSH перед экспортом.</string>
 </resources>

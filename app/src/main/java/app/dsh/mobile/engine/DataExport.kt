@@ -202,7 +202,7 @@ object DataExport {
                 skipDir = {
                     it.name == "node_modules" || filter?.traverse(it) == false ||
                         (chats && it.parentFile == root && it.name.startsWith(".trash-")) ||
-                        (chats && snapshot != null && it.parentFile?.parentFile == root && it.name !in snapshot.sessions && defer(it))
+                        (chats && snapshot != null && it.parentFile?.parentFile == root && it.name !in snapshot.folders && defer(it))
                 },
             ) { f, link ->
                 if (!link && filter?.include(f) == false) return@walkNoFollow
@@ -221,12 +221,20 @@ object DataExport {
                         if (chats && (f.name.startsWith(".dsh-prior-") || f.name.startsWith(".dsh-restore-")) &&
                             f.name.endsWith(".part")) return@walkNoFollow
                         if (attachment) {
-                            if (BackupAttachments.digest(rel) == null) return@walkNoFollow
+                            val digest = BackupAttachments.digest(rel) ?: return@walkNoFollow
                             if (snapshot != null && rel !in required) return@walkNoFollow
+                            if (BackupAttachments.staleTemp(f, rel, digest, required.keys)) return@walkNoFollow
                             attachmentNames.add(rel)
                         }
-                        if (chats && relative.count { it == '/' } == 2 && BackupSessionFormat.isGeneration(f.name)) {
-                            logStamps[f] = f.length() to f.lastModified()
+                        if (chats) {
+                            val parts = rel.split('/', limit = 5)
+                            if (BackupSessionFormat.flatLog(rel)) throw ExportException("backup_flat_log")
+                            if (parts.size >= 4 && BackupSessionFormat.isGeneration(parts[3])) {
+                                if (parts.size != 4 || !f.name.endsWith(".zstd")) {
+                                    throw ExportException("backup_flat_log")
+                                }
+                                logStamps[f] = f.length() to f.lastModified()
+                            }
                         }
                         entries += Entry(rel, f)
                         n++
@@ -435,6 +443,7 @@ object DataExport {
         val preferenceCount: Int,
         val attachmentFiles: Int,
         val titleFiles: Int,
+        val preservedAttachments: Int = 0,
     )
 
     class ImportException(message: String) : IOException(message)
@@ -446,7 +455,7 @@ object DataExport {
      *
      * 用户要的是「换手机后把旧数据带过来」。如果整目录替换，备份之后新产生的
      * 会话就没了 —— 那比不恢复更糟。所以：
-     *  · 目标已有同名文件 → **跳过**（保留现有），计数报给 UI；
+     *  · 已存在的文件默认跳过。摘要不符的内容寻址附件另行保留旧字节，并报告件数；
      *  · 只写入目标不存在的文件。旧版中断遗留的精确残件会另行保留后再修复，
      *    仅限未写完一帧的日志或内容寻址附件，不能替换完整的本地会话。
      *
@@ -483,7 +492,7 @@ object DataExport {
                 onProgress = onProgress,
             )
             log(ctx, "import done: sessions=${sum.sessionFiles} workspaces=${sum.workspaceFiles} " +
-                "attachments=${sum.attachmentFiles} titles=${sum.titleFiles} preferences=${sum.preferenceCount} overwritten=${sum.overwritten} skipped=${sum.skipped.size} registryChanged=${sum.registryChanged}")
+                "preserved=${sum.preservedAttachments} attachments=${sum.attachmentFiles} titles=${sum.titleFiles} preferences=${sum.preferenceCount} overwritten=${sum.overwritten} skipped=${sum.skipped.size} registryChanged=${sum.registryChanged}")
             return sum
         } catch (e: Exception) {
             log(ctx, "import FAILED: ${e.javaClass.simpleName}: ${e.message}")
@@ -582,6 +591,10 @@ object DataExport {
                         plan += e to dest
                     }
                 }
+            }
+
+            if (plan.isEmpty() && incoming == null && preferences.values.all { it.isEmpty() }) {
+                throw ImportException("backup_no_content")
             }
 
             // ZipFile streams do not consistently check the central directory CRC.
@@ -717,7 +730,7 @@ object DataExport {
             val preferenceCount = if (preferences.isEmpty()) 0 else restorePreferences(preferences)
             return ImportSummary(
                 sessionFiles, workspaceFiles, incoming != null, overwritten, skipped, changed, preferenceCount,
-                attachmentFiles, titleFiles,
+                attachmentFiles, titleFiles, repairs.values.count { it.localDigest != null },
             )
         }
     }
@@ -784,6 +797,31 @@ object DataExport {
                 (head[2] == 5.toByte() && head[3] == 6.toByte()) ||
                 (head[2] == 7.toByte() && head[3] == 8.toByte()))
         if (!ok) throw ImportException("not_a_zip")
+    }
+
+    /** Only inspect the directory here. Reject unrelated ZIPs before stopping a live
+     * engine. Registration, CRC, attachment integrity and local paths are still
+     * checked against a fresh snapshot under the maintenance lock in importFrom.
+     * A v1 archive need not have a manifest, and empty project folders are valid. */
+    internal fun preflightContainer(zip: File) {
+        requireZipContainer(zip)
+        try {
+            ZipFile(zip).use { zf ->
+                BackupLimits.checkIndex(zf.size())
+                for (entry in zf.entries().asSequence()) {
+                    val name = entry.name
+                    if (name.startsWith("workspaces/") && name.length > "workspaces/".length ||
+                        name.startsWith(WorkspaceBackup.PREFIX) && name.length > WorkspaceBackup.PREFIX.length) return
+                    if (entry.isDirectory) continue
+                    if (name == REGISTRY || name == BackupPreferences.ENTRY ||
+                        name.startsWith("sessions/") || BackupAttachments.digest(name) != null) return
+                }
+            }
+        } catch (error: java.util.zip.ZipException) {
+            if (error.message.orEmpty().contains("encrypted", ignoreCase = true)) throw ImportException("encrypted_zip")
+            throw ImportException("not_a_zip")
+        }
+        throw ImportException("backup_no_content")
     }
 
     private const val MAX_REGISTRY_BYTES = 16L * 1024 * 1024

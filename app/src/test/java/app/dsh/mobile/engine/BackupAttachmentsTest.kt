@@ -80,10 +80,18 @@ class BackupAttachmentsTest {
         assertTrue(local.delete())
         local.writeText("local")
         val repeat = DataExport.importFrom(dst, archive)
-        assertEquals(0, repeat.attachmentFiles)
+        assertEquals(1, repeat.attachmentFiles)
+        assertEquals(1, repeat.preservedAttachments)
         assertEquals(0, repeat.workspaceFiles)
-        assertEquals(5, repeat.overwritten)
-        assertEquals("local", local.readText())
+        assertEquals(4, repeat.overwritten)
+        assertArrayEquals(data, local.readBytes())
+        val prior = dst.home.resolve("attachments/.dsh-restore").listFiles()!!.single()
+        assertEquals(alias, prior.resolve("entry.txt").readText())
+        assertEquals("local", prior.listFiles()!!.single { it.name.startsWith(".dsh-prior-") }.readText())
+        val clean = DataExport.importFrom(dst, archive)
+        assertEquals(0, clean.attachmentFiles)
+        assertEquals(5, clean.overwritten)
+        assertEquals(0, clean.preservedAttachments)
     }
 
     @Test fun corruptObjectOrNamedCopyFailsExportAndImportBeforeWritingAnyFile() {
@@ -114,13 +122,72 @@ class BackupAttachmentsTest {
             "$names/../escaped", "$names/nested/name", "$names/..", "$names/back\\slash",
             "attachments/v1/objects/../../../profiles/secret",
         )
-        val archive = zip(*invalid.map { it to data }.toTypedArray())
+        val invalidOnly = zip(*invalid.map { it to data }.toTypedArray())
+        val rejected = assertThrows(DataExport.ImportException::class.java) { DataExport.importFrom(dst, invalidOnly) }
+        assertEquals("backup_no_content", rejected.message)
+        val archive = zip("sessions/safe" to data, *invalid.map { it to data }.toTypedArray())
         val restored = DataExport.importFrom(dst, archive)
         assertEquals(invalid.toSet(), restored.skipped.toSet())
         assertEquals(0, restored.attachmentFiles)
         assertEquals(0, restored.workspaceFiles)
         assertTrue(outside.listFiles()!!.isEmpty())
         assertFalse(dst.home.resolve("profiles").exists())
+    }
+
+    @Test fun repairedAliasThenFullExportRestoresReadableObjectsAndExcludesOnlyBrokenLegacyTemps() {
+        val dst = layout()
+        val entry = dst.put(alias, data.copyOf(4))
+        dst.put(obj, data.copyOf(7))
+        val legitimate = "$names/.dsh-prior-999.part"
+        dst.put(legitimate, data)
+        val residual = listOf("$names/.dsh-restore-12345678.part", "$names/.dsh-prior-23456789.part")
+        for (name in residual) dst.put(name, byteArrayOf(1))
+        val original = zip(alias to data, obj to data)
+        val restored = DataExport.importFrom(dst, original)
+        assertEquals(2, restored.preservedAttachments)
+        assertArrayEquals(data, entry.readBytes())
+        val originals = dst.home.resolve("attachments/.dsh-restore").listFiles()!!.associate { folder ->
+            folder.resolve("entry.txt").readText() to folder.listFiles()!!.single { it.name.endsWith(".part") }.readBytes()
+        }
+        assertArrayEquals(data.copyOf(4), originals.getValue(alias))
+        assertArrayEquals(data.copyOf(7), originals.getValue(obj))
+        val out = tmp.newFile()
+        out.outputStream().use { DataExport.exportTo(dst, it, "app", "engine") }
+        ZipFile(out).use { z ->
+            for (path in residual) assertNull(z.getEntry(path))
+            assertFalse(z.entries().asSequence().any { it.name.startsWith("attachments/.dsh-restore/") })
+        }
+        val target = layout()
+        assertEquals(3, DataExport.importFrom(target, out).attachmentFiles)
+        for (path in listOf(alias, obj, legitimate)) assertArrayEquals(data, target.home.resolve(path).readBytes())
+        for (path in residual) {
+            val old = dst.home.resolve(path)
+            assertTrue(old.isFile)
+            assertFalse(BackupAttachments.staleTemp(old, path, hash, setOf(path)))
+        }
+    }
+
+    @Test fun replacementAbortsIfLocalContentChangesAfterReview() {
+        val dst = layout()
+        val file = dst.put(alias, "old".toByteArray())
+        val previous = file.lastModified()
+        assertThrows(DataExport.ImportException::class.java) {
+            DataExport.importFrom(dst, zip(alias to data), onProgress = { _, _ ->
+                file.writeText("new")
+                file.setLastModified(previous)
+            })
+        }
+        assertEquals("new", file.readText())
+    }
+
+    @Test fun stagingNeverFollowsAReplacedDirectory() {
+        val dst = layout()
+        val file = dst.put(alias, "old".toByteArray())
+        val other = tmp.newFolder()
+        Files.createSymbolicLink(dst.home.resolve("attachments/.dsh-restore").toPath(), other.toPath())
+        assertThrows(IOException::class.java) { DataExport.importFrom(dst, zip(alias to data)) }
+        assertEquals("old", file.readText())
+        assertTrue(other.list()!!.isEmpty())
     }
 
     @Test fun streamingChecksExactSizeEvenWhenTheDeclaredPrefixHasAValidHash() {

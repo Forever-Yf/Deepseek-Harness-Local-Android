@@ -603,6 +603,7 @@ object EngineTriage {
         hasLastGoodProfile: Boolean = false,
         inSafeMode: Boolean = false,
         runSelfCheck: Boolean = false,
+        currentAttemptOutput: String? = null,
     ): Facts {
         val portInUse = runCatching { portListening() }.getOrDefault(false)
         val owners = if (portInUse) runCatching { portOwners() }.getOrDefault(emptyMap()) else emptyMap()
@@ -614,7 +615,7 @@ object EngineTriage {
         val exit = runCatching { lastExitReason(ctx) }.getOrNull()
 
         return Facts(
-            logTail = runCatching { readLogTail(ctx, logSinceOffset) }.getOrDefault(""),
+            logTail = currentAttemptOutput ?: runCatching { readLogTail(ctx, logSinceOffset) }.getOrDefault(""),
             portInUse = portInUse,
             portOwners = owners,
             runtimeIntact = runtimeMissing.isEmpty(),

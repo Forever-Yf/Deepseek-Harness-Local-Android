@@ -1,4 +1,4 @@
-/** Verify the actual packaged guest codecs. Use --upload on a native Alpine runner. */
+/** Verify the actual packaged guest codecs. Run uploads on native Alpine and glibc runners. */
 const assert = require("node:assert/strict");
 const { createRequire } = require("node:module");
 const fs = require("node:fs");
@@ -10,27 +10,29 @@ const nm = path.join(runtime, "lib/node_modules");
 const load = createRequire(path.join(runtime, "lib/package.json"));
 const arch = { "arm64-v8a": "arm64", x86_64: "x64" }[process.argv[3]];
 assert(arch, "unknown Android ABI");
-const target = "linuxmusl-" + arch;
+const targets = ["linuxmusl-" + arch, "linux-" + arch];
 const expected = load("./node_modules/sharp/package.json").optionalDependencies;
-for (const [prefix, pattern] of [
-  ["sharp-", /\.node$/],
-  ["sharp-libvips-", /^libvips-cpp\.so(\.|$)/],
-]) {
-  const name = "@img/" + prefix + target;
-  const dir = path.join(nm, name);
-  const pkg = load(path.join(dir, "package.json"));
-  assert.equal(pkg.name, name);
-  assert.equal(pkg.version, expected[name]);
-  const lib = path.join(dir, "lib");
-  const file = fs.readdirSync(lib).find(p => pattern.test(p));
-  assert(file, name + " missing binary");
-  const bin = fs.readFileSync(path.join(lib, file));
-  assert.equal(bin.toString("latin1", 0, 4), "\x7fELF");
-  assert.equal(bin.readUInt16LE(18), arch === "arm64" ? 183 : 62);
-  console.log("verified", name, pkg.version, file);
+for (const target of targets) {
+  for (const [prefix, pattern] of [
+    ["sharp-", /\.node$/],
+    ["sharp-libvips-", /^libvips-cpp\.so(\.|$)/],
+  ]) {
+    const name = "@img/" + prefix + target;
+    const dir = path.join(nm, name);
+    const pkg = load(path.join(dir, "package.json"));
+    assert.equal(pkg.name, name);
+    assert.equal(pkg.version, expected[name]);
+    const lib = path.join(dir, "lib");
+    const file = fs.readdirSync(lib).find(p => pattern.test(p));
+    assert(file, name + " missing binary");
+    const bin = fs.readFileSync(path.join(lib, file));
+    assert.equal(bin.toString("latin1", 0, 4), "\x7fELF");
+    assert.equal(bin.readUInt16LE(18), arch === "arm64" ? 183 : 62);
+    console.log("verified", name, pkg.version, file);
+  }
 }
 
-async function upload() {
+async function upload(target) {
   assert.equal(process.arch, arch);
   assert.equal(load("./node_modules/sharp/dist/libvips.cjs").runtimePlatformArch(), target);
   const sharp = load("sharp");
@@ -66,4 +68,4 @@ async function upload() {
     fs.rmSync(home, { recursive: true, force: true });
   }
 }
-if (process.argv[4] === "--upload") upload().catch(err => { console.error(err); process.exitCode = 1; });
+if (process.argv[4] === "--upload") upload(process.argv[5] === "glibc" ? targets[1] : targets[0]).catch(err => { console.error(err); process.exitCode = 1; });

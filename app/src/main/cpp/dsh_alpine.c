@@ -88,6 +88,11 @@
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
+// Ubuntu libc can provide basic metadata through its POSIX implementation
+// when the guest ABI does not advertise statx (Android before API 30).
+// This only omits an optional interface. It grants no file permissions.
+static int g_legacy_stat = 0;
+
 static void cache_drop(void);   // R60：符号链接解析缓存失效（定义在文件后部）
 static int  rcache_off(void);   // R60：DSH_RCACHE=0 时绕过缓存（A/B 对照）
 
@@ -4862,6 +4867,10 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
     case SYS_openat: case SYS_newfstatat: case SYS_faccessat: case SYS_readlinkat:
     case SYS_statx: case SYS_unlinkat: case SYS_mkdirat: case SYS_fchmodat:
     case SYS_fchownat: case SYS_utimensat: case SYS_mknodat: {
+        if (nr == SYS_statx && g_legacy_stat) {
+            r[0] = (unsigned long long)(long)-ENOSYS;
+            return;
+        }
         // ★guest 语义规范化 + /proc 宿主 pid 隔离（同 dsh-android）。
         // ★dirfd 相对路径先试快速路径（条件与安全论证见 ldr_dirfd_fast）
         if (a0 >= 0 && path && path[0] && path[0] != (char)47) {
@@ -6551,6 +6560,14 @@ static int ldr_streq(const char *a, const char *b) {
 // 由 _start 调用：argc / argv / envp 都来自内核给的初始栈
 static int ldr_streq(const char *a, const char *b);
 void ldr_entry(long argc, char **argv, char **envp) {
+    if (envp) {
+        for (int i = 0; envp[i]; ++i) {
+            if (ldr_streq(envp[i], "DSH_LEGACY_STAT=1")) {
+                g_legacy_stat = 1;
+                break;
+            }
+        }
+    }
     extern void ldr_child_jump_never_used(void);
     (void)ldr_child_jump_never_used;
 

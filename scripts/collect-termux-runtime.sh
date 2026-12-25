@@ -954,13 +954,14 @@ rm -rf "$NM/@deepseek-ai/libreoffice-kit-linux-x64-glibc" \
        "$ROOT/lib/node_modules/@img/sharp-libvips-linux-x64" \
        "$ROOT/lib/node_modules/node-addon-require-builtin-linux-x64-gnu" 2>/dev/null || true
 
-# Linux mode binds this same tree under /eng. Alpine's Node needs musl
-# binaries for the guest CPU. Android's Node keeps its existing WASM path.
+# Both guests mount /eng. Include glibc (Ubuntu) and musl (Alpine) for the
+# selected CPU only. Android's own Node still selects the WASM build.
 # Pack explicitly so npm cannot omit the guest packages on the glibc host.
 (
-  mkdir -p "$WORK/sharp-musl"
-  cd "$WORK/sharp-musl"
-  for name in "sharp-libvips-linuxmusl-$NODE_ARCH" "sharp-linuxmusl-$NODE_ARCH"; do
+  mkdir -p "$WORK/sharp-guests"
+  cd "$WORK/sharp-guests"
+  for name in "sharp-libvips-linuxmusl-$NODE_ARCH" "sharp-linuxmusl-$NODE_ARCH" \
+              "sharp-libvips-linux-$NODE_ARCH" "sharp-linux-$NODE_ARCH"; do
     version=$(node -p 'require(process.argv[1]).optionalDependencies[process.argv[2]]' \
       "$NM/sharp/package.json" "@img/$name")
     [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {

@@ -295,6 +295,7 @@ class LinuxContainerRunner(private val ctx: Context) {
         //   标记经环境变量写进 /proc/<pid>/environ，子孙（不同 libc 都保留未知变量）
         //   都会继承；清理时扫描 /proc 按标记精确回收，不会误伤并发的其它容器。
         val execId = "dshx-" + android.os.Process.myPid() + "-" + execSeq.incrementAndGet()
+        if (AptContainerPolicy.useLegacyMetadata(android.os.Build.VERSION.SDK_INT, option.family == LinuxRootfsCatalog.Family.UBUNTU)) e["DSH_LEGACY_STAT"] = "1"
         e["DSH_EXEC_ID"] = execId
         if (workdir != null) {
             // 宿主要能看到这个目录才能真正设 cwd：rootfs 内路径 → 宿主路径

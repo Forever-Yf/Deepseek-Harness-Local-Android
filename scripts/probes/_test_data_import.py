@@ -45,8 +45,9 @@ install = src.find("RestoreFile.install(")
 restore = io.open(os.path.join(os.path.dirname(SRC), "RestoreFile.kt"), encoding="utf-8").read()
 check("恢复写入前检查实际空间", 0 < src.find("BackupLimits.checkSpace(missing,") < install
       and "dest.exists() && entry.name !in repairs" in src[:install])
-check("同目录暂存、刷盘再提交", 0 < restore.find('File.createTempFile(".dsh-restore-", ".part", parent)')
-      < restore.find('tmp.outputStream().use') < restore.find('output.fd.sync()') < restore.find('publish(tmp, dest)')
+check("同文件系统暂存、刷盘再提交", "if (BackupAttachments.digest(entry.name) == null) return parent" in restore
+      and 0 < restore.find('File.createTempFile(".dsh-restore-", ".part", staging)')
+      < restore.find('tmp.outputStream().use') < restore.find('output.fd.sync()', restore.find('tmp.outputStream().use')) < restore.find('publish(tmp, dest)')
       and "Files.createLink(dest.toPath(), file.toPath())" in restore
       and "Files.move(file.toPath(), dest.toPath())" in restore)
 
@@ -66,10 +67,18 @@ check("已存在且非残件则跳过并计数",
       0 < src.find("if (fragment == null && dest.exists()) { overwritten++; continue }") < install
       and "val fragment = repairs[name]" in src[:install])
 check("仅修复已核对相同前缀的残件，保留原文件和完整日志帧",
-      "stamp.length >= size" in restore and "(!attachment && !log)" in restore
+      "stamp.length >= size" in restore and "(expected == null && !log)" in restore
       and "BackupSessionFormat.isFrameBoundary(" in restore and restore.count("!samePrefix(") >= 2
       and 0 < restore.find('File.createTempFile(".dsh-prior-"') < restore.find("Files.move(dest.toPath(), old.toPath()")
       < restore.find("publish(tmp, dest)"))
+check("修复附件前核验原副本及暂存文件摘要，旧文件保留在独立目录",
+      'root.resolve(".dsh-restore")' in restore
+      and 'if (actual == expected) return null' in restore
+      and 'dir.resolve("entry.txt")' in restore
+      and 0 < restore.find("BackupAttachments.fingerprint(tmp) != expected")
+      < restore.find("BackupAttachments.fingerprint(dest) != fragment.localDigest")
+      < restore.find("Files.move(dest.toPath(), old.toPath()"))
+check("先拒绝无可恢复内容的普通 ZIP", 0 < src.find('throw ImportException("backup_no_content")') < install)
 check("按本地优先顺序合并工作区", "listOfNotNull(localText, backupText)" in merge
       and "if (order.add(id)) workspaces.put(" in merge)
 check("补齐同 ID 缺失会话，不重复认领", "if (claimed.add(session)) destination.put(session)" in merge)

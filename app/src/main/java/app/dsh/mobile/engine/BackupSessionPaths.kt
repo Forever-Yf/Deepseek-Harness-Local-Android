@@ -15,12 +15,16 @@ internal class BackupSessionPaths(
 ) {
     val moves = legacyMoves.toMutableMap()
     private val prefixes = mutableMapOf<String, String>()
-    private val log = Regex("""sessions/[^/]+/([A-Za-z0-9_-]+)/session\.v4\.jsonl(?:\.zstd)?""")
+    private val log = Regex("""sessions/[^/]+/([A-Za-z0-9_.~-]+)/session\.v4\.jsonl(?:\.zstd)?""")
     private val keys = mutableMapOf<String, String>()
 
     private data class Target(val source: String, val destination: File)
     private val targets = mutableMapOf<String, Target>()
     private val escaped = Regex("~([0-9A-F]{4})")
+    private fun decode(folder: String): String = escaped.replace(folder) {
+        it.groupValues[1].toInt(16).toChar().toString()
+    }
+
     val newLogs = mutableSetOf<String>()
 
     // Same UTF-16 escaping and 255-byte component limit as DSH's projectKey().
@@ -48,10 +52,11 @@ internal class BackupSessionPaths(
             val move = moves.getValue(parent)
             for ((child, edge) in relations.children(parent)) {
                 if (child in moves || child in environments || !relations.matches(child, edge)) continue
-                val prefix = "sessions/${key(move.from)}/$child/"
+                val folder = BackupSessionFormat.segment(child)
+                val prefix = "sessions/${key(move.from)}/$folder/"
                 if (prefix + "session.v4.jsonl.zstd" !in names) continue
                 moves[child] = move.copy(id = child)
-                prefixes[prefix] = "sessions/${key(move.to)}/$child/"
+                prefixes[prefix] = "sessions/${key(move.to)}/$folder/"
                 queue.addLast(child)
             }
         }
@@ -61,7 +66,9 @@ internal class BackupSessionPaths(
         if (moves.isEmpty() && environments.isEmpty()) return
         val indices = java.util.IdentityHashMap<Map<String, String>, Map<String, List<String>>>()
         for (name in names) {
-            val id = log.matchEntire(name)?.groupValues?.get(1) ?: continue
+            val folder = log.matchEntire(name)?.groupValues?.get(1) ?: continue
+            val id = decode(folder)
+            if (BackupSessionFormat.segment(id) != folder) continue
             // v3 sessions keep their original cwd even if the main resource changes.
             // Leave a previous cwd (or _no-cwd) alone. v2 still requires an exact match.
             val candidates = environments[id]
@@ -71,8 +78,8 @@ internal class BackupSessionPaths(
                 val from = matches.singleOrNull() ?: throw IOException("Ambiguous workspace for session: $id")
                 SessionHeaderMove.Move(id, from, candidates.getValue(from)).also { moves[id] = it }
             }
-            val source = "sessions/${key(move.from)}/$id/"
-            val target = "sessions/${key(move.to)}/$id/"
+            val source = "sessions/${key(move.from)}/$folder/"
+            val target = "sessions/${key(move.to)}/$folder/"
             if (!name.startsWith(source)) throw IOException("Unexpected session location: $id")
             prefixes[source] = target
         }
@@ -90,7 +97,7 @@ internal class BackupSessionPaths(
             throw DataExport.ImportException("Duplicate session in backup: ${dir.name}")
         }
         // Registry membership uses the unescaped id. Never use this value as a path.
-        if (repairing || !dest.exists()) newLogs += escaped.replace(dir.name) { it.groupValues[1].toInt(16).toChar().toString() }
+        if (repairing || !dest.exists()) newLogs += decode(dir.name)
     }
 
     fun resetTargets() {
@@ -129,5 +136,5 @@ internal class BackupSessionPaths(
     }
 
     fun move(name: String): SessionHeaderMove.Move? =
-        if (moves.isEmpty()) null else log.matchEntire(name)?.let { moves[it.groupValues[1]] }
+        if (moves.isEmpty()) null else log.matchEntire(name)?.let { moves[decode(it.groupValues[1])] }
 }

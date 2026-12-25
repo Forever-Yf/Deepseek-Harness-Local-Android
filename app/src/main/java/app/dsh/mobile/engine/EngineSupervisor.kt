@@ -248,8 +248,8 @@ class EngineSupervisor(private val ctx: Context) {
     }
     /** 启动前摘掉的插件名；恢复成功后的首个 Healthy 状态会带上它，随后清空。 */
     @Volatile private var recoveredPlugin: String? = null
-    /** 本次引擎启动时 engine.log 的长度：用于启动故障诊断 */
-    @Volatile private var logOffsetAtSpawn = 0L
+    /** A new PTY owns its failure evidence. Null during preflight, before any child exists. */
+    @Volatile private var attemptOutput: EngineAttemptOutput? = null
     @Volatile private var loopJob: Job? = null
     /**
      * 用户是否**显式**退出过（通知栏「退出」）。
@@ -437,7 +437,8 @@ class EngineSupervisor(private val ctx: Context) {
         // EngineService.start() 与保活看门狗都被它拦住，引擎**永久不再启动**，
         // 直到用户手动点「重启」。用户感知是「打开 App 也不转、一直空转」。
         if (explicit) userStop = true
-        val (proc, wasRoot) = synchronized(entryPublicationLock) {
+        val (proc, wasRoot, trial) = synchronized(entryPublicationLock) {
+            val trial = entryBootId?.takeUnless { process?.exitFuture?.isDone == true }
             stopping = true
             entryBootId = null
             launchedWorkspaceScope = null
@@ -445,9 +446,10 @@ class EngineSupervisor(private val ctx: Context) {
             val root = launchedAsRoot
             launchedAsRoot = false
             _state.value = State.Stopped
-            process.also { process = null } to root
+            Triple(process.also { process = null }, root, trial)
         }
         loopJob?.cancel()
+        pauseStoppedTrial(trial)
         proc?.stop(graceMs)
         // v1.2.188（审查 P2）：stop() 只 cancel 不 join 监督循环 —— 若恰好在
         // spawnEngine() 的阻塞段里，已 fork 的 node 可能没有引用、无人 stop。
@@ -492,6 +494,14 @@ class EngineSupervisor(private val ctx: Context) {
     }
 
     /** 轮询等待端口释放；超时返回是否已释放。 */
+    private fun pauseStoppedTrial(bootId: String?) {
+        if (bootId == null) return
+        // Never hold the publication lock over disk I/O. A newer trial cannot be
+        // paused by this stop after the old process has been detached.
+        runCatching { RuntimeInstaller(ctx).pauseTrial(bootId) }
+            .onFailure { Log.w(TAG, "could not pause pending runtime trial", it) }
+    }
+
     private fun awaitPortFree(timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
@@ -575,13 +585,15 @@ class EngineSupervisor(private val ctx: Context) {
     fun stopForMaintenance(graceMs: Long = 4_000) {
         maintenanceStop = true
         Log.i(TAG, "maintenance stop: halting engine before dsh-home surgery")
-        val (proc, wasRoot) = synchronized(entryPublicationLock) {
+        val (proc, wasRoot, trial) = synchronized(entryPublicationLock) {
+            val trial = entryBootId?.takeUnless { process?.exitFuture?.isDone == true }
             entryBootId = null
             val root = launchedAsRoot
             launchedAsRoot = false
             _state.value = State.Stopped
-            process.also { process = null } to root
+            Triple(process.also { process = null }, root, trial)
         }
+        pauseStoppedTrial(trial)
         if (proc == null) return
         // 直接在当前线程等它退干净（调用方已在后台线程）
         runCatching { proc.stop(graceMs) }
@@ -656,7 +668,7 @@ class EngineSupervisor(private val ctx: Context) {
         val diag = runCatching {
             val facts = EngineTriage.collectFacts(
                 ctx = ctx,
-                logSinceOffset = logOffsetAtSpawn,
+                currentAttemptOutput = attemptOutput?.snapshot().orEmpty(),
                 neverBooted = neverBootedOverride ?: !healthyEverReached.get(),
                 hasLastGoodProfile = runCatching { ProfileGuardian(ctx).hasLastGood() }.getOrDefault(false),
                 inSafeMode = runCatching { ProfileGuardian(ctx).inSafeMode() }.getOrDefault(false),
@@ -717,7 +729,7 @@ class EngineSupervisor(private val ctx: Context) {
         // streak 永远重置 → 永远到不了阶段阈值（自愈失效实测根因）。
         // 数字全部归一为 #，保留错误结构与字面（不同异常仍然不同签名）。
         val tail = runCatching {
-            logFile().readText().takeLast(4096)
+            attemptOutput?.snapshot().orEmpty().takeLast(4096)
                 .lineSequence()
                 .filter { it.contains("Error") || it.contains("at ") }
                 .toList()
@@ -740,45 +752,13 @@ class EngineSupervisor(private val ctx: Context) {
      *  - token expired / invalid token / 登录失效
      *  - credentials 读取失败（权限/格式）
      *
-     * 只扫**本次启动**的日志段（[logOffsetAtSpawn] 之后），避免把历史错误当成本次。
+     * 只查当前子进程的输出，启动前错误、历史日志与 WebView 消息不归因于子进程。
      */
-    private fun looksLikeAuthFailure(): Boolean = runCatching {
-        val f = logFile()
-        if (!f.isFile) return@runCatching false
-        val len = f.length()
-        val from = logOffsetAtSpawn.coerceIn(0L, len)
-        if (len <= from) return@runCatching false
-        val text = java.io.RandomAccessFile(f, "r").use { raf ->
-            raf.seek(from)
-            val buf = ByteArray((len - from).toInt().coerceAtMost(16_384))
-            val n = raf.read(buf)
-            String(buf, 0, n.coerceAtLeast(0), Charsets.UTF_8)
-        }.lowercase()
-        // ★复用归因器的判定（含数字状态码的边界匹配），不要各写一份 ——
-        //   两处各写一份时，`contains("401")` 那个 bug 就存在了两份。
-        EngineTriage.authFailureIn(text)
-    }.getOrElse { false }
+    private fun looksLikeAuthFailure(): Boolean =
+        EngineTriage.authFailureIn(attemptOutput?.snapshot().orEmpty().lowercase())
 
-    /**
-     * **本次启动**的日志尾部是否出现「端口被占」类失败。
-     *
-     * 只读 [logOffsetAtSpawn] 之后的内容 —— 引擎日志是**追加**的，整份读会把
-     * 上一次启动留下的 EADDRINUSE 当成本次失败（那样每次启动都会误触发端口切换）。
-     */
-    private fun looksLikePortConflict(): Boolean = runCatching {
-        val f = logFile()
-        if (!f.isFile) return@runCatching false
-        val len = f.length()
-        val from = logOffsetAtSpawn.coerceIn(0L, len)
-        // 只取本次启动写下的尾部（最多 8KB，足够覆盖一段启动堆栈）
-        val tail = java.io.RandomAccessFile(f, "r").use { raf ->
-            raf.seek(maxOf(from, len - 8192))
-            val buf = ByteArray((len - maxOf(from, len - 8192)).toInt())
-            raf.readFully(buf)
-            String(buf, Charsets.UTF_8)
-        }
-        tail.contains("EADDRINUSE") || tail.contains("address already in use", ignoreCase = true)
-    }.getOrDefault(false)
+    private fun looksLikePortConflict(): Boolean =
+        EngineAttemptOutput.portConflict(attemptOutput?.snapshot().orEmpty())
 
     /**
      * 监督循环是否应当退出（v1.4.9，社区贡献 @henryz78，配合 [start] 里的 stopping 复位）。
@@ -796,6 +776,7 @@ class EngineSupervisor(private val ctx: Context) {
     private suspend fun supervisionLoop() {
         var backoffIndex = 0
         var portRetries = 0
+        val recentExits = ReadyExitWindow()
         var excludePort: Int? = null
         // 上一轮是否因插件恢复而主动重启（只用来给 BootTrace 标注启动原因）
         var pluginRecoveryRequestedThisLoop = false
@@ -839,6 +820,7 @@ class EngineSupervisor(private val ctx: Context) {
             }
             // 仅当引擎「自行死亡」（fork 失败 / 启动期退出）才值得让 guardian 定罪；
             // 健康超时自杀、安装异常、Healthy 后运行中退出都不算配置崩溃。
+            attemptOutput = null
             var deterministicFailure: String? = null
             val bootT0 = System.currentTimeMillis()
             var stepT = bootT0
@@ -1111,10 +1093,17 @@ class EngineSupervisor(private val ctx: Context) {
                 hubStatusBeforeBoot = RemoteHubStatus.readHost(ctx)?.optString("instanceId")
                 step("profile-plugins")
                 mark("spawn")
-                val proc = withContext(Dispatchers.IO) { spawnEngine(bootId, linuxBootFault) }
+                val proc = withContext(Dispatchers.IO) {
+                    val installer = RuntimeInstaller(ctx)
+                    installer.armTrial(bootId) {
+                        synchronized(entryPublicationLock) { entryBootId == bootId && !stopping && !maintenanceStop }
+                    }
+                    spawnEngine(bootId, linuxBootFault)
+                }
                 val attached = synchronized(entryPublicationLock) {
                     if (entryBootId == bootId && !stopping && !maintenanceStop) {
                         process = proc
+                        attemptOutput = proc.attemptOutput
                         true
                     } else false
                 }
@@ -1223,6 +1212,7 @@ class EngineSupervisor(private val ctx: Context) {
                             // must pass through the retry budget just like an earlier exit.
                             if (shouldExitLoop() || maintenanceStop) break
                             if (!proc.exitFuture.isDone) withContext(Dispatchers.IO) { proc.stop() }
+                            proc.drainExitOutput()
                             Log.w(TAG, "engine exited before ready publication")
                         } else {
                             recoveredPlugin = null
@@ -1249,7 +1239,7 @@ class EngineSupervisor(private val ctx: Context) {
                                 backoffIndex = 0
                                 portRetries = 0
                                 app.dsh.mobile.engine.ExtensionManager.clearPendingRestart()
-                                runCatching { RuntimeInstaller(ctx).markHealthy() }
+                                runCatching { RuntimeInstaller(ctx).markHealthy(bootId) }
                                     .onFailure { Log.w(TAG, "runtime markHealthy failed: ${it.message}") }
                                 if (health?.ok == true && !health.timedOut) {
                                     pluginRecoveryRestarts = 0
@@ -1271,7 +1261,7 @@ class EngineSupervisor(private val ctx: Context) {
                                 monitorLateHealth(proc, bootId)
                             } else null
                             val status = try { proc.exitFuture.get() } finally { recheck?.cancel() }
-                            if (shouldExitLoop()) break
+                            if (shouldExitLoop() || maintenanceStop) break
                             Log.w(TAG, "engine exited, raw status=0x${status.toString(16)}")
                             // 把退出原因写进 engine.log（用户分享日志时能看到是信号杀还是退出码），
                             // 否则只能靠 logcat 排查引擎「起来又没了」这种静默重启。
@@ -1282,6 +1272,13 @@ class EngineSupervisor(private val ctx: Context) {
                                         "(signal=${status and 0x7f}, core=${(status and 0x80) != 0}, " +
                                         "exitCode=${(status shr 8) and 0xff})",
                                 )
+                            }
+                            // A short period of readiness confirms the installation,
+                            // but must not forgive every repeated post-ready exit.
+                            if (recentExits.exceeded(android.os.SystemClock.elapsedRealtime())) {
+                                proc.drainExitOutput()
+                                failTerminal(ctx.getString(R.string.error_restart_failed_streak, ReadyExitWindow.LIMIT))
+                                return
                             }
                             if (stable) userVisibleBootT0 = System.currentTimeMillis()
                         }
@@ -1299,6 +1296,7 @@ class EngineSupervisor(private val ctx: Context) {
                         BootTrace.fail(ctx, LinuxStartupFault.reason)
                         continue
                     }
+                    proc.drainExitOutput()
                     deterministicFailure = failureSignature(status)
                 } else {
                     // 健康检查超时：引擎没死是我们主动停的——很可能是慢启动，
@@ -1357,7 +1355,8 @@ class EngineSupervisor(private val ctx: Context) {
             // ---- 自愈判定：仅对「引擎真死」且签名连续一致时逐步升级 ----
             // Node binds after the JVM probe. A concurrent launch can win that race.
             // A port collision cannot be fixed by quarantining a plugin or rolling back a profile.
-            val portEvidence = withContext(Dispatchers.IO) { looksLikePortConflict() }
+            if (shouldExitLoop() || maintenanceStop) break
+            val portEvidence = looksLikePortConflict()
             if (portEvidence) {
                 if (++portRetries > EngineConfig.MAX_PORT_RECLAIMS) {
                     failTerminal(
@@ -1514,11 +1513,6 @@ class EngineSupervisor(private val ctx: Context) {
         val ports = "web=${LocalPorts.web} bridge=${AgentBridge.PORT}"
         Log.i(TAG, "local ports: $ports")
         runCatching { EngineLog.append(logFile(), "[ports] $ports") }
-        // 【v1.2.36】记录本次启动的日志起点：token 提取只认这段之后的输出。
-        // 否则健康探测先于 stdout 泵送达 "dsh web: ?token=" 行时，会提取到上一次
-        // 引擎的旧 token → WebView 加载已失效地址 → "Webpage not available"
-        // （模拟器实测：重启后页面 401，engine.log 中新旧 token 并存）。
-        logOffsetAtSpawn = runCatching { logFile().length() }.getOrDefault(0L)
         val mode = Privilege.getMode(ctx)
         var suPath: String? = null
         if (mode == PrivMode.ROOT) {
@@ -1793,5 +1787,21 @@ class EngineSupervisor(private val ctx: Context) {
 
     companion object {
         private const val TAG = "EngineSupervisor"
+    }
+}
+
+
+/** One rolling budget per supervision loop. A manual restart starts a fresh loop;
+ * normal long-running sessions fall out of the window without special handling. */
+internal class ReadyExitWindow {
+    companion object {
+        const val LIMIT = 5
+        const val WINDOW_MS = 5 * 60_000L
+    }
+    private val exits = java.util.ArrayDeque<Long>()
+    fun exceeded(elapsedMs: Long): Boolean {
+        while (!exits.isEmpty() && elapsedMs - exits.first >= WINDOW_MS) exits.removeFirst()
+        exits.addLast(elapsedMs)
+        return exits.size >= LIMIT
     }
 }

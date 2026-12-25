@@ -177,11 +177,13 @@ internal class WorkspaceSelection(
     }
 
     data class Snapshot(val registry: String?, val sessions: Set<String>, val projects: Map<String, File>) {
+        val folders = sessions.mapTo(hashSetOf(), BackupSessionFormat::segment)
+
         // Session files live under <project>/<id>/. Do not export unrelated sidecars,
         // empty project names, or conversations whose membership is unknown.
         fun includeSession(relative: String): Boolean {
             val parts = relative.split('/', limit = 3)
-            return parts.size == 3 && parts[1] in sessions
+            return parts.size == 3 && parts[1] in folders
         }
     }
 

@@ -246,4 +246,8 @@
     <string name="runtime_patches_notice">已儲存舊引擎差異，可在「備份與還原」中匯出。</string>
     <string name="runtime_patches_saved">已匯出引擎差異備份。</string>
     <string name="runtime_patches_failed">引擎差異備份匯出失敗。</string>
+    <string name="backup_no_content">此 ZIP 中沒有可還原的 DSH 資料，請選擇備份檔。</string>
+    <string name="backup_preserved_attachments">已修復 %1$d 個損壞的附件檔，原檔保留在應用程式私有目錄 attachments/.dsh-restore 中。</string>
+    <string name="share_web_partial">僅匯入 %1$d/%2$d 個檔案，部分檔案是空的或無法讀取。</string>
+    <string name="backup_flat_log">發現不相容的舊聊天記錄。請保留原檔，轉換為目前的 DSH 工作階段格式後再匯出。</string>
 </resources>

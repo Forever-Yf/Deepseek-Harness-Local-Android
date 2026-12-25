@@ -1,6 +1,9 @@
 package app.dsh.mobile.engine
 
 import java.io.IOException
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
@@ -21,6 +24,29 @@ internal object BackupAttachments {
             else -> return null
         }
         return parts[2].takeIf { sha.matches(it) && it.take(2) == parts[1] }
+    }
+
+    private val priorTemp = Regex("""\.dsh-(?:prior|restore)-[0-9]+\.part""")
+
+    // 601 left private temp files inside the alias directory. Only an unreferenced,
+    // hash-mismatched artifact can be omitted. A real matching filename stays valid.
+    fun staleTemp(file: File, path: String, digest: String, required: Set<String>): Boolean =
+        path.startsWith(PREFIX + "files/") && path !in required && priorTemp.matches(file.name) &&
+            fingerprint(file) != digest
+
+    fun fingerprint(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        Files.newInputStream(file.toPath(), NOFOLLOW_LINKS).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val count = input.read(buf)
+                if (count < 0) break
+                digest.update(buf, 0, count)
+            }
+        }
+        return buildString {
+            for (b in digest.digest()) append((b.toInt() and 255).toString(16).padStart(2, '0'))
+        }
     }
 
     /** Verify before restore, or hash the exact bytes being written to the ZIP during export. */

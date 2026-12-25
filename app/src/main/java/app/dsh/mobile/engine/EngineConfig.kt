@@ -35,7 +35,7 @@ object EngineConfig {
      */
     const val HEALTH_INTERVAL_MS = 100L
 
-    /** web listen 后的稳定观察窗：挺过此窗才判定 Healthy 并快照 last-good */
+    /** 先发布可用状态，挺过观察窗后再确认运行时并快照 last-good。 */
     const val STABLE_WINDOW_MS = 3_000L
 
     /** 崩溃退避序列（毫秒），连续健康后重置 */
@@ -842,10 +842,10 @@ object EngineConfig {
         GuestPaths.toHost(path, dshHome(ctx), workspaces(ctx), engineRoot(ctx))
 
     /**
-     * 修复 `storages/workspace.json` 里失效的工作区路径。
+     * 修复当前 JSON 存储根目录的 workspace.json 里失效的工作区路径。
      *
      * ## 为什么需要（用户反馈：数据迁移完成后选择工作区提示 unavailable）
-     * 引擎把工作区列表存在 `$DSH_HOME/storages/workspace.json`。v2 的 `path` 在工作区记录上，
+     * 引擎默认把工作区列表存在 `$DSH_HOME/storages/workspace.json`，自定义位置跟随备份路径标记。v2 的 `path` 在工作区记录上，
      * v3 在其默认环境的有序 `resources` 里。本应用为了「卸载不丢数据」会把 `workspaces/` 软链到公开目录
      * （Documents/dshdata 或 app external）；升级、授权变化、迁移都会让**软链
      * 目标变化**，但注册表里的绝对路径仍是旧值：
@@ -864,7 +864,7 @@ object EngineConfig {
     fun healWorkspaceRegistryPublic(ctx: android.content.Context): Int = healWorkspaceRegistry(ctx)
 
     private fun healWorkspaceRegistry(ctx: android.content.Context): Int {
-        val registry = File(ctx.filesDir, "dsh-home/storages/workspace.json")
+        val registry = BackupStorage.registry(File(ctx.filesDir, "dsh-home"))
         return healWorkspaceRegistry(registry, ::validateWorkspaceRegistryJson) { registryGuestPath(ctx, it) }
     }
 

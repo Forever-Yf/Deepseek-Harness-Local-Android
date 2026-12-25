@@ -67,7 +67,7 @@ internal class SessionRelations {
             val batch = mutableListOf<File>()
             for (parent in current) for ((child, edge) in children(parent)) {
                 if (child in included) continue
-                val dirs = candidates[child] ?: continue // A deleted child need not exist anymore.
+                val dirs = candidates[BackupSessionFormat.segment(child)] ?: continue // A deleted child need not exist anymore.
                 val dir = dirs.singleOrNull() ?: throw DataExport.ExportException("Ambiguous subagent session")
                 if (dir.canonicalFile != dir || !Files.isDirectory(dir.toPath(), NOFOLLOW_LINKS)) {
                     throw DataExport.ExportException("Subagent directory changed during export")

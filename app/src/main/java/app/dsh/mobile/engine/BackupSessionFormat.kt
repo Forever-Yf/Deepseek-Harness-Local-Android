@@ -23,11 +23,25 @@ internal object BackupSessionFormat {
         return (version.toLongOrNull() ?: Long.MAX_VALUE) <= 9_007_199_254_740_991L
     }
 
+    /** DSH encodes UTF-16 code units, including each half of a supplementary character. */
+    fun segment(id: String): String {
+        if (id == "." || id == "..") return "~002E".repeat(id.length)
+        return buildString {
+            for (c in id) {
+                if (c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c in "._-") append(c)
+                else append('~').append(c.code.toString(16).uppercase().padStart(4, '0'))
+            }
+        }
+    }
+
+    fun flatLog(path: String): Boolean = path.startsWith("sessions/") && path.count { it == '/' } == 2 &&
+        (path.endsWith(".jsonl") || path.endsWith(".jsonl.zstd"))
+
     fun checkEntry(zip: ZipFile, entry: ZipEntry, path: String) {
         if (!path.startsWith("sessions/") || entry.isDirectory) return
         val parts = path.split('/', limit = 5)
         // The engine rejects legacy flat logs in a project, even compressed ones.
-        if (parts.size == 3 && (path.endsWith(".jsonl") || path.endsWith(".jsonl.zstd"))) {
+        if (flatLog(path)) {
             throw DataExport.ImportException(ERROR)
         }
         if (parts.size < 4) return

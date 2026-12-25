@@ -297,6 +297,10 @@ class _BackupSettingsPageState extends State<BackupSettingsPage> {
       final preferences = _count(info['preferences']);
       if (action == 'import') {
         final registry = info['registryChanged'] == true ? '。已更新工作区分组' : '';
+        final repaired = _count(info['preservedAttachments']);
+        final copies = repaired > 0
+            ? '。已修复 $repaired 个损坏的附件文件，原件保留在应用私有目录 attachments/.dsh-restore 中'
+            : '';
         final skipped = _count(info['skipped']);
         final ignored = skipped > 0 ? '。已跳过 $skipped 个不支持的条目' : '';
         final settings = preferences > 0
@@ -304,7 +308,7 @@ class _BackupSettingsPageState extends State<BackupSettingsPage> {
             : '';
         await _load();
         return '已导入 $counts，保留 ${_count(info['kept'])} 个现有文件'
-            '$registry$ignored$settings';
+            '$registry$ignored$settings$copies';
       }
       final settings = preferences > 0 ? '、$preferences 项应用偏好' : '';
       return '已导出 $counts$settings${info['registry'] == false ? '。备份未包含工作区注册表' : ''}';

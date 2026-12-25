@@ -174,20 +174,18 @@ class _ComposerState extends State<Composer> {
         await widget.onSubmitEdit?.call(value);
         return;
       }
+      final clearAccepted = widget.draft?.clearOnAcceptance(value);
       final sent = await widget.controller.sendPrompt(value, steer: steer);
+      if (sent) clearAccepted?.call();
       if (!mounted) return;
       // Only a submission the controller itself accepted, queued ones included,
       // gets a tick: a refused, empty, repeated or failed send returns false and
       // stays silent. The button and the keyboard both arrive here.
       if (sent) InteractionHaptics.sendAccepted();
       accepted = sent;
-      if (sent && _textController.text == value) {
-        final draft = widget.draft;
-        if (draft != null) {
-          draft.clear();
-        } else {
-          _textController.clear();
-        }
+      if (sent && clearAccepted == null && widget.draft == null &&
+          !widget.editing && _textController.text == value) {
+        _textController.clear();
       }
       if (sent && _focusNode.hasFocus) _focusNode.unfocus();
     } finally {
@@ -302,8 +300,26 @@ class _ComposerState extends State<Composer> {
               ),
             if (controller.attachmentMarkerSaveFailed)
               const Text('附件选择仅在本次运行有效，重启前请先处理。'),
-            if (controller.queueRestoreFailed)
-              const Text('待发队列未能读取，原文件已保留，请稍后重新进入原生聊天。'),
+            if (controller.queueRestoreFailed || controller.unreadablePrompts > 0)
+              Wrap(children: [
+                Text(controller.queueRestoreFailed
+                    ? '待发队列读取失败，原文件已保留。'
+                    : '有 ${controller.unreadablePrompts} 条待发消息暂时无法读取，原文件已保留。'),
+                TextButton(
+                  key: const ValueKey('retry-prompt-restore'),
+                  onPressed: controller.retryQueueRestore,
+                  child: const Text('重新读取'),
+                ),
+              ]),
+            if (controller.hasReceipt)
+              Wrap(children: [
+                const Text('上次发送未确认。请先查看记录，重发相同内容会复用原编号。'),
+                TextButton(
+                  key: const ValueKey('forget-prompt-receipt'),
+                  onPressed: controller.forgetReceipt,
+                  child: const Text('下次作为新消息发送'),
+                ),
+              ]),
             if (state.queuedPrompts.isNotEmpty)
               _QueueTray(
                 controller: controller,

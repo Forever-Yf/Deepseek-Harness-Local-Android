@@ -20,16 +20,39 @@ internal object RuntimeRecovery {
     }
 
     fun wouldDowngradeWorkspace(files: File, backup: File): Boolean {
-        val registry = files.resolve("dsh-home/storages/workspace.json")
         val pkg = backup.resolve("lib/node_modules/@deepseek-ai/dsh/package.json")
-        if (!registry.isFile || !pkg.isFile) return false
+        if (!pkg.isFile) return false
         return runCatching {
             val version = JSONObject(pkg.readText()).getString("version")
             val old = version.substringBefore('.').toInt() == 0 &&
                 version.substringAfter('.').substringBefore('.').toInt() < 4
             if (!old) return@runCatching false
-            if (registry.length() > 8L * 1024 * 1024) return@runCatching true
-            JSONObject(registry.readText()).optJSONObject("unit")?.optInt("version") == 3
+            // The runtime marker survives an engine stop. When its location is unknown,
+            // don't assume a stale default registry is the one a legacy runtime would see.
+            val registry = BackupStorage.registry(files.resolve("dsh-home"))
+            if (java.nio.file.Files.notExists(registry.toPath())) return@runCatching false
+            if (!registry.isFile || registry.length() > 8L * 1024 * 1024) return@runCatching true
+            JSONObject(registry.readText()).getJSONObject("unit").getInt("version") >= 3
         }.getOrDefault(true)
     }
+}
+
+
+/**
+ * Plain integers remain readable from older installs: N failed starts and
+ * one unconfirmed launch in flight. "idle:N" keeps the same failure count
+ * between installation and launch, or after an intentional stop. Neither
+ * transition releases the rollback copy. Only markHealthy does that.
+ */
+internal object RuntimeTrial {
+    private const val IDLE = "idle:"
+
+    private fun count(value: String): Int =
+        value.substringAfterLast(':').toIntOrNull()?.coerceIn(0, 2) ?: 0
+
+    fun pause(value: String): String = IDLE + count(value)
+    fun arm(value: String, bootId: String): String = "run:$bootId:${count(value)}"
+    fun owned(value: String, bootId: String): Boolean = value.startsWith("run:$bootId:")
+    fun failures(value: String): Int =
+        if (value.startsWith(IDLE)) count(value) else count(value) + 1
 }

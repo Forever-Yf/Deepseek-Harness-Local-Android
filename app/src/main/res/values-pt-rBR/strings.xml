@@ -2164,4 +2164,8 @@ Somente o desenvolvedor lê. Não é público, não é indexado, é apagado apó
     <string name="runtime_patches_notice">Arquivos antigos do mecanismo salvos. Exporte em Backup e restauração.</string>
     <string name="runtime_patches_saved">Alterações do mecanismo exportadas.</string>
     <string name="runtime_patches_failed">Falha ao exportar as alterações do mecanismo.</string>
+    <string name="backup_no_content">O ZIP não contém dados do DSH para restaurar. Selecione um arquivo de backup.</string>
+    <string name="backup_preserved_attachments">Arquivos de anexo danificados reparados: %1$d. Os originais estão na pasta privada do app attachments/.dsh-restore.</string>
+    <string name="share_web_partial">Apenas %1$d de %2$d arquivos foram importados. Alguns estavam vazios ou ilegíveis.</string>
+    <string name="backup_flat_log">Um registro antigo de conversa é incompatível. Guarde o original e converta-o para o formato atual das sessões do DSH antes de exportar.</string>
 </resources>

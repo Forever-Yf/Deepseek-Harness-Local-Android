@@ -2212,4 +2212,8 @@
     <string name="runtime_patches_notice">已保存旧引擎差异，可在「备份与恢复」中导出。</string>
     <string name="runtime_patches_saved">已导出引擎差异备份。</string>
     <string name="runtime_patches_failed">引擎差异备份导出失败。</string>
+    <string name="backup_no_content">此 ZIP 中没有可恢复的 DSH 数据，请选择备份文件。</string>
+    <string name="backup_preserved_attachments">已修复 %1$d 个损坏的附件文件，原件保留在应用私有目录 attachments/.dsh-restore 中。</string>
+    <string name="share_web_partial">仅导入 %1$d/%2$d 个文件，部分文件为空或无法读取。</string>
+    <string name="backup_flat_log">发现不兼容的旧聊天日志。请保留原件，迁移到当前 DSH 会话格式后再导出。</string>
 </resources>

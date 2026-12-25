@@ -1,5 +1,10 @@
 import 'dart:async';
 
+import 'package:dsh_native_chat/src/model/chat_model.dart';
+import 'package:dsh_native_chat/src/state/chat_controller.dart';
+import 'package:dsh_native_chat/src/state/composer_draft.dart';
+import 'package:dsh_native_chat/src/transport/dsh_transport.dart';
+
 import 'package:dsh_native_chat/src/bridge/engine_sessions_native.dart';
 import 'package:dsh_native_chat/src/bridge/engine_sessions_stub.dart' as stub;
 import 'package:dsh_native_chat/src/bridge/host_bridge.dart';
@@ -361,6 +366,30 @@ Future<void> _groupWorkspaceCreate(WidgetTester tester, String id) async {
   await tester.ensureVisible(button);
   await tester.tap(button);
   await _settle(tester);
+}
+
+class _DeliveryTransport extends Fake
+    implements DshTransport, ComposerTransport, SteeringTransport {
+  final frames = StreamController<ChatEvent>.broadcast(sync: true);
+  final sent = <PromptSubmission>[];
+  bool loseReceipt = false;
+  @override
+  Stream<ChatEvent> get events => frames.stream;
+  @override
+  bool get isFixture => false;
+  @override
+  List<ComposerModel> get models => const [];
+  @override
+  Future<void> connect() async {
+    frames.add(const ChatEvent.snapshot(generation: 1, sequence: 0, messages: []));
+  }
+  @override
+  Future<void> sendSubmission(PromptSubmission submission) async {
+    sent.add(submission);
+    if (loseReceipt) throw const PromptOutcomeUnknown();
+  }
+  @override
+  Future<void> close() => frames.close();
 }
 
 void main() {
@@ -2714,6 +2743,122 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  test('602 direct retries survive queue reconstruction without automatic replay', () async {
+    String? ticket;
+    Uint8List? fingerprintInput;
+    var denyWrite = false;
+    nativeMessenger.setMockMethodCallHandler(nativeChannel, (call) async {
+      final args = call.arguments as Map;
+      switch (args['action']) {
+        case 'list':
+          return {'ids': <String>[], 'receipt': ticket};
+        case 'prepare':
+          if (denyWrite) return false;
+          expect(args['previous'], ticket);
+          if (ticket != null && args['retry'] == true) {
+            expect(args['body'], orderedEquals(fingerprintInput!));
+            return ticket;
+          }
+          fingerprintInput = args['body'] as Uint8List;
+          ticket = args['id'] as String;
+          return ticket;
+        case 'complete':
+          expect(args['id'], ticket);
+          ticket = null;
+          return true;
+        default:
+          throw StateError('Unexpected sender action');
+      }
+    });
+    Future<ChatController> open(_DeliveryTransport host) async {
+      final queue = SessionPromptQueue(journal: NativePromptJournal('local', 'test'));
+      await queue.ready;
+      final controller = ChatController(host, queue: queue);
+      await controller.start();
+      return controller;
+    }
+    final original = _DeliveryTransport()..loseReceipt = true;
+    final first = await open(original);
+    expect(await first.sendPrompt('lost'), isFalse);
+    final id = original.sent.single.requestId;
+    expect(ticket, id);
+    first.dispose();
+
+    final next = _DeliveryTransport();
+    final second = await open(next);
+    addTearDown(second.dispose);
+    expect(next.sent, isEmpty);
+    expect(second.hasReceipt, isTrue);
+    expect(await second.sendPrompt('lost'), isTrue);
+    expect(next.sent.single.requestId, id);
+    expect(ticket, isNull);
+    expect(await second.sendPrompt('lost'), isTrue);
+    expect(next.sent.last.requestId, isNot(id));
+    next.loseReceipt = true;
+    expect(await second.sendPrompt('new draft'), isFalse);
+    final unconfirmed = ticket;
+    await second.forgetReceipt();
+    expect(ticket, isNull);
+    next.loseReceipt = false;
+    expect(await second.sendPrompt('new draft'), isTrue);
+    expect(next.sent.last.requestId, isNot(unconfirmed));
+    denyWrite = true;
+    expect(await second.sendPrompt('blocked'), isFalse);
+    expect(next.sent.last.text, 'new draft');
+  });
+
+  test('602 damaged outbox row stays on disk, good and new records remain usable', () async {
+    final disk = <String, Uint8List>{};
+    nativeMessenger.setMockMethodCallHandler(nativeChannel, (call) async {
+      final args = call.arguments as Map;
+      if (args['action'] == 'list') return disk.keys.toList();
+      final key = args['id'] as String;
+      if (args['action'] == 'read') return disk[key];
+      if (args['action'] == 'save') {
+        disk[key] = args['payload'] as Uint8List;
+        return true;
+      }
+      throw StateError('Unexpected method');
+    });
+    PromptSubmission item(String text) => PromptSubmission(
+      requestId: PromptSubmission.nextRequestId(),
+      text: text, permission: ComposerPermission.readOnly, modelId: null,
+    );
+    final journal = NativePromptJournal('d', 's');
+    await journal.save(item('first'));
+    await journal.save(item('second'));
+    final firstKey = disk.keys.first;
+    final original = disk[firstKey]!;
+    disk[firstKey] = Uint8List(0);
+    final queue = SessionPromptQueue(journal: NativePromptJournal('d', 's'));
+    await queue.ready;
+    expect(queue.restorationFailed, isFalse);
+    expect(queue.unreadable, 1);
+    expect(queue.items.single.text, 'second');
+    expect(await queue.enqueue(item('third')), isTrue);
+    expect(disk[firstKey], isEmpty);
+    disk[firstKey] = original;
+    await queue.retryRestore();
+    expect(queue.unreadable, 0);
+    expect(queue.items.map((item) => item.text), ['first', 'second', 'third']);
+  });
+
+  test('602 a late enqueue clears only the submitted revision of the original draft', () {
+    final draft = ComposerDraft(initialText: 'A');
+    final accepted = draft.clearOnAcceptance('A');
+    accepted();
+    expect(draft.text, isEmpty);
+    draft.record('A');
+    final stale = draft.clearOnAcceptance('A');
+    draft.record('B');
+    draft.record('A');
+    stale();
+    expect(draft.text, 'A');
+    final afterClosing = draft.clearOnAcceptance('A');
+    draft.dispose();
+    afterClosing();
+  });
 
   test('601 queued drafts recover their files and ticket before manual dispatch', () async {
     final disk = <String, Uint8List>{};

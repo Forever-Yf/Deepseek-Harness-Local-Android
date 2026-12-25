@@ -1746,6 +1746,23 @@ class LinuxEnvironmentManager(private val ctx: Context) {
         // Never mark a failed package installed, remove it or edit the user's database.
         if (appUidMode && statusFile.isFile &&
             statusFile.bufferedReader().useLines { AptContainerPolicy.blocked(it) }) return blockedSystemd()
+        if (appUidMode) {
+            try {
+                AptContainerPolicy.prepareFonts(root)
+            } catch (e: Exception) {
+                val detail = "Ubuntu: could not prepare /usr/local/share/fonts before dpkg: " + e.message
+                onLine?.invoke(detail)
+                return AptResult(false, sb.append(detail).toString())
+            }
+            if (AptContainerPolicy.useLegacyMetadata(android.os.Build.VERSION.SDK_INT, true) &&
+                File(root, "usr/bin/stat").isFile &&
+                !step("Ubuntu file metadata check", "/usr/bin/stat", listOf("-c", "%a", "/usr/local"))) {
+                val detail = "Ubuntu cannot read file metadata on this Android version. " +
+                    "Stopped before installing packages. Try Alpine."
+                onLine?.invoke(detail)
+                return AptResult(false, sb.append(detail).toString())
+            }
+        }
         val partialOk = resetAptPartial(option)
         sb.append("$ reset apt lists/partial\n[ok=").append(partialOk).append("]\n")
         if (!partialOk) {

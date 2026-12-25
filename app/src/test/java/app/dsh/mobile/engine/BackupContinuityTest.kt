@@ -33,6 +33,60 @@ class BackupContinuityTest {
         }
     }
 
+    @Test fun rejectUnrelatedZipButKeepLegacyAndIdempotentRestores() {
+        for (zip in listOf(archive(), archive("notes.txt" to "notes".toByteArray()),
+            archive("manifest.json" to "{}".toByteArray()))) {
+            val preflight = assertThrows(DataExport.ImportException::class.java) { DataExport.preflightContainer(zip) }
+            assertEquals("backup_no_content", preflight.message)
+            val error = assertThrows(DataExport.ImportException::class.java) { DataExport.importFrom(layout(), zip) }
+            assertEquals("backup_no_content", error.message)
+            assertFalse(home.exists())
+        }
+        val legacy = archive("workspaces/a.txt" to byteArrayOf(1))
+        DataExport.preflightContainer(legacy)
+        DataExport.preflightContainer(archive("sessions/old" to byteArrayOf(1)))
+        DataExport.preflightContainer(archive("workspaces/empty/" to byteArrayOf()))
+        DataExport.preflightContainer(archive(BackupLayout.REGISTRY to "{}".toByteArray()))
+        assertEquals(1, DataExport.importFrom(layout(), legacy).workspaceFiles)
+        DataExport.preflightContainer(legacy)
+        assertEquals(1, DataExport.importFrom(layout(), legacy).overwritten)
+    }
+
+    @Test fun flatSessionLogsFailAtExportWithoutAffectingWorkspaceDocuments() {
+        val document = home.resolve("workspaces/project/file.jsonl").store("document".toByteArray())
+        for (name in listOf("legacy.jsonl", "legacy.jsonl.zstd", "s/session.v4.jsonl")) {
+            val file = home.resolve("sessions/project/$name").store("history".toByteArray())
+            val error = assertThrows(DataExport.ExportException::class.java) {
+                temp.newFile().outputStream().use { DataExport.exportTo(layout(), it, "test", "test") }
+            }
+            assertEquals("backup_flat_log", error.message)
+            assertEquals("history", file.readText())
+            assertTrue(file.delete())
+        }
+        assertEquals(1, temp.newFile().outputStream().use { DataExport.exportTo(layout(), it, "test", "test") }.workspaceFiles)
+        assertEquals("document", document.readText())
+    }
+
+    @Test fun selectedSessionIdentityUsesCanonicalUtf16FoldersOnly() {
+        val ids = linkedMapOf(
+            "session:abc" to "session~003Aabc", "中文" to "~4E2D~6587", "x/y" to "x~002Fy",
+            "." to "~002E", ".." to "~002E~002E", "😀" to "~D83D~DE00", "~" to "~007E", "a.b" to "a.b",
+        )
+        val selected = WorkspaceSelection.Snapshot(null, ids.keys, emptyMap())
+        for ((id, folder) in ids) {
+            assertEquals(folder, BackupSessionFormat.segment(id))
+            assertTrue(selected.includeSession("--test--/$folder/session.v4.jsonl.zstd"))
+            val move = SessionHeaderMove.Move(id, "/old", "/new")
+            val path = "sessions/--old--/$folder/session.v4.jsonl.zstd"
+            val sessions = BackupSessionPaths(mapOf(id to move))
+            sessions.index(setOf(path))
+            assertEquals(move, sessions.move(path))
+            assertEquals(path.replace("--old--", "--new--"), sessions.destination(path))
+        }
+        assertFalse(selected.includeSession("--test--/session~003aabc/session.v4.jsonl.zstd"))
+        assertFalse(selected.includeSession("--test--/other/session.v4.jsonl.zstd"))
+    }
+
     @Test fun firstFrameMustBeExactlyOneHeaderEvenAfterRecoveryConsent() {
         for (recover in listOf(false, true)) {
             val zip = archive("workspaces/early" to byteArrayOf(3), log to testSessionFrame(header + event))
@@ -128,7 +182,13 @@ class BackupContinuityTest {
         assertThrows(IOException::class.java) { layout().registry }
     }
 
-    @Test fun selectedParentsIncludeNestedChildrenAndTheirAttachmentsButNoSiblingProject() {
+    @Test fun selectedParentsIncludeNestedChildrenAndTheirAttachmentsButNoSiblingProject() =
+        verifySelection("parent", "child")
+
+    @Test fun selectedEscapedParentsAndChildrenKeepAttachmentsAndExcludeUnrelatedHistory() =
+        verifySelection("session:abc", "中文")
+
+    private fun verifySelection(rootId: String, childId: String) {
         val node = verificationNode()
         val src = layout()
         val native = home.parentFile!!.resolve("native-workspaces")
@@ -137,19 +197,19 @@ class BackupContinuityTest {
         src.registry.parentFile!!.mkdirs()
         src.registry.writeText("""{"unit":{"name":"workspace","version":2},"global":{"workspaceIds":["a","b"],"initialized":true},
           "tables":{"workspaces":{
-          "a":{"title":"A","path":${JSONObject.quote(a.path)},"createdAt":"c","updatedAt":"u","sessionIds":["parent"]},
+          "a":{"title":"A","path":${JSONObject.quote(a.path)},"createdAt":"c","updatedAt":"u","sessionIds":["$rootId"]},
           "b":{"title":"B","path":${JSONObject.quote(b.path)},"createdAt":"c","updatedAt":"u","sessionIds":["other"]}}}}""")
         fun catalog(id: String) = """{"type":"subagent/catalog","seq":0,"time":2,"data":{"version":3,"childId":"$id","childCreatedAt":1,"mode":"continuable","label":"task","name":"task"}}"""
         fun save(id: String, parent: String?, row: String) {
             val h = JSONObject(header).put("id", id)
             if (parent != null) h.put("origin", "subagent").put("parentSession", parent).put("delegationDepth", 1)
-            home.resolve(log.replace("/s/", "/$id/")).store(testSessionFrame("$h\n") + testSessionFrame("$row\n"))
+            home.resolve(log.replace("/s/", "/${BackupSessionFormat.segment(id)}/")).store(testSessionFrame("$h\n") + testSessionFrame("$row\n"))
         }
-        save("parent", null, catalog("child"))
-        save("child", "parent", catalog("grandchild"))
-        save("grandchild", "child", """{"type":"user/message","seq":0,"data":{"content":[{"type":"file","attachment":{"name":"doc.txt","attachmentId":"sha256:$hash"}}]}}""")
+        save(rootId, null, catalog(childId))
+        save(childId, rootId, catalog("grandchild"))
+        save("grandchild", childId, """{"type":"user/message","seq":0,"data":{"content":[{"type":"file","attachment":{"name":"doc.txt","attachmentId":"sha256:$hash"}}]}}""")
         save("other", null, event.trim())
-        save("orphan", "parent", event.trim())
+        save("orphan", rootId, event.trim())
         val alias = "attachments/v1/files/ba/$hash/doc.txt"
         home.resolve(alias).store("abc".toByteArray())
         home.resolve("attachments/v1/file-objects/ba/$hash").store("abc".toByteArray())
@@ -159,11 +219,11 @@ class BackupContinuityTest {
         }
         val zip = export()
         ZipFile(zip).use { z ->
-            for (id in listOf("parent", "child", "grandchild")) assertNotNull(z.getEntry(log.replace("/s/", "/$id/")))
-            for (id in listOf("other", "orphan")) assertNull(z.getEntry(log.replace("/s/", "/$id/")))
+            for (id in listOf(rootId, childId, "grandchild")) assertNotNull(z.getEntry(log.replace("/s/", "/${BackupSessionFormat.segment(id)}/")))
+            for (id in listOf("other", "orphan")) assertNull(z.getEntry(log.replace("/s/", "/${BackupSessionFormat.segment(id)}/")))
             assertNotNull(z.getEntry(alias))
         }
-        save("child", "other", catalog("grandchild"))
+        save(childId, "other", catalog("grandchild"))
         assertThrows(DataExport.ExportException::class.java) { export() }
     }
 }

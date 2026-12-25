@@ -12,6 +12,19 @@ abstract interface class PromptJournal {
   Future<void> remove(PromptSubmission item);
 }
 
+/// Available on local hosts with durable receipts. Remote queues remain scoped
+/// to one login and never send files or drafts through the local channel.
+abstract interface class PromptDeliveryJournal {
+  bool get tracksDelivery;
+  String? get receipt;
+  int get unreadable;
+  Future<String> prepare(PromptSubmission item, {
+    required bool retry,
+    required bool queueOnly,
+  });
+  Future<void> complete(String id);
+}
+
 /// Local drafts waiting for a manual send. One instance belongs to one session
 /// in the current host. An outstanding receipt can outlive its chat screen.
 class SessionPromptQueue extends ChangeNotifier {
@@ -30,16 +43,80 @@ class SessionPromptQueue extends ChangeNotifier {
 
   final PromptJournal? _journal;
   final String? memoryOnlyNotice;
-  late final Future<void> ready;
+  late Future<void> ready;
   bool _loadingJournal = false;
   bool _restorationFailed = false;
   bool get restorationFailed => _restorationFailed;
   final _removing = <PromptSubmission>{};
 
+  PromptDeliveryJournal? get _delivery {
+    final journal = _journal;
+    return journal is PromptDeliveryJournal ? journal as PromptDeliveryJournal : null;
+  }
+
+  int get unreadable => _delivery?.unreadable ?? 0;
+  bool _submitting = false;
+  bool get submitting => _submitting;
+  bool get tracksDelivery => _delivery?.tracksDelivery == true;
+  bool get hasReceipt => !_submitting && _delivery?.receipt != null;
+
+  // Shared by controllers which hand this Session over to one another.
+  void setSubmitting(bool value) {
+    _submitting = value;
+    notifyListeners();
+  }
+
+  Future<String> prepare(PromptSubmission item, {
+    required bool retry,
+    required bool queueOnly,
+  }) async {
+    final delivery = _delivery;
+    if (delivery == null || !delivery.tracksDelivery ||
+        (queueOnly && delivery.receipt == null)) return item.requestId!;
+    return delivery.prepare(item, retry: retry, queueOnly: queueOnly);
+  }
+
+  Future<void> complete(String? id) async {
+    final delivery = _delivery;
+    if (id == null || delivery == null || delivery.receipt != id) return;
+    try {
+      await delivery.complete(id);
+    } on Object {
+      // The retained ticket is still shown; a retry can safely use it.
+    }
+  }
+
+  Future<void> forgetReceipt() async {
+    if (!hasReceipt || _loadingJournal) return;
+    setSubmitting(true);
+    try {
+      await complete(_delivery?.receipt);
+      if (_delivery?.receipt == null) startAttempt();
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  Future<void> retryRestore() async {
+    final journal = _journal;
+    if (journal == null || _loadingJournal || _submitting || sending ||
+        _removing.isNotEmpty || (_items.isNotEmpty && !journal.available)) return;
+    _loadingJournal = true;
+    notifyListeners();
+    ready = _restore(journal);
+    await ready;
+  }
+
   Future<void> _restore(PromptJournal journal) async {
     _loadingJournal = true;
     try {
-      _items.addAll(await journal.restore());
+      final recovered = await journal.restore();
+      _restorationFailed = false;
+      final known = _items.map((e) => e.requestId).toSet();
+      _items.addAll(recovered.where((e) => known.add(e.requestId)));
+      if (_items.length > 1 && _items.every((e) => e.requestId != null)) {
+        _items.sort((a, b) => a.requestId!.compareTo(b.requestId!));
+      }
       if (_items.isNotEmpty) _notice = '已找回待发消息，请核对聊天记录后再发送。';
     } on Object {
       // Do not replace an unreadable queue with an empty one.
@@ -126,7 +203,7 @@ class SessionPromptQueue extends ChangeNotifier {
   String? get notice => _notice ?? memoryOnlyNotice ??
       (_journal?.available == false ? '当前版本无法保存队列，退出前请先发送。' : null);
   bool canRemove(PromptSubmission item) =>
-      !identical(item, _sending) && !_removing.contains(item);
+      !_loadingJournal && !identical(item, _sending) && !_removing.contains(item);
 
   PromptSubmission steerAttempt(PromptSubmission item) =>
       _steerAttempts.putIfAbsent(item, item.asSteer);
@@ -188,7 +265,7 @@ class SessionPromptQueue extends ChangeNotifier {
   }
 
   PromptSubmission? begin() {
-    if (sending || _items.isEmpty || _removing.contains(first)) return null;
+    if (_loadingJournal || submitting || sending || _items.isEmpty || _removing.contains(first)) return null;
     _sending = _items.first;
     notifyListeners();
     return _sending;

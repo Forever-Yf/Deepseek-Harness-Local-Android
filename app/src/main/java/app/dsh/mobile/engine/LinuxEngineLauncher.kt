@@ -398,6 +398,7 @@ class LinuxEngineLauncher(private val ctx: Context) {
 
         val envVars = buildList {
             add("PATH=$CONTAINER_PATH")
+            if (AptContainerPolicy.useLegacyMetadata(android.os.Build.VERSION.SDK_INT, option.family == LinuxRootfsCatalog.Family.UBUNTU)) add("DSH_LEGACY_STAT=1")
             // 门脚本据此判断「我在容器里」：容器里 bionic bash/node 一律 exec 不了
             // （musl 的 ld 不认 bionic ELF，内核只报 ENOENT，看着像文件不存在），
             // 必须换成发行版自带的。原生模式不设这两个变量，门脚本行为完全不变。
@@ -723,6 +724,7 @@ class LinuxEngineLauncher(private val ctx: Context) {
 
         val envVars = buildList {
             add("PATH=$CONTAINER_PATH")
+            if (AptContainerPolicy.useLegacyMetadata(android.os.Build.VERSION.SDK_INT, option.family == LinuxRootfsCatalog.Family.UBUNTU)) add("DSH_LEGACY_STAT=1")
             add("HOME=/dsh")
             add("TMPDIR=/tmp")
             add("TERM=xterm-256color")

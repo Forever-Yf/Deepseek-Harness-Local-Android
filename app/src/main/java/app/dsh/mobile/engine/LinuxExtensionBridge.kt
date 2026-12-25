@@ -169,6 +169,21 @@ object LinuxExtensionBridge {
         // Termux 的 openjdk-17 是 JDK;Ubuntu 的主包是 openjdk-17-jdk
         "openjdk-17" to listOf("openjdk-17-jdk"),
         "openjdk-21" to listOf("openjdk-21-jdk"),
+        // Version rows have independent Alpine names. Keep the requested major,
+        // including when that version has no candidate on the selected mirror.
+        "openjdk8" to listOf("openjdk-8-jdk"),
+        "openjdk11" to listOf("openjdk-11-jdk"),
+        "openjdk17" to listOf("openjdk-17-jdk"),
+        "openjdk21" to listOf("openjdk-21-jdk"),
+        "php82" to listOf("php8.2-cli"),
+        "php83" to listOf("php8.3-cli"),
+        "php84" to listOf("php8.4-cli"),
+        "clang15" to listOf("clang-15"),
+        "clang16" to listOf("clang-16"),
+        "clang17" to listOf("clang-17"),
+        "clang18" to listOf("clang-18"),
+        "clang19" to listOf("clang-19"),
+        "clang20" to listOf("clang-20"),
         // Termux 的 ndk-sysroot（bionic）在 glibc 下对应 libc6-dev
         "ndk-sysroot" to listOf("libc6-dev"),
         // Termux 的 readline 含头文件与静态库,对应 Debian 系的 -dev 包

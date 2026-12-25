@@ -27,8 +27,9 @@ class DshApp : Application() {
     internal fun restoreBackup(
         archive: java.io.File, progress: (Int, Int) -> Unit,
         confirm: (String) -> Boolean = { false },
-    ): DataExport.ImportSummary =
-        withEngineStopped {
+    ): DataExport.ImportSummary {
+        DataExport.preflightContainer(archive)
+        return withEngineStopped {
             val codec = EngineConfig.engineRoot(this).resolve(
                 "lib/node_modules/@deepseek-ai/dsh-session-format-catalog/lib/index.js",
             )
@@ -62,6 +63,7 @@ class DshApp : Application() {
             }
             attempt()
         }
+    }
 
     internal fun <T> withEngineStopped(operation: () -> T): T {
         val state = supervisor.state.value

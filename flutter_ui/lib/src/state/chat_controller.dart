@@ -51,6 +51,10 @@ class ChatController extends ChangeNotifier {
   List<PromptSubmission> get queuedSubmissions => _queue.items;
   String? get queueNotice => _queue.notice;
   bool get queueRestoreFailed => _queue.restorationFailed;
+  int get unreadablePrompts => _queue.unreadable;
+  bool get hasReceipt => _queue.hasReceipt;
+  Future<void> retryQueueRestore() => _queue.retryRestore();
+  Future<void> forgetReceipt() => _queue.forgetReceipt();
   Future<void> get queueReady => _queue.ready;
   bool canRemoveQueued(PromptSubmission item) =>
       !_disposed && _queue.canRemove(item);
@@ -263,7 +267,7 @@ class ChatController extends ChangeNotifier {
   };
 
   bool get canSend =>
-      !_queue.loadingMarker && !_queue.needsReselection &&
+      !_queue.loadingMarker && !_queue.needsReselection && !_queue.submitting &&
       permissionKnown &&
       !_permissionWriteInFlight &&
       _hasSession(_state.status);
@@ -299,7 +303,7 @@ class ChatController extends ChangeNotifier {
   bool get canSteer => isBusy && transport is SteeringTransport;
 
   bool get canDispatchQueued =>
-      !_queue.sending &&
+      !_queue.submitting && !_queue.loadingMarker && !_queue.sending &&
       _queue.first != null &&
       queuedDispatchError == null &&
       _state.status == ChatStatus.ready;
@@ -343,7 +347,7 @@ class ChatController extends ChangeNotifier {
         listEquals(pending.attachments, attachments);
     // Keep today's selection and delivery mode. Never reapply a permission
     // captured by a controller that is no longer on screen.
-    final submission = PromptSubmission(
+    var submission = PromptSubmission(
       text: text.trim(),
       requestId: retry ? pending.requestId : PromptSubmission.nextRequestId(),
       modelId: _modelId,
@@ -367,17 +371,40 @@ class ChatController extends ChangeNotifier {
         (_queue.sending ||
             _state.status == ChatStatus.streaming ||
             _state.status == ChatStatus.waitingAction);
+    final durable = _queue.tracksDelivery;
+    if (durable) _queue.setSubmitting(true);
+    var prepared = false;
+    var replay = retry;
     try {
+      if (durable) {
+        final requested = submission.requestId!;
+        final id = await _queue.prepare(
+          submission,
+          // After a process restart there is no in-memory draft to compare.
+          // Native checks the text and ordered file contents before reusing an id.
+          retry: pending == null || retry,
+          queueOnly: queued,
+        );
+        if (id != requested) {
+          replay = true;
+          submission = submission.withRequestId(id);
+        }
+        prepared = true;
+      }
       if (queued) {
         if (!await _queue.enqueue(submission)) {
           _setState(_state.copyWith(error: '待发消息保存失败，原草稿已保留。'));
           return false;
         }
       } else {
+        // A host switch while preparing the receipt must not dispatch into a
+        // stale transport. Keep the draft and receipt for a manual retry.
+        if (_disposed) return false;
         await _dispatch(submission);
         _queue.recordAttempt(attempt);
         _clearPromptNotice();
       }
+      if (durable) await _queue.complete(submission.requestId);
       if (submission.attachments.isNotEmpty) {
         _queue.replaceFiles(attachments.where(
           (file) => !submission.attachments.contains(file),
@@ -390,8 +417,18 @@ class ChatController extends ChangeNotifier {
       _setState(_state.copyWith(error: PromptOutcomeUnknown.notice));
       return false;
     } on Object catch (error) {
+      if (durable && !prepared) {
+        _setState(_state.copyWith(error: '无法保存发送编号，消息未发出，原草稿已保留。'));
+        return false;
+      }
+      // A failed retry says nothing about the first attempt's delivery.
+      if (durable && !queued && !replay && !_disposed) {
+        await _queue.complete(submission.requestId);
+      }
       _setError(error.toString());
       return false;
+    } finally {
+      if (durable) _queue.setSubmitting(false);
     }
   }
 

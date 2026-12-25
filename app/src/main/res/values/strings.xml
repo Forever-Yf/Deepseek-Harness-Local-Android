@@ -2209,4 +2209,8 @@ Only the developer can read it. Not public, not indexed, deleted after 30 days.<
     <string name="runtime_patches_notice">Old engine files saved. Export them from Backup and restore.</string>
     <string name="runtime_patches_saved">Engine changes exported.</string>
     <string name="runtime_patches_failed">Could not export engine changes.</string>
+    <string name="backup_no_content">No restorable DSH data found in this ZIP. Select a backup archive.</string>
+    <string name="backup_preserved_attachments">Repaired %1$d damaged attachment files. The original copies were kept in the private attachments/.dsh-restore folder.</string>
+    <string name="share_web_partial">Only %1$d of %2$d files were imported. Some were empty or unreadable.</string>
+    <string name="backup_flat_log">An incompatible legacy chat log was found. Keep the original and migrate it to the current DSH session format before exporting.</string>
 </resources>

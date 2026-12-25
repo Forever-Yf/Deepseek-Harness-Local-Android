@@ -4687,16 +4687,19 @@ runCatching { (application as DshApp).supervisor.webUrl() }
               if (visible.length !== 1) return 'no-input';
               const el = visible[0];
               const read = () => el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '');
-              const present = () => {
-                const lines = read().split(/\r?\n/);
-                return t.split("\n").every(line => lines.includes(line));
+              const requested = Array.from(new Set(t.split("\n")));
+              const missing = () => {
+                const existing = new Set(read().split(/\r?\n/));
+                return requested.filter(line => !existing.has(line));
               };
-              if (present()) return 'ok';
+              // A previous callback can be lost before another share is appended.
+              const delta = missing().join("\n");
+              if (!delta) return 'ok';
               el.focus();
               if (el.tagName === 'TEXTAREA') {
                 const start = el.value.length;
                 const end = start;
-                const ins = (start ? "\n" : "") + t;
+                const ins = (start ? "\n" : "") + delta;
                 el.setRangeText(ins, start, end, 'end');
                 el.dispatchEvent(new Event('input', { bubbles: true }));
               } else {
@@ -4706,9 +4709,9 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 range.collapse(false);
                 selection.removeAllRanges();
                 selection.addRange(range);
-                document.execCommand('insertText', false, (read().trim() ? "\n" : "") + t);
+                document.execCommand('insertText', false, (read().trim() ? "\n" : "") + delta);
               }
-              return present() ? 'ok' : 'no-input';
+              return missing().length ? 'no-input' : 'ok';
             })();
         """.trimIndent()
         inboxAttempt = attempt

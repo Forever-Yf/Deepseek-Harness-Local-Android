@@ -114,7 +114,10 @@ class PromptSubmission {
   }
 
   /// The same message, delivered as an interjection.
-  PromptSubmission asSteer() => PromptSubmission(
+  PromptSubmission asSteer() => _delivery(requestId, true);
+  PromptSubmission withRequestId(String id) => _delivery(id, steer);
+
+  PromptSubmission _delivery(String? id, bool steering) => PromptSubmission(
     text: text,
     modelId: modelId,
     permission: permission,
@@ -123,8 +126,8 @@ class PromptSubmission {
     applyPermission: applyPermission,
     modelRevision: modelRevision,
     permissionRevision: permissionRevision,
-    steer: true,
-    requestId: requestId,
+    steer: steering,
+    requestId: id,
     attachments: attachments,
   );
 

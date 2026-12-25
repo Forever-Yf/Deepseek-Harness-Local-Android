@@ -190,7 +190,12 @@ class RuntimeInstaller(private val ctx: Context) {
      * 有意的 —— 运行时本身没问题就不该回滚，插件故障归 ProfileGuardian 管。
      * 改动之前先读 docs/RUNTIME_SWAP.md。
      */
-    fun markHealthy() = synchronized(INSTALL_LOCK) { markHealthyLocked() }
+    fun markHealthy(bootId: String? = null) = synchronized(INSTALL_LOCK) {
+        val marker = pendingMarker()
+        if (bootId == null || !marker.isFile || RuntimeTrial.owned(marker.readText().trim(), bootId)) {
+            markHealthyLocked()
+        }
+    }
 
     private fun markHealthyLocked() {
         val marker = pendingMarker()
@@ -225,7 +230,7 @@ class RuntimeInstaller(private val ctx: Context) {
     /**
      * 启动时处理“上次换运行时后从未确认 Healthy”的情况。
      *
-     * 两次启动都未进入 Healthy（或当前 runtimes 不完整）→ 回滚 engine.old；
+     * 两次实际启动都未通过稳定观察窗（或当前 runtimes 不完整）→ 回滚 engine.old；
      * 第一次未确认只累加计数，避免用户强杀 App 造成误回滚。
      */
     private fun recoverPendingHealth(bundled: RuntimeInfo) {
@@ -242,11 +247,13 @@ class RuntimeInstaller(private val ctx: Context) {
             healthPlanFile().delete()
             return
         }
-        val attempts = (runCatching { marker.readText().trim().toInt() }.getOrNull() ?: 0) + 1
+        val trial = runCatching { marker.readText().trim() }.getOrDefault("0")
+        val attempts = RuntimeTrial.failures(trial)
         val currentOk = isRootComplete()
         if (currentOk && attempts < 2) {
-            atomicWriteText(marker, attempts.toString())
-            Log.w(TAG, "runtime pending-health (attempt $attempts); keeping new runtime for one more boot")
+            val paused = RuntimeTrial.pause(attempts.toString())
+            if (trial != paused) atomicWriteText(marker, paused)
+            Log.i(TAG, "runtime pending-health ($attempts failed starts); keeping rollback copy")
             return
         }
         // Do not hand a migrated v3 registry back to a 0.3 reader. Retain both
@@ -464,7 +471,26 @@ class RuntimeInstaller(private val ctx: Context) {
     // Keep the exact old/planned sets until this install survives its first boot.
     private fun prepareHealthCheck(log: SwapLog) {
         atomicWriteText(healthPlanFile(), log.toJson())
-        atomicWriteText(pendingMarker(), "0")
+        atomicWriteText(pendingMarker(), RuntimeTrial.pause("0"))
+    }
+
+    // Charge only a real launch. Explicit stops retain both the rollback data
+    // and the count of earlier crashes, even across an app process restart.
+    internal fun armTrial(bootId: String, isCurrent: () -> Boolean) {
+        synchronized(INSTALL_LOCK) {
+            if (!isCurrent()) throw kotlinx.coroutines.CancellationException("Boot cancelled")
+            val marker = pendingMarker()
+            if (marker.isFile) atomicWriteText(marker, RuntimeTrial.arm(marker.readText().trim(), bootId))
+        }
+    }
+
+    internal fun pauseTrial(bootId: String) {
+        synchronized(INSTALL_LOCK) {
+            val marker = pendingMarker()
+            if (!marker.isFile) return
+            val before = marker.readText().trim()
+            if (RuntimeTrial.owned(before, bootId)) atomicWriteText(marker, RuntimeTrial.pause(before))
+        }
     }
 
     private fun pendingMarker() = File(ctx.filesDir, ".pending-health")

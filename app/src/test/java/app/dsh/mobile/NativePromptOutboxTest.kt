@@ -19,14 +19,73 @@ class NativePromptOutboxTest {
         domain: String = "local",
         session: String = "parent",
         shared: List<String> = emptyList(),
+        previous: String? = null,
+        body: ByteArray = data,
+        retry: Boolean = true,
+        queueOnly: Boolean = false,
+        includeReceipt: Boolean = false,
     ): Any = NativePromptOutbox.run(root, MethodCall("queuedPrompt", mapOf(
         "domain" to domain,
         "sessionId" to session,
         "id" to id,
         "action" to action,
         "payload" to data,
+        "previous" to previous,
+        "body" to body,
+        "retry" to retry,
+        "queueOnly" to queueOnly,
+        "includeReceipt" to includeReceipt,
         "shared" to shared,
     )))
+
+    @Test
+    fun receiptSurvivesReopenWithoutSavingTheDirectMessage() {
+        val root = Files.createTempDirectory("direct-retry").toFile()
+        val a = "native-q-1234"
+        val b = "native-q-5678"
+        fun receipt(domain: String = "local", session: String = "parent") =
+            (op(root, "list", domain = domain, session = session, includeReceipt = true) as Map<*, *>)["receipt"]
+        try {
+            assertEquals(a, op(root, "prepare", a))
+            assertEquals(a, receipt())
+            val record = File(root, "native-outbox").listFiles()!!.single().listFiles()!!.single()
+            assertFalse(record.readText().contains(String(data)))
+            assertEquals(emptyList<String>(), op(root, "list"))
+            org.junit.Assert.assertNull(receipt(domain = "different"))
+            org.junit.Assert.assertNull(receipt(session = "other"))
+            assertEquals(a, op(root, "prepare", b, previous = a))
+            assertEquals(b, op(root, "prepare", b, previous = a, body = "edited".toByteArray()))
+            op(root, "complete", a)
+            assertEquals(b, receipt())
+            op(root, "complete", b)
+            org.junit.Assert.assertNull(receipt())
+            assertEquals(a, op(root, "prepare", a))
+            assertEquals(b, op(root, "prepare", b, previous = a, retry = false))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun queuedRetryKeepsOneTicketAndCannotOverwriteAnExistingItem() {
+        val root = Files.createTempDirectory("queued-retry").toFile()
+        try {
+            val a = "native-q-1234"
+            val b = "native-q-2234"
+            op(root, "prepare", a)
+            assertEquals(a, op(root, "prepare", b, previous = a, queueOnly = true))
+            op(root, "save", a)
+            val index = op(root, "list", includeReceipt = true) as Map<*, *>
+            assertEquals(listOf(a), index["ids"])
+            org.junit.Assert.assertNull(index["receipt"])
+            assertTrue(runCatching { op(root, "prepare", a) }.isFailure)
+            assertArrayEquals(data, op(root, "read", a) as ByteArray)
+            assertEquals(b, op(root, "prepare", b, queueOnly = true))
+            assertEquals(listOf(a), op(root, "list"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 
     @Test
     fun durableEntriesAreOrderedAndScopedAndAnIncompleteWriteIsNotAQueueEntry() {

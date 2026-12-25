@@ -3,9 +3,9 @@ import 'package:flutter/services.dart';
 import '../model/composer_model.dart';
 import '../state/session_prompt_queue.dart';
 
-/// Only explicit local queue entries are saved. No remotely connected device,
-/// composer selection, session credentials or attachment paths enter this store.
-class NativePromptJournal implements PromptJournal {
+/// Only explicitly queued local messages persist content. Ordinary sends retain
+/// a device-local ticket and digest until the delivery outcome is known.
+class NativePromptJournal implements PromptJournal, PromptDeliveryJournal {
   NativePromptJournal(this.domain, this.sessionId);
 
   final String domain;
@@ -13,6 +13,50 @@ class NativePromptJournal implements PromptJournal {
   static const _channel = MethodChannel('app.dsh.mobile/native_chat');
   static const _codec = StandardMessageCodec();
   bool _available = true;
+  bool _receipts = false;
+  String? _receipt;
+  int _unreadable = 0;
+
+  @override
+  bool get tracksDelivery => _receipts && _available;
+  @override
+  String? get receipt => _receipt;
+  @override
+  int get unreadable => _unreadable;
+
+  @override
+  Future<String> prepare(PromptSubmission item, {
+    required bool retry,
+    required bool queueOnly,
+  }) async {
+    // Exclude transient file handles, request id, permission and steering mode.
+    // Re-selecting identical files after restart must still match the same send.
+    final payload = _codec.encodeMessage([
+      item.text,
+      for (final file in item.attachments) [file.name, file.bytes],
+    ])!;
+    final chosen = await _invoke('prepare', {
+      'id': item.requestId,
+      'body': Uint8List.sublistView(payload),
+      'previous': _receipt,
+      'retry': retry,
+      'queueOnly': queueOnly,
+    });
+    if (chosen is! String || (chosen != item.requestId && chosen != _receipt)) {
+      throw StateError('Invalid delivery ticket');
+    }
+    if (!queueOnly) _receipt = chosen;
+    return chosen;
+  }
+
+  @override
+  Future<void> complete(String id) async {
+    if (_receipt != id) return;
+    if (await _invoke('complete', {'id': id}) != true) {
+      throw StateError('Could not clear delivery ticket');
+    }
+    if (_receipt == id) _receipt = null;
+  }
 
   @override
   bool get available => _available;
@@ -27,9 +71,14 @@ class NativePromptJournal implements PromptJournal {
 
   @override
   Future<List<PromptSubmission>> restore() async {
-    final Object? ids;
+    Object? ids;
     try {
-      ids = await _invoke('list');
+      ids = await _invoke('list', {'includeReceipt': true});
+      if (ids is Map) {
+        _receipt = ids['receipt'] as String?;
+        _receipts = true;
+        ids = ids['ids'];
+      }
     } on MissingPluginException {
       _available = false;
       return const [];
@@ -41,32 +90,42 @@ class NativePromptJournal implements PromptJournal {
     }
     if (ids is! List) throw const FormatException('Invalid outbox index');
     final items = <PromptSubmission>[];
-    for (final id in ids.cast<String>()) {
-      final bytes = await _invoke('read', {'id': id}) as Uint8List;
-      final value = _codec.decodeMessage(ByteData.sublistView(bytes));
-      if (value is! Map || value['version'] != 1 || value['id'] != id) {
-        throw const FormatException('Invalid queued message');
+    _unreadable = 0;
+    for (final id in ids) {
+      try {
+        items.add(await _read(id as String));
+      } on Object {
+        // Leave the unreadable record in place; other drafts remain usable.
+        _unreadable++;
       }
-      final files = (value['files'] as List).cast<Map>();
-      items.add(PromptSubmission(
-        requestId: id,
-        text: value['text'] as String,
-        permission: ComposerPermission.values.byName(value['permission'] as String),
-        modelId: value['modelId'] as String?,
-        reasoningEffort: value['effort'] as String?,
-        applyPermission: value['applyPermission'] as bool,
-        applyModel: value['applyModel'] as bool,
-        attachments: [
-          for (final file in files)
-            PromptAttachment(
-              id: file['id'] as String,
-              name: file['name'] as String,
-              bytes: file['bytes'] as Uint8List,
-            ),
-        ],
-      ));
     }
     return items;
+  }
+
+  Future<PromptSubmission> _read(String id) async {
+    final bytes = await _invoke('read', {'id': id}) as Uint8List;
+    final value = _codec.decodeMessage(ByteData.sublistView(bytes));
+    if (value is! Map || value['version'] != 1 || value['id'] != id) {
+      throw const FormatException('Invalid queued message');
+    }
+    final files = (value['files'] as List).cast<Map>();
+    return PromptSubmission(
+      requestId: id,
+      text: value['text'] as String,
+      permission: ComposerPermission.values.byName(value['permission'] as String),
+      modelId: value['modelId'] as String?,
+      reasoningEffort: value['effort'] as String?,
+      applyPermission: value['applyPermission'] as bool,
+      applyModel: value['applyModel'] as bool,
+      attachments: [
+        for (final file in files)
+          PromptAttachment(
+            id: file['id'] as String,
+            name: file['name'] as String,
+            bytes: file['bytes'] as Uint8List,
+          ),
+      ],
+    );
   }
 
   @override

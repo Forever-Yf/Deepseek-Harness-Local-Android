@@ -35,12 +35,13 @@ import java.io.File
  * 同名文件加时间戳后缀。用户连着分享三个 `report.pdf` 不能只剩一个。
  */
 class ShareInboxActivity : Activity() {
+    private data class CopyResult(val saved: Int, val total: Int)
     private lateinit var batch: String
     private var native = false
     private var owner: String? = null
     private var forwarded = false
     private var resumed = false
-    private var copy: java.util.concurrent.CompletableFuture<Boolean>? = null
+    private var copy: java.util.concurrent.CompletableFuture<CopyResult>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -58,8 +59,8 @@ class ShareInboxActivity : Activity() {
         owner = if (savedInstanceState == null) NativeChatActivity.sharedDraftSession()
                 else savedInstanceState.getString("owner")
         @Suppress("UNCHECKED_CAST")
-        val retained = lastNonConfigurationInstance as? java.util.concurrent.CompletableFuture<Boolean>
-        val result = retained ?: java.util.concurrent.CompletableFuture<Boolean>()
+        val retained = lastNonConfigurationInstance as? java.util.concurrent.CompletableFuture<CopyResult>
+        val result = retained ?: java.util.concurrent.CompletableFuture<CopyResult>()
         copy = result
         result.thenRun { runOnUiThread { forwardIfReady() } }
         if (retained == null) {
@@ -72,6 +73,7 @@ class ShareInboxActivity : Activity() {
                             SharedDraftFiles.Source(resolveName(uri)) { contentResolver.openInputStream(uri) }
                         }
                         SharedDraftFiles.stage(File(noBackupFilesDir, "shared-drafts"), batch, owner, sources)
+                        CopyResult(uris.size, uris.size)
                     } else {
                         val saved = ArrayList<String>(uris.size)
                         synchronized(webCopies) {
@@ -81,9 +83,9 @@ class ShareInboxActivity : Activity() {
                             }
                             appendPending(saved)
                         }
-                        require(saved.isNotEmpty())
+                        CopyResult(saved.size, uris.size)
                     }
-                }.isSuccess)
+                }.getOrElse { CopyResult(0, uris.size) })
             }.start()
         }
     }
@@ -114,7 +116,14 @@ class ShareInboxActivity : Activity() {
         if (!result.isDone || !resumed || forwarded || isFinishing || isDestroyed) return
         forwarded = true
         try {
-            if (result.join()) {
+            val copied = result.join()
+            if (copied.saved > 0) {
+                if (copied.saved < copied.total) {
+                    android.widget.Toast.makeText(
+                        this, getString(R.string.share_web_partial, copied.saved, copied.total),
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                }
                 if (native) NativeChatActivity.openSharedDraft(this, batch)
                 else startActivity(Intent(this, MainActivity::class.java).apply {
                     action = ACTION_WEB_INBOX
