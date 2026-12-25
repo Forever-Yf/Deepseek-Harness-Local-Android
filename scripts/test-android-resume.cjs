@@ -32,10 +32,12 @@ for (const scenario of ["unchanged", "remount", "dispose", "quiet", "both-events
   };
   apply({ connection: {state:snap("connected"), generation:snap({id:1}), reconnect(){requests.push(now);}},
     get:()=>workspace, effect(f){dispose=f();} });
+  assert.equal(win.__dshInboxTarget(), "");
   assert.equal(win.__dshOpenNativeSession("new"),"retry");
   catalog.byId.new={};
   assert.equal(win.__dshOpenNativeSession("new"),"selected:new");
   assert.equal(win.__dshOpenNativeSession("old"),"unavailable");
+  assert.equal(win.__dshInboxTarget(), "new");
   if (scenario==="remount") flow={};
   doc.visibilityState="hidden"; now=79999; handlers.visibilitychange();
   now=100000; doc.visibilityState="visible";
@@ -51,6 +53,7 @@ for (const scenario of ["unchanged", "remount", "dispose", "quiet", "both-events
   assert.equal(requests.length, scenario==="quiet" ? 1 : 0, scenario);
   if (scenario!=="dispose") dispose();
   assert.equal(timer,null);
+  assert.equal(win.__dshInboxTarget, undefined);
 }
 console.log("PASS reconnect lifecycle and native session handoff");
 
@@ -59,7 +62,8 @@ console.log("PASS reconnect lifecycle and native session handoff");
   const activity = readFileSync(__dirname + "/../app/src/main/java/app/dsh/mobile/MainActivity.kt", "utf8");
   const method = activity.split("private fun deliverInboxFiles(")[1];
   const source = method.split('val js = """')[1].split('""".trimIndent()')[0];
-  assert(source.includes('$jsText'));
+  const target = method.split('val readTarget = """')[1].split('""".trimIndent()')[0];
+  assert(source.includes('$jsText') && source.includes('$jsOwner') && source.includes('$jsIds'));
   for (const tagName of ["DIV", "TEXTAREA"]) {
     const element = {
       tagName, isContentEditable: tagName === "DIV", innerText: "draft", value: "draft",
@@ -80,12 +84,33 @@ console.log("PASS reconnect lifecycle and native session handoff");
       },
       window: { getSelection() { return {removeAllRanges(){}, addRange(){}}; } },
     };
-    const deliver = paths => vm.runInNewContext(source.replace('$jsText',
-      () => JSON.stringify(paths.map(p => "[received] " + p).join("\n"))), ctx);
+    let sessionId = "chat-a";
+    ctx.window.localStorage = { getItem: () => JSON.stringify({ sessionId }) };
+    const readTarget = () => JSON.parse(JSON.stringify(vm.runInNewContext(target, ctx)));
+    assert.deepEqual(readTarget(), ["chat-a", []]);
+    const id = path => "id-" + path.split("/").pop();
+    const deliver = (paths, owner = sessionId) => vm.runInNewContext(source
+      .replace('$jsOwner', () => JSON.stringify(owner))
+      .replace('$jsIds', () => JSON.stringify(paths.map(id)))
+      .replace('$jsText', () => JSON.stringify(paths.map(p => "[received] " + p).join("\n"))), ctx);
     const a = "/inbox/A.pdf", b = "/inbox/B.pdf";
     for (const batch of [[a], [a], [a, b], [a, b]]) assert.equal(deliver(batch), "ok");
     assert.equal(tagName === "DIV" ? element.innerText : element.value,
       "draft\n[received] " + a + "\n[received] " + b);
+    // Lost Android callback, same DOM node backing a different draft.
+    element.innerText = element.value = "draft-b";
+    sessionId = "chat-b";
+    const c = "/inbox/C.pdf";
+    assert.deepEqual(readTarget(), ["chat-b", [id(a), id(b)]]);
+    assert.equal(deliver([a, b], "chat-a"), "changed");
+    const seen = new Set(readTarget()[1]);
+    assert.equal(deliver([a, b, c].filter(path => !seen.has(id(path)))), "ok");
+    assert.equal(tagName === "DIV" ? element.innerText : element.value,
+      "draft-b\n[received] " + c);
+    element.focus = () => { sessionId = "chat-c"; };
+    assert.equal(deliver(["/inbox/D.pdf"]), "changed");
+    assert.equal(tagName === "DIV" ? element.innerText : element.value,
+      "draft-b\n[received] " + c);
     ctx.document.querySelectorAll = () => [];
     assert.equal(deliver([a]), "no-input");
   }

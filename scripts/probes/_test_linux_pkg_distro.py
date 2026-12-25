@@ -158,7 +158,11 @@ def apt_dpkg_from_cache(src):
     for lit in code_string_literals(src):
         if 'archives' not in lit or 'dpkg' not in lit or '-i' not in lit:
             continue
-        if re.search(r'apt/archives/\*\.deb', lit) is None:
+        if '$archives/*.deb' not in lit:
+            continue
+        if 'Dir::Cache::archives=$archives/' not in src or 'AptContainerPolicy.newArchivePath()' not in src:
+            continue
+        if '/var/cache/apt/archives/*.deb' in src or 'mkdir $archives' not in src:
             continue
         # -i 与 --install 是同义写法，两种都认；认的是「把 deb 交给 dpkg 装」这个动作
         if re.search(r'dpkg\s+(?:--[\w-]+\s+)*(?:-i|--install)\b', lit) is None:

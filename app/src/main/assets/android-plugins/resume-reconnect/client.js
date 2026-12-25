@@ -329,6 +329,18 @@ window.__ModuleLoader__.load({
         }
       }
       window.__dshOpenNativeSession = openNativeSession;
+      // Read the live selection during a draft handoff. Persisted selection can
+      // still describe the previous session during a UI transition.
+      function inboxTarget() {
+        if (!handoffActive) return "";
+        try {
+          var selected = ctx.get("uiWorkspace").selection.getSnapshot();
+          return typeof selected.sessionId === "string" ? selected.sessionId : "";
+        } catch (_) {
+          return "";
+        }
+      }
+      window.__dshInboxTarget = inboxTarget;
 
       /**
        * 诊断快照 —— 给端到端测试读，不参与业务逻辑。
@@ -385,6 +397,7 @@ window.__ModuleLoader__.load({
           if (pendingCheck !== null) clearTimeout(pendingCheck);
           pendingCheck = null;
           watchedFlow = null;
+          if (window.__dshInboxTarget === inboxTarget) delete window.__dshInboxTarget;
           if (window.__dshOpenNativeSession === openNativeSession) delete window.__dshOpenNativeSession;
           if (watchTimer != null) clearInterval(watchTimer);
           if (streamObserver !== null) {

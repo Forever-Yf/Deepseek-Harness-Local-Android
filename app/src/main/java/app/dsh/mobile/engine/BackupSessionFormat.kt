@@ -34,6 +34,14 @@ internal object BackupSessionFormat {
         }
     }
 
+    private val escaped = Regex("~([0-9A-F]{4})")
+
+    /** Only accept canonical names. The result is a registry key, never a path component. */
+    fun sessionId(folder: String): String? {
+        val id = escaped.replace(folder) { it.groupValues[1].toInt(16).toChar().toString() }
+        return id.takeIf { it.isNotEmpty() && segment(it) == folder }
+    }
+
     fun flatLog(path: String): Boolean = path.startsWith("sessions/") && path.count { it == '/' } == 2 &&
         (path.endsWith(".jsonl") || path.endsWith(".jsonl.zstd"))
 

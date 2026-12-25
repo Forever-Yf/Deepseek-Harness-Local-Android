@@ -303,7 +303,7 @@ class _ComposerState extends State<Composer> {
             if (controller.queueRestoreFailed || controller.unreadablePrompts > 0)
               Wrap(children: [
                 Text(controller.queueRestoreFailed
-                    ? '待发队列读取失败，原文件已保留。'
+                    ? '待发队列和上次发送记录读取失败。为避免重复发送，请重新读取后核对会话。'
                     : '有 ${controller.unreadablePrompts} 条待发消息暂时无法读取，原文件已保留。'),
                 TextButton(
                   key: const ValueKey('retry-prompt-restore'),
@@ -311,7 +311,7 @@ class _ComposerState extends State<Composer> {
                   child: const Text('重新读取'),
                 ),
               ]),
-            if (controller.hasReceipt)
+            if (controller.hasReceipt && !controller.queueRestoreFailed)
               Wrap(children: [
                 Text(controller.invalidReceipt
                     ? '上次发送记录损坏，无法判断是否送达。请先查看会话再决定是否重发。'

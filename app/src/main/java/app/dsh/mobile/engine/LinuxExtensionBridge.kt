@@ -470,6 +470,15 @@ object LinuxExtensionBridge {
      */
     fun label(family: LinuxRootfsCatalog.Family): String =
         if (family == LinuxRootfsCatalog.Family.UBUNTU) "Ubuntu" else "Alpine"
+
+    fun availableVersions(
+        ext: ExtensionManager.Extension,
+        family: LinuxRootfsCatalog.Family,
+    ): List<ExtensionManager.ExtVersion> {
+        if (ext.apkUrl.isNotBlank() || unavailableReason(ext, family) != null) return emptyList()
+        return ext.versions.filter { !resolvePackages(ext, it.id, family).isNullOrEmpty() }
+    }
+
     /**
      * 把「选中的版本」解析成实际要装的包名列表（并按发行版映射）。
      *

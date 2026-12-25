@@ -58,6 +58,21 @@ class SessionListRebuildTest {
         assertTrue(home.list()!!.none { it.startsWith("dsh-") })
     }
 
+    @Test fun replayChecksCanonicalUtf16EscapesIncludingDotAndLiteralTilde() {
+        val ids = listOf("session:demo", "中文", "😀", "session.456", "node_modules", ".", "..", "~002E", "a/b")
+        val files = ids.map { id ->
+            val folder = BackupSessionFormat.segment(id)
+            assertEquals(id, BackupSessionFormat.sessionId(folder))
+            log(folder).apply { writeText(lines(id).joinToString("")) }
+        }
+        val mismatches = listOf("~0041" to "A", "~003a" to ":", "wrong" to "中文").map { (folder, id) ->
+            log(folder).apply { writeText(lines(id).joinToString("")) }
+        }
+        val result = SessionListRebuild.inspect(node(), home, home, files + mismatches)
+        assertEquals(files.toSet(), result.keys)
+        assertTrue(result.values.all { it.title == "新标题" })
+    }
+
     @Test fun replaysConcatenatedZstdFrames() {
         val node = node()
         val version = ProcessBuilder(node.path, "-p", "process.versions.node").start()

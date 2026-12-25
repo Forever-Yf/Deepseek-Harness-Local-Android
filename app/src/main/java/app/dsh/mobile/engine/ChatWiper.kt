@@ -5,6 +5,9 @@ import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -38,8 +41,8 @@ import java.util.Locale
  *
  * ## 安全边界
  *
- * 1. **删除前必备份**：`workspace.json` 拷一份带时间戳的副本到 `storages/`，
- *    并把被删的会话文件**移动**（不是 unlink）到 `sessions/.trash-<时间戳>/`
+ * 1. **删除前必备份**：`workspace.json` 拷一份带时间戳的副本到生效的登记目录，
+ *    并把被删的会话文件**移动**（不是 unlink）到 `.trash-sessions/<时间戳>-<模式>-<随机标识>/`
  *    下，保留 [TRASH_KEEP_DAYS] 天。删错了还能捞回来。
  * 2. **只删会话本体，不碰工作区**：工作区条目（用户手建的目录）保留，只把
  *    `sessionIds` 里对应项摘掉。清空全部时同理 —— 工作区壳还在，只是没有对话。
@@ -50,7 +53,6 @@ import java.util.Locale
 object ChatWiper {
 
     private const val TAG = "ChatWiper"
-    private const val REGISTRY = "storages/workspace.json"
     private const val SESSIONS = "sessions"
     private const val SESSION_FILE = "session.v4.jsonl.zstd"
 
@@ -90,63 +92,27 @@ object ChatWiper {
      *
      * **必须在后台线程调用**（会遍历目录 + 读投影缓存）。
      */
-    fun list(ctx: Context): Snapshot {
-        val home = EngineConfig.dshHome(ctx)
-        val root = registryOf(home)
+    fun list(ctx: Context): Snapshot = list(EngineConfig.dshHome(ctx))
+
+    internal fun list(home: File): Snapshot {
+        val registry = BackupStorage.registry(home)
+        val root = registryOf(registry)
         val registered = registeredIds(root)
         val archived = archivedIds(root)
+        val cache = File(registry.parentFile, "session_projcache/sessions")
         val out = ArrayList<Item>()
-        val seen = HashSet<String>()
-        val sessionsRoot = File(home, SESSIONS)
-
-        sessionsRoot.listFiles()?.forEach { top ->
-            if (!top.isDirectory) return@forEach
-            // ⚠️ 必须跳过回收站目录本身。
-            //
-            // 回收站就建在 `sessions/` 下（`.trash-<stamp>-<mode>/`），里面是
-            // `<session-id>/session.v4.jsonl.zstd` —— 与正常布局长得一模一样。
-            // 不排除的话，用户刚删掉的对话会**重新出现在列表里**（离线复刻脚本
-            // 抓到的真 bug：清空全部之后 list 仍返回 1 条）。
-            if (top.name.startsWith(TRASH_PREFIX)) return@forEach
-            // 布局一（当前）：sessions/<cwd-slug>/<session-id>/
-            // 布局二（极早期）：sessions/<cwd-slug>/<session-id>.jsonl
-            val nested = top.listFiles() ?: return@forEach
-            for (child in nested) {
-                val (id, file) = when {
-                    child.isDirectory -> {
-                        val f = File(child, SESSION_FILE)
-                        if (!f.isFile) continue
-                        child.name to f
-                    }
-                    child.isFile && child.name.endsWith(".jsonl") ->
-                        child.name.removeSuffix(".jsonl") to child
-                    else -> continue
-                }
-                if (!seen.add(id)) continue
-                val meta = metaOf(home, id)
-                out += Item(
-                    sessionId = id,
-                    file = file,
-                    title = meta.first,
-                    cwd = meta.second,
-                    updatedAt = file.lastModified(),
-                    bytes = sizeOf(file),
-                    archived = id in archived,
-                )
-            }
-        }
-
-        // 注册表里有、磁盘上没有的幽灵条目：也列出来，让用户能清掉
-        val ghosts = registered.filter { it !in seen }
-        for (id in ghosts) {
-            val meta = metaOf(home, id)
+        val files = scan(home)
+        val ghosts = registered - files.keys
+        for (id in files.keys + ghosts) {
+            val log = files[id]?.firstOrNull()?.log
+            val meta = ChatProjectionMetadata.read(cache, id)
             out += Item(
                 sessionId = id,
-                file = null,
-                title = meta.first,
-                cwd = meta.second,
-                updatedAt = 0L,
-                bytes = 0L,
+                file = log,
+                title = meta?.title ?: id,
+                cwd = meta?.cwd.orEmpty(),
+                updatedAt = log?.lastModified() ?: 0L,
+                bytes = log?.length() ?: 0L,
                 archived = id in archived,
             )
         }
@@ -202,72 +168,96 @@ object ChatWiper {
 
     // ── 内部 ────────────────────────────────────────────────────────────────
 
-    /**
-     * 真正的删除流程。调用方**必须先停引擎**。
-     *
-     * @param mode 仅用于归档目录命名与日志，便于事后追查是单删还是清空
-     */
-    private fun run(ctx: Context, ids: Set<String>, mode: String): Int {
-        val home = EngineConfig.dshHome(ctx)
+    private data class Entry(val source: File, val log: File)
+
+    // Only the top-level sessions link may point at shared storage. A failed
+    // directory listing is not evidence that all registered chats are missing.
+    private fun scan(home: File): Map<String, List<Entry>> {
+        val sessions = File(home, SESSIONS)
+        if (Files.notExists(sessions.toPath(), NOFOLLOW_LINKS)) return emptyMap()
+        val result = linkedMapOf<String, MutableList<Entry>>()
+        fun add(id: String, source: File, log: File) {
+            result.getOrPut(id) { mutableListOf() }.add(Entry(source, log))
+        }
+        fun list(dir: File) = dir.listFiles() ?: throw IOException("Cannot list session directory")
+        fun inspect(child: File) {
+            if (Files.isSymbolicLink(child.toPath())) throw IOException("Unexpected session link")
+            if (child.isFile && child.name.endsWith(".jsonl")) {
+                add(child.name.removeSuffix(".jsonl"), child, child)
+            } else if (child.isDirectory) {
+                val current = File(child, SESSION_FILE)
+                val log = if (Files.notExists(current.toPath(), NOFOLLOW_LINKS)) {
+                    // A legacy generation is still on disk, never a registry-only entry.
+                    list(child).firstOrNull { BackupSessionFormat.isGeneration(it.name) } ?: return
+                } else current
+                if (!Files.isRegularFile(log.toPath(), NOFOLLOW_LINKS)) throw IOException("Invalid session log")
+                val id = BackupSessionFormat.sessionId(child.name) ?: throw IOException("Invalid session directory")
+                add(id, child, log)
+            }
+        }
+        list(sessions).forEach { top ->
+            if (top.name.startsWith(TRASH_PREFIX)) return@forEach
+            if (Files.isSymbolicLink(top.toPath())) throw IOException("Unexpected project link")
+            if (top.isDirectory) list(top).forEach { inspect(it) } else inspect(top)
+        }
+        return result
+    }
+
+    private fun run(ctx: Context, ids: Set<String>, mode: String): Int =
+        wipe(EngineConfig.dshHome(ctx), ids, mode)
+
+    /** Caller stops the engine before taking this fresh, complete snapshot. */
+    internal fun wipe(
+        home: File,
+        ids: Set<String>,
+        mode: String,
+        write: (File, JSONObject) -> Unit = ::writeAtomically,
+        move: (File, File) -> Boolean = SessionTrash::move,
+    ): Int {
+        val registryFile = BackupStorage.registry(home)
+        val root = registryOf(registryFile)
+        val files = scan(home)
+        val registered = registeredIds(root)
+        val selected = ids.intersect(registered)
+        if (selected.isNotEmpty()) backupRegistry(registryFile)
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        // ★回收站必须建在 sessions/ **之外**（v1.7.7）：引擎会递归扫描 sessions/ 下所有
-        //   session.v4.jsonl.zstd，并用文件头 cwd 反推它应该在哪个 cwd-slug 目录里，
-        //   建在里面的回收站会让它报 corrupt session log → dsh-workspace 激活失败 →
-        //   workspaceRegistry / session-controller / ui-deliverables 全部 pending。
-        //   详见 SessionTrash 的类注释（真机 2026-11-12 事故）。
         val trash = SessionTrash.newDir(home, stamp, mode)
-        var moved = 0
-        var registryRemoved = 0
-
-        // ① 移动会话本体到回收站（移动而非 unlink：用户可能误删）
-        val sessionsRoot = File(home, SESSIONS)
-        sessionsRoot.listFiles()?.forEach { top ->
-            if (!top.isDirectory || top.name.startsWith(TRASH_PREFIX)) return@forEach
-            val nested = top.listFiles() ?: return@forEach
-            for (child in nested) {
-                val id = when {
-                    child.isDirectory -> child.name
-                    child.isFile && child.name.endsWith(".jsonl") -> child.name.removeSuffix(".jsonl")
-                    else -> continue
-                }
-                if (id !in ids) continue
-                val dest = File(trash, id)
-                val ok = runCatching {
-                    trash.mkdirs()
-                    if (!child.renameTo(dest)) {
-                        // 跨文件系统 rename 会失败：退化成 copy + delete
-                        child.copyRecursively(dest, overwrite = true)
-                        child.deleteRecursively()
-                    }
-                    true
-                }.getOrElse {
-                    Log.w(TAG, "move $id to trash failed: ${it.message}")
-                    false
-                }
-                if (ok) moved++
+        // A selected registry-only entry has no file to move. Duplicate logs
+        // for a single id are ambiguous and must remain untouched.
+        val removed = (selected - files.keys).toMutableSet()
+        val transfers = mutableListOf<Pair<File, File>>()
+        for (id in ids) {
+            val entry = files[id]?.singleOrNull() ?: continue
+            val source = entry.source
+            val dest = File(trash, source.name)
+            val moved = runCatching {
+                (trash.mkdirs() || Files.isDirectory(trash.toPath(), NOFOLLOW_LINKS)) &&
+                    move(source, dest) && Files.notExists(source.toPath(), NOFOLLOW_LINKS) &&
+                    Files.exists(dest.toPath(), NOFOLLOW_LINKS)
+            }.getOrElse {
+                Log.w(TAG, "move to trash failed: ${it.message}")
+                false
+            }
+            if (moved) {
+                transfers.add(source to dest)
+                removed += id
             }
         }
 
-        // ② 清注册表引用（会话 id 从每个工作区的 sessionIds 与归档表里摘掉）
-        val registryFile = File(home, REGISTRY)
-        if (registryFile.isFile) {
-            val root = runCatching { JSONObject(registryFile.readText()) }.getOrNull()
-            if (root == null) {
-                Log.e(TAG, "registry unreadable, skipped id cleanup")
-            } else {
-                registryRemoved = pruneRegistry(root, ids)
-                if (registryRemoved > 0) {
-                    backupRegistry(registryFile)
-                    writeAtomically(registryFile, root)
-                }
+        try {
+            if (root != null && pruneRegistry(root, removed) > 0) write(registryFile, root)
+        } catch (failure: Exception) {
+            // Do not leave active references pointing at trash after a failed commit.
+            // A concurrent replacement must never be overwritten during rollback.
+            for ((source, dest) in transfers.asReversed()) {
+                runCatching {
+                    if (!SessionTrash.move(dest, source)) throw IOException("Cannot restore session from trash")
+                }.onFailure { failure.addSuppressed(it) }
             }
+            throw failure
         }
-
-        Log.i(
-            TAG,
-            "$mode: requested=${ids.size} filesMoved=$moved registryEntries=$registryRemoved trash=${trash.name}",
-        )
-        return maxOf(moved, registryRemoved)
+        Log.i(TAG, "$mode: requested=${ids.size} removed=${removed.size} trash=${trash.name}")
+        return removed.size
     }
 
     /** 从注册表里摘掉给定会话 id，返回摘掉的条目数。 */
@@ -316,30 +306,29 @@ object ChatWiper {
     }
 
     private fun backupRegistry(file: File) {
-        runCatching {
-            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-            file.copyTo(File(file.parentFile, "workspace.json.before-wipe-$stamp"), overwrite = true)
-        }.onFailure { Log.w(TAG, "registry backup failed: ${it.message}") }
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val backup = File.createTempFile("workspace.json.before-wipe-$stamp-", ".json", file.parentFile)
+        file.inputStream().use { input -> backup.outputStream().use { output -> input.copyTo(output) } }
     }
 
     private fun writeAtomically(file: File, root: JSONObject) {
-        val tmp = File(file.parentFile, ".workspace.json.wipe-tmp")
-        runCatching {
+        val tmp = File.createTempFile(".workspace.json.wipe-tmp-", ".json", file.parentFile)
+        try {
             tmp.writeText(root.toString(2) + "\n", StandardCharsets.UTF_8)
-            if (!tmp.renameTo(file)) {
-                tmp.copyTo(file, overwrite = true)
-                tmp.delete()
-            }
-        }.onFailure {
-            runCatching { tmp.delete() }
-            Log.e(TAG, "registry write failed: ${it.message}", it)
+            if (!tmp.renameTo(file)) throw IOException("Cannot update workspace registry")
+        } finally {
+            tmp.delete()
         }
     }
 
-    private fun registryOf(home: File): JSONObject? {
-        val f = File(home, REGISTRY)
-        if (!f.isFile) return null
-        return runCatching { JSONObject(f.readText()) }.getOrNull()
+    private fun registryOf(file: File): JSONObject? {
+        if (Files.notExists(file.toPath(), NOFOLLOW_LINKS)) return null
+        return JSONObject(file.readText()).also {
+            WorkspaceRegistrySchema.validate(it)
+            if (it.optJSONObject("global")?.has("pendingMutation") == true) {
+                throw IOException("Workspace registry has a pending change")
+            }
+        }
     }
 
     private fun registeredIds(root: JSONObject?): Set<String> {
@@ -353,6 +342,10 @@ object ChatWiper {
                 }
             }
         }
+        for (key in listOf("archivedSessionIds", "pinnedSessionIds")) {
+            val arr = root.optJSONObject("global")?.optJSONArray(key) ?: continue
+            for (i in 0 until arr.length()) arr.optString(i).takeIf(String::isNotBlank)?.let(out::add)
+        }
         return out
     }
 
@@ -364,25 +357,6 @@ object ChatWiper {
             arr.optString(i).takeIf(String::isNotBlank)?.let(out::add)
         }
         return out
-    }
-
-    /**
-     * 从投影缓存读标题与 cwd；拿不到就用 id 兜底。
-     *
-     * 引擎在 `storages/session_projcache/sessions/<id>.json` 缓存会话元数据
-     * （明文 JSON）。读它比解压 `.zstd` 快三个数量级 —— 这是本功能敢做「列全部」
-     * 的前提（`ChatRecovery` 里同样的取舍）。
-     */
-    private fun metaOf(home: File, sessionId: String): Pair<String, String> {
-        val cache = File(home, "storages/session_projcache/sessions")
-        val meta = ChatProjectionMetadata.read(cache, sessionId)
-        return (meta?.title ?: sessionId) to meta?.cwd.orEmpty()
-    }
-
-    private fun sizeOf(f: File): Long = when {
-        f.isFile -> f.length()
-        f.isDirectory -> f.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
-        else -> 0L
     }
 
     private fun isoNow(): String =

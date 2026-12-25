@@ -1203,7 +1203,12 @@ object AgentBridge {
             // ★installedVersionId() 的 null 有两种含义（默认版装齐 / 一版都没装），
             //   必须先用条目级状态区分：一版都没装时直接报 409，
             //   否则会照着默认包集跑一次没有任何意义的 apk del。
-            val entry = runCatching { LinuxExtensionBridge.entryState(ctx, ext) }.getOrNull()
+            val family = LinuxExtensionBridge.activeFamily(ctx)
+            val installed = runCatching { LinuxPackageManager.get(ctx).installed() }.getOrNull()
+            if (installed.isNullOrEmpty() || family != LinuxExtensionBridge.activeFamily(ctx)) {
+                return 503 to """{"ok":false,"error":"Linux package inventory is not ready; retry shortly"}"""
+            }
+            val entry = LinuxExtensionBridge.entryState(ctx, ext, installed, family)
             if (entry == EntryState.NONE) {
                 return 409 to JSONObject()
                     .put("ok", false)
@@ -1211,7 +1216,7 @@ object AgentBridge {
                     .put("mode", "linux")
                     .toString()
             }
-            val vid = runCatching { LinuxExtensionBridge.installedVersionId(ctx, ext) }.getOrNull()
+            val vid = LinuxExtensionBridge.installedVersionId(ctx, ext, installed, null, family)
             val r = runCatching { LinuxExtensionBridge.remove(ctx, ext, vid) }
                 .getOrElse { return 500 to """{"ok":false,"error":"${it.message}"}""" }
             if (!r.ok) {
@@ -1769,8 +1774,8 @@ object AgentBridge {
             val family = LinuxExtensionBridge.activeFamily(ctx)
             // Linux 模式下装了什么包只有容器知道，一次取全表（每条都现查会 fork 20+ 次）
             val linuxInstalled = if (linuxMode) {
-                val inventory = LinuxPackageManager.get(ctx).installed()
-                if (inventory.isEmpty() || family != LinuxExtensionBridge.activeFamily(ctx)) {
+                val inventory = runCatching { LinuxPackageManager.get(ctx).installed() }.getOrNull()
+                if (inventory.isNullOrEmpty() || family != LinuxExtensionBridge.activeFamily(ctx)) {
                     return 503 to """{"ok":false,"error":"Linux package inventory is not ready; retry shortly"}"""
                 }
                 inventory
@@ -1839,7 +1844,8 @@ object AgentBridge {
                                     "installed_version",
                                     installedVid ?: if (st == "green") "default" else "",
                                 )
-                                put("versions", org.json.JSONArray(e.versions.map { it.id }))
+                                val available = if (linuxMode) LinuxExtensionBridge.availableVersions(e, family) else emptyList()
+                                put("versions", org.json.JSONArray(available.map { it.id }))
                             }
                             if (note != null) put("note", note)
                         }
@@ -2212,6 +2218,10 @@ document.getElementById('api').textContent = checks.map(function(c){
         // 会得到两种错：linuxOnly 条目被守卫挡下（提示「请切到 Linux 模式」，
         // 而用户本来就在），其他条目则装进了 Termux 目录、容器里根本看不到。
         val linuxMode = EngineModeSelector.isLinuxEnabled(ctx)
+        val version = obj.optString("version").trim().takeIf { it.isNotEmpty() }
+        if (version != null && (!linuxMode || ext.apkUrl.isNotBlank())) {
+            return 409 to """{"ok":false,"error":"version selection requires a Linux package extension","versions":[]}"""
+        }
         if (linuxMode && ext.apkUrl.isBlank()) {
             val family = LinuxExtensionBridge.activeFamily(ctx)
             LinuxExtensionBridge.unavailableReason(ext, family)?.let {
@@ -2224,12 +2234,11 @@ document.getElementById('api').textContent = checks.map(function(c){
             }
             // v1.7.12：可选指定版本（body {"id":"clang","version":"clang15"}）。
             // 不给 version 或条目单版本时行为与以前完全一致。
-            val version = obj.optString("version").trim().takeIf { it.isNotEmpty() }
             if (version != null && ext.versions.none { it.id == version }) {
                 return 400 to JSONObject()
                     .put("ok", false)
                     .put("error", "unknown version: $version")
-                    .put("versions", org.json.JSONArray(ext.versions.map { it.id }))
+                    .put("versions", org.json.JSONArray(LinuxExtensionBridge.availableVersions(ext, family).map { it.id }))
                     .toString()
             }
             val pkgs = runCatching {
@@ -2252,10 +2261,14 @@ document.getElementById('api').textContent = checks.map(function(c){
             //   「装的是默认版、请求的是可选版」（真机 2026-11-13 实测：
             //   lua 装了默认版 lua54+readline，再请求 lua5.3 畅通无阻）。
             //   包集是事实、版本 id 只是它的标签，判据落在事实上才完整。
-            val inv = runCatching { LinuxExtensionBridge.inventory(ctx, ext) }.getOrNull()
-            val blocked = inv != null && ExtensionVersionPlan.switchBlocked(inv, pkgs)
+            val installed = runCatching { LinuxPackageManager.get(ctx).installed() }.getOrNull()
+            if (installed.isNullOrEmpty() || family != LinuxExtensionBridge.activeFamily(ctx)) {
+                return 503 to """{"ok":false,"error":"Linux package inventory is not ready; retry shortly"}"""
+            }
+            val inv = LinuxExtensionBridge.inventory(ctx, ext, installed, family)
+            val blocked = ExtensionVersionPlan.switchBlocked(inv, pkgs)
             if (blocked) {
-                val curPkgs = ExtensionVersionPlan.installed(inv!!)?.packages.orEmpty()
+                val curPkgs = ExtensionVersionPlan.installed(inv)?.packages.orEmpty()
                 return 409 to JSONObject()
                     .put("ok", false)
                     .put("error", "another version of this extension is installed; remove it first")

@@ -186,11 +186,7 @@ class ShareInboxActivity : Activity() {
     private fun copyIn(uri: Uri): File? {
         val dir = EngineConfig.inboxDir(this)
         val name = webInboxFileName(resolveName(uri))
-        var target = uniqueFile(dir, name)
-        if (!target.createNewFile()) {
-            target = File(dir, "${java.util.UUID.randomUUID()}-$name")
-            check(target.createNewFile())
-        }
+        val target = reserveWebInboxFile(dir, name)
         return try {
             val input = contentResolver.openInputStream(uri) ?: run { target.delete(); return null }
             input.use { src -> target.outputStream().use { dst -> src.copyTo(dst, 64 * 1024) } }
@@ -220,17 +216,7 @@ class ShareInboxActivity : Activity() {
             .filter { it.code >= 0x20 }
             .trim()
             .trimStart('.')
-        return cleaned.ifBlank { "shared-${System.currentTimeMillis()}" }.take(120)
-    }
-
-    /** 同名不覆盖：`a.pdf` → `a-1720000000000.pdf`。 */
-    private fun uniqueFile(dir: File, name: String): File {
-        val first = File(dir, name)
-        if (!first.exists()) return first
-        val dot = name.lastIndexOf('.')
-        val stem = if (dot > 0) name.substring(0, dot) else name
-        val ext = if (dot > 0) name.substring(dot) else ""
-        return File(dir, "$stem-${System.currentTimeMillis()}$ext")
+        return boundedShareName(cleaned.ifBlank { "shared-${System.currentTimeMillis()}" })
     }
 
     /**
@@ -258,3 +244,41 @@ class ShareInboxActivity : Activity() {
 // Keep the old names reserved during migration and when opening files with older builds.
 internal fun webInboxFileName(name: String): String =
     if (name == "pending.json" || name == "pending.json.tmp") "shared-$name" else name
+
+/** NAME_MAX is in UTF-8 bytes. Keep the original 120 UTF-16 unit limit too. */
+internal fun boundedShareName(name: String, suffix: String = ""): String {
+    val dot = name.lastIndexOf('.')
+    val ext = if (dot > 0 && name.length - dot <= 32) name.substring(dot) else ""
+    val tail = suffix + ext
+    val units = 120 - tail.length
+    val bytes = 255 - tail.toByteArray(Charsets.UTF_8).size
+    var end = 0
+    var used = 0
+    while (end < name.length - ext.length) {
+        val code = Character.codePointAt(name, end)
+        val next = end + Character.charCount(code)
+        if (next > units) break
+        used += when {
+            code < 0x80 -> 1
+            code < 0x800 -> 2
+            code < 0x10000 -> 3
+            else -> 4
+        }
+        if (used > bytes) break
+        end = next
+    }
+    return name.substring(0, end) + tail
+}
+
+// Reserve the file atomically. Several copies can finish in the same millisecond.
+internal fun reserveWebInboxFile(dir: File, name: String, now: Long = System.currentTimeMillis()): File {
+    val first = File(dir, boundedShareName(name))
+    if (first.createNewFile()) return first
+    var counter = 0
+    while (true) {
+        val suffix = if (counter == 0) "-$now" else "-$now-$counter"
+        val next = File(dir, boundedShareName(name, suffix))
+        if (next.createNewFile()) return next
+        counter++
+    }
+}

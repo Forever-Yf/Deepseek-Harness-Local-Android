@@ -292,14 +292,14 @@ PATCH_TEXT = "example-local-engine-change"
 
 
 def seed_engine_patch(source_code):
-    """Only use the synthetic account in the signed 599, 600 and 601 upgrade emulator jobs."""
+    """Only use the synthetic account in the signed 599, 600, 601 and 602 upgrade emulator jobs."""
     assert os.environ.get("GITHUB_ACTIONS") == "true" and adb("get-serialno").startswith("emulator-")
     assert adb("shell", "id", "-u") == "0"
-    assert source_code in ("599", "600", "601")
+    assert source_code in ("599", "600", "601", "602")
     assert f"versionCode={source_code} " in adb("shell", "dumpsys", "package", PACKAGE)
     baseline = f"{PATCH_DATA}/files/engine/.runtime-fingerprints-v1.gz"
     has_baseline = adb("shell", f"if test -s {baseline}; then echo yes; else echo no; fi")
-    assert has_baseline == ("yes" if source_code in ("600", "601") else "no"), (source_code, has_baseline)
+    assert has_baseline == ("yes" if source_code in ("600", "601", "602") else "no"), (source_code, has_baseline)
     path = f"{PATCH_DATA}/files/{PATCH_PATH}"
     adb("shell", f"test ! -e {path} && echo {PATCH_TEXT} > {path} && chmod 644 {path}")
     assert adb("shell", "cat", path) == PATCH_TEXT
@@ -320,7 +320,7 @@ def verify_engine_patch(version, source_code, previous_version):
         with zipfile.ZipFile(path) as saved:
             assert saved.read(PATCH_PATH) == (PATCH_TEXT + "\n").encode()
             manifest = json.loads(saved.read("manifest.json"))
-            strategy = {"599": "incoming", "600": "installed", "601": "installed"}[source_code]
+            strategy = {"599": "incoming", "600": "installed", "601": "installed", "602": "installed"}[source_code]
             assert manifest["source"] == previous_version and manifest["target"] == version
             assert manifest["comparedTo"] == strategy, (source_code, manifest["comparedTo"])
             assert all(name == "manifest.json" or name.startswith("engine/") for name in saved.namelist())
@@ -339,7 +339,7 @@ def main():
     original = None
     source_code = os.environ.get("VERIFY_ENGINE_PATCH", "")
     verify_patch = bool(source_code)
-    assert not verify_patch or (previous and source_code in ("599", "600", "601")), "expected signed 599, 600 or 601 APK"
+    assert not verify_patch or (previous and source_code in ("599", "600", "601", "602")), "expected signed 599, 600, 601 or 602 APK"
     if previous:
         from597 = os.environ.get("VERIFY_WORKSPACE_04") == "from597" or verify_patch
         launch((), first=True, legacy=not from597)

@@ -220,6 +220,27 @@ class BackupContinuityTest {
     @Test fun selectedEscapedParentsAndChildrenKeepAttachmentsAndExcludeUnrelatedHistory() =
         verifySelection("session:abc", "中文")
 
+    @Test fun fullExportSkipsWorkspaceDependenciesButKeepsLogsWithTheSameName() {
+        val node = verificationNode()
+        val name = log.replace("/s/", "/node_modules/")
+        val json = JSONObject(header).put("id", "node_modules")
+        val original = testSessionFrame("$json\n") + testSessionFrame(event)
+        home.resolve(name).store(original)
+        home.resolve("workspaces/project/readme").store("keep".toByteArray())
+        home.resolve("workspaces/project/node_modules/pkg/index.js").store("skip".toByteArray())
+        val zip = temp.newFile()
+        val result = zip.outputStream().use { DataExport.exportTo(layout(), it, "test", "test", node = node, cacheDir = root) }
+        assertEquals(1, result.workspaceFiles)
+        ZipFile(zip).use { z ->
+            assertNotNull(z.getEntry("workspaces/project/readme"))
+            assertNull(z.getEntry("workspaces/project/node_modules/pkg/index.js"))
+            assertArrayEquals(original, z.getInputStream(z.getEntry(name)).use { it.readBytes() })
+        }
+    }
+
+    @Test fun nodeModulesIsAValidSessionIdInScopedExports() =
+        verifySelection("node_modules", "child")
+
     private fun verifySelection(rootId: String, childId: String) {
         val node = verificationNode()
         val src = layout()

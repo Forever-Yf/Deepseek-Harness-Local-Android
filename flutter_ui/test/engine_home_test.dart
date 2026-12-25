@@ -2748,10 +2748,12 @@ void main() {
     String? ticket;
     Uint8List? fingerprintInput;
     var denyWrite = false;
+    var denyList = false;
     nativeMessenger.setMockMethodCallHandler(nativeChannel, (call) async {
       final args = call.arguments as Map;
       switch (args['action']) {
         case 'list':
+          if (denyList) throw PlatformException(code: 'cannot-list');
           return {'ids': <String>[], 'receipt': ticket};
         case 'prepare':
           if (denyWrite) return false;
@@ -2786,8 +2788,19 @@ void main() {
     first.dispose();
 
     final next = _DeliveryTransport();
+    denyList = true;
     final second = await open(next);
     addTearDown(second.dispose);
+    expect(second.queueRestoreFailed, isTrue);
+    expect(second.canSend, isFalse);
+    expect(await second.sendPrompt('lost'), isFalse);
+    await second.retryQueueRestore();
+    expect(await second.sendPrompt('lost', steer: true), isFalse);
+    expect(next.sent, isEmpty);
+    expect(ticket, id);
+    denyList = false;
+    await second.retryQueueRestore();
+    expect(second.queueRestoreFailed, isFalse);
     expect(next.sent, isEmpty);
     expect(second.hasReceipt, isTrue);
     expect(await second.sendPrompt('lost'), isTrue);
@@ -2835,6 +2848,22 @@ void main() {
     expect(fresh.sent.single.steer, isFalse);
     expect(fresh.sent.single.requestId, prior.requestId);
     expect(ticket, isNull);
+  });
+
+  test('603 a failed directory read must not downgrade to a missing bridge', () async {
+    Object? reply = {'ids': null, 'receipt': null};
+    nativeMessenger.setMockMethodCallHandler(nativeChannel, (call) async => reply);
+    final queue = SessionPromptQueue(journal: NativePromptJournal('local', 'test'));
+    await queue.ready;
+    expect(queue.restorationFailed, isTrue);
+    reply = null;
+    await queue.retryRestore();
+    expect(queue.restorationFailed, isTrue);
+    reply = {'ids': <String>[], 'receipt': 'native-q-1'};
+    await queue.retryRestore();
+    expect(queue.restorationFailed, isFalse);
+    expect(queue.hasReceipt, isTrue);
+    expect(queue.tracksDelivery, isTrue);
   });
 
   test('602 damaged outbox row stays on disk, good and new records remain usable', () async {

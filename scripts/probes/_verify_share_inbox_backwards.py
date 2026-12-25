@@ -79,8 +79,16 @@ def main() -> int:
            "            .trimStart(' ')")
 
     mutate("stop deduplicating names", SHARE,
-           "        if (!first.exists()) return first",
+           "    if (first.createNewFile()) return first",
            "        if (true) return first")
+
+    mutate("forget suffix byte budget", SHARE,
+           "val bytes = 255 - tail.toByteArray(Charsets.UTF_8).size",
+           "val bytes = 255")
+
+    mutate("same timestamp overwrites the second file", SHARE,
+           "if (next.createNewFile()) return next",
+           "if (true) return next")
 
     mutate("copy on the main thread", SHARE,
            "        Thread {",
@@ -105,6 +113,14 @@ def main() -> int:
     mutate("delivery stops quoting paths", MAIN,
            "        val jsText = org.json.JSONObject.quote(text)",
            "        val jsText = \"\\\"\" + text + \"\\\"\"")
+
+    mutate("allow binding to be overwritten after a session switch", INBOX,
+           "if (it.owner == null && it.id in snapshot)",
+           "if (it.id in snapshot)")
+
+    mutate("forget the editor target after focus", MAIN,
+           "if (!current() || el.isConnected === false)",
+           "if (el.isConnected === false)")
 
     mutate("inbox moves out of filesDir", ENGINE_CFG,
            'File(ctx.filesDir, "inbox").apply { mkdirs() }',

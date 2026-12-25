@@ -155,15 +155,21 @@ def main() -> int:
           "newlines/NULs in names would break the queue")
     check("strips leading dots", "trimStart('.')" in share_code,
           "'.'/'..' style names are dangerous")
-    check("caps filename length", "take(120)" in share_code, "unbounded name length")
-    # 必须真的「存在就换名」：`if (!first.exists()) return first` 这条早退是关键，
-    # 改成 if(true) 就意味着永远返回第一个名字（后到的覆盖先到的）。
-    check("dedupe short-circuits only when the name is free",
-          "if (!first.exists()) return first" in share_code,
-          "missing the exists() short-circuit")
-    check("dedupe appends a timestamp to the stem",
-          re.search(r'return File\(dir, "\$stem-\$\{System\.currentTimeMillis\(\)\}\$ext"\)',
-                    share_code) is not None,
+    check("caps UTF-16 units and UTF-8 bytes after suffix",
+          all(token in share_code for token in (
+              'return boundedShareName(cleaned.ifBlank', 'val units = 120 - tail.length',
+              'val bytes = 255 - tail.toByteArray(Charsets.UTF_8).size',
+              'Character.charCount(code)', 'if (next > units) break', 'if (used > bytes) break')),
+          "unbounded or broken Unicode name")
+    check("dedupe reserves both names exclusively",
+          'val target = reserveWebInboxFile(dir, name)' in share_code and
+          'if (first.createNewFile()) return first' in share_code and
+          'if (next.createNewFile()) return next' in share_code,
+          "overwrites an existing file")
+    check("dedupe appends a timestamp and handles same millisecond collisions",
+          'now: Long = System.currentTimeMillis()' in share_code and
+          'if (counter == 0) "-$now" else "-$now-$counter"' in share_code and
+          'counter++' in share_code and 'File(dir, boundedShareName(name, suffix))' in share_code,
           "no collision-breaking suffix")
 
     print("\n== 3. 落盘到私有目录 ==")
@@ -236,6 +242,13 @@ def main() -> int:
           "val jsText = org.json.JSONObject.quote(text)" in main_code,
           "hand-rolled quoting breaks on paths containing quotes")
 
+    check("bind delivery ids to the first session before insertion",
+          'if (it.owner == null && it.id in snapshot)' in inbox_code and
+          'it.id in snapshot && it.owner == owner' in inbox_code and
+          'Inbox.claim(this, snapshot - done.toSet(), owner)' in main_code and
+          'window.__dshInboxTarget() === owner' in main_code and
+          'if (!current() || el.isConnected === false)' in main_code,
+          "a retry can write into another conversation")
     print(f"\n{CHECKS - len(FAILURES)}/{CHECKS} checks passed")
     if FAILURES:
         print("FAILED:")

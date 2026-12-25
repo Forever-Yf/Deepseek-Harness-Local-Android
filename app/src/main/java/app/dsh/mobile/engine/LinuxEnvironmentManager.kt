@@ -1866,117 +1866,128 @@ class LinuxEnvironmentManager(private val ctx: Context) {
             if (!plan.ok) return AptResult(false, sb.append(plan.combined().takeLast(2000)).toString())
             if (AptContainerPolicy.plansSystemd(plan.stdout.lineSequence())) return blockedSystemd()
         }
-        if (!step(
-                "apt-get -d install",
-                APT_GET,
-                listOf("-o", APT_SANDBOX_OFF, "-y", "--no-install-recommends", "-d", "install") + packages,
-            )
-        ) {
-            return AptResult(false, sb.toString())
-        }
-
-        // ③ 从 cache 直接 dpkg -i（glob 交给 sh 展开：容器内没有 Kotlin 侧的目录枚举）
-        //
-        // ★--force-not-root 必须加（v1.7.13）：容器按 App uid 运行（seccomp 路线
-        //   无 root，chroot 路线也要保证无 root 时可用），而 dpkg 不加这个开关
-        //   硬性要求 uid=0，直接报
-        //       dpkg: error: requested operation requires superuser privilege
-        //   rc=2 —— 用户看到的「Ubuntu 装依赖报错」就是它。真机实证（uid 10499）：
-        //   --force-not-root 后 18 个 deb（curl/openssl/ca-certificates/jq）全部
-        //   装成功，jq --version 可用。dpkg 官方就有这个开关，专为非 root 安装设计。
-        //
-        // ★cache 里没有 deb 时跳过（v1.7.13 追加）：第二次 bootstrap（包已装）时
-        //   ② 会是 0 newly installed、archives 为空，裸 dpkg -i 无参报
-        //   need an action option rc=2，把整个流程判成失败 → bootstrap 标记永远
-        //   attempted → 用户每次冷启都重跑一遍 apt。有 deb 才装，没有就当场跳过。
-        //
-        // ★这一段的 rc **不作为整体成败判据**：全新 rootfs 上 libc-bin 的 postinst
-        //   会因 ldconfig 段错误让 dpkg -i 非 0（此刻 ldconfig.real 是 deb 刚解包
-        //   出来的真 PIE，④ 的 quirks 还没来得及 divert 它），但 deb 已解包完毕，
-        //   ④/⑤ 能把半配置的包收尾成功。真机时序实证（2026-11-13）：fresh rootfs
-        //   首装报 libc-bin 139，quirks + configure 之后 Setting up 成功、无残留报错。
-        // ★「dpkg -i + configure」要**交替最多 3 轮**（v1.7.x，issue #132）。
-        //
-        //   dpkg -i 在一个批次里按**参数顺序**解包，而 Pre-Depends 要求被依赖的
-        //   包**已经 configured**，不只是 unpacked。实测（全新 ubuntu-base、
-        //   python3 + python3-pip、cache 里 156 个 deb）：
-        //       python3 pre-depends on python3-minimal (= 3.12.3-0ubuntu2.1)
-        //         python3-minimal is unpacked, but has never been configured.
-        //       dpkg: error processing python3_...deb (--install):
-        //        pre-dependency problem - not installing python3
-        //   → python3 元包根本没进 dpkg 数据库，python3-pip / setuptools /
-        //   wheel 全卡在 iU —— 正是报告人 #132 ① 描述的现象。
-        //
-        //   ★关键：**光跑两趟 dpkg -i 没用**（第一版就是这么改的，实测仍红）。
-        //   python3-minimal 在第 1 趟里只是 unpacked，必须由 configure 把它推到
-        //   installed，第 2 趟的 python3 才能过 pre-depends 检查。所以节奏必须是
-        //       i → configure → i → configure → (i)
-        //   实测（同一容器、同一批 deb）：交替 2 轮后 `dpkg -l | grep -c iU` = 0，
-        //   python3 / python3-pip 都是 ii，`python3 -V` = 3.12.3，
-        //   `pip3 --version` = 24.0，标准库 asyncio/json/ctypes/zipfile/shutil/
-        //   tarfile/http/multiprocessing/unittest/sqlite3/venv 全可 import。
-        //
-        //   上限 4 轮：真机实测「全新 ubuntu-base 装 python3+python3-pip」在
-        //   **第 3 轮**才收敛（round 1/2 都还 missing），4 轮是给依赖链多留一层
-        //   余量的经验值 —— 每轮对已装好的包是 no-op（几十毫秒），代价可忽略。
-        //   再多轮不会有新收益：都装不上的包是另一个问题，交给末尾的 verify
-        //   如实报缺，不许靠加轮次把它"等"出来。
-        //   不做「按依赖拓扑排序参数」：要解析每个 deb 的 Pre-Depends 再排图，
-        //   而交替轮次是最小、幂等、且不会算错的成本。
-        val configureArgv = LinuxRootfsCatalog.postInstallArgv(option)
-        // ★必须写成**一个**字符串字面量（不是两段拼接）。
-        //   `_test_linux_pkg_distro.py` 的 C3b 判据是「同一个字面量里既有
-        //   /var/cache/apt/archives/*.deb 又有 dpkg -i」—— 它断言的是语义，
-        //   但实现上按字面量扫；拆成两段会让这条**真的**变红（不是假红）。
-        val installShell =
-            "set -- /var/cache/apt/archives/*.deb; [ -e \"\$1\" ] || exit 0; dpkg --force-not-root -i \"\$@\" || true"
-        // Old download caches may still contain a systemd deb, even if the
-        // current plan has no such package. Leave the cache and existing files alone.
-        val command = if (!appUidMode) installShell else
-            "set --; for file in /var/cache/apt/archives/*.deb; do [ -e \"\$file\" ] || continue; " +
-            "case \"\$file\" in */systemd_*) continue;; esac; set -- \"\$@\" \"\$file\"; done; " +
-            "[ \"\$#\" -eq 0 ] || dpkg --force-not-root -i \"\$@\" || true"
-        var rounds = 0
-        var missing = verifyAptInstalled(option, packages)
-        var configureOk = missing.isEmpty()
-        while (missing.isNotEmpty() && rounds < 4) {
-            rounds++
-            // ① 解包（rc 不作判据：libc-bin postinst 会在真 PIE 的 ldconfig 上
-            //    段错误，但 deb 已解包，后续 quirks + configure 能收尾）
-            step("dpkg -i (round $rounds)", "/bin/sh", listOf("-c", command))
-            // ② 收尾：quirks（ldconfig shim 就位）→ configure（把 unpacked 推到 installed）
-            configureOk = configureArgv.fold(true) { acc, argv ->
-                step(argv.joinToString(" "), argv.first(), argv.drop(1)) && acc
+        // APT writes only this resolution (including dependencies) to a fresh directory.
+        // Never reuse a previous download, even if an interrupted run left its files behind.
+        val archives = AptContainerPolicy.newArchivePath()
+        if (!step("prepare apt batch", "/bin/sh", listOf(
+                "-c", "mkdir -p /var/cache/apt/archives && mkdir $archives",
+            ))) return AptResult(false, sb.toString())
+        try {
+            if (!step(
+                    "apt-get -d install",
+                    APT_GET,
+                    listOf("-o", APT_SANDBOX_OFF, "-o", "Dir::Cache::archives=$archives/",
+                           "-y", "--no-install-recommends", "-d", "install") + packages,
+                )
+            ) {
+                return AptResult(false, sb.toString())
             }
-            if (!configureOk && appUidMode && statusFile.isFile &&
-                statusFile.bufferedReader().useLines { AptContainerPolicy.blocked(it) }) return blockedSystemd()
-            missing = verifyAptInstalled(option, packages)
-            sb.append("round $rounds: missing=").append(missing.joinToString(",")).append('\n')
+
+            // ③ 从本次专属下载目录直接 dpkg -i（glob 交给 sh 展开：容器内没有 Kotlin 侧的目录枚举）
+            //
+            // ★--force-not-root 必须加（v1.7.13）：容器按 App uid 运行（seccomp 路线
+            //   无 root，chroot 路线也要保证无 root 时可用），而 dpkg 不加这个开关
+            //   硬性要求 uid=0，直接报
+            //       dpkg: error: requested operation requires superuser privilege
+            //   rc=2 —— 用户看到的「Ubuntu 装依赖报错」就是它。真机实证（uid 10499）：
+            //   --force-not-root 后 18 个 deb（curl/openssl/ca-certificates/jq）全部
+            //   装成功，jq --version 可用。dpkg 官方就有这个开关，专为非 root 安装设计。
+            //
+            // ★cache 里没有 deb 时跳过（v1.7.13 追加）：第二次 bootstrap（包已装）时
+            //   ② 会是 0 newly installed、archives 为空，裸 dpkg -i 无参报
+            //   need an action option rc=2，把整个流程判成失败 → bootstrap 标记永远
+            //   attempted → 用户每次冷启都重跑一遍 apt。有 deb 才装，没有就当场跳过。
+            //
+            // ★这一段的 rc **不作为整体成败判据**：全新 rootfs 上 libc-bin 的 postinst
+            //   会因 ldconfig 段错误让 dpkg -i 非 0（此刻 ldconfig.real 是 deb 刚解包
+            //   出来的真 PIE，④ 的 quirks 还没来得及 divert 它），但 deb 已解包完毕，
+            //   ④/⑤ 能把半配置的包收尾成功。真机时序实证（2026-11-13）：fresh rootfs
+            //   首装报 libc-bin 139，quirks + configure 之后 Setting up 成功、无残留报错。
+            // ★「dpkg -i + configure」要**交替最多 3 轮**（v1.7.x，issue #132）。
+            //
+            //   dpkg -i 在一个批次里按**参数顺序**解包，而 Pre-Depends 要求被依赖的
+            //   包**已经 configured**，不只是 unpacked。实测（全新 ubuntu-base、
+            //   python3 + python3-pip、cache 里 156 个 deb）：
+            //       python3 pre-depends on python3-minimal (= 3.12.3-0ubuntu2.1)
+            //         python3-minimal is unpacked, but has never been configured.
+            //       dpkg: error processing python3_...deb (--install):
+            //        pre-dependency problem - not installing python3
+            //   → python3 元包根本没进 dpkg 数据库，python3-pip / setuptools /
+            //   wheel 全卡在 iU —— 正是报告人 #132 ① 描述的现象。
+            //
+            //   ★关键：**光跑两趟 dpkg -i 没用**（第一版就是这么改的，实测仍红）。
+            //   python3-minimal 在第 1 趟里只是 unpacked，必须由 configure 把它推到
+            //   installed，第 2 趟的 python3 才能过 pre-depends 检查。所以节奏必须是
+            //       i → configure → i → configure → (i)
+            //   实测（同一容器、同一批 deb）：交替 2 轮后 `dpkg -l | grep -c iU` = 0，
+            //   python3 / python3-pip 都是 ii，`python3 -V` = 3.12.3，
+            //   `pip3 --version` = 24.0，标准库 asyncio/json/ctypes/zipfile/shutil/
+            //   tarfile/http/multiprocessing/unittest/sqlite3/venv 全可 import。
+            //
+            //   上限 4 轮：真机实测「全新 ubuntu-base 装 python3+python3-pip」在
+            //   **第 3 轮**才收敛（round 1/2 都还 missing），4 轮是给依赖链多留一层
+            //   余量的经验值 —— 每轮对已装好的包是 no-op（几十毫秒），代价可忽略。
+            //   再多轮不会有新收益：都装不上的包是另一个问题，交给末尾的 verify
+            //   如实报缺，不许靠加轮次把它"等"出来。
+            //   不做「按依赖拓扑排序参数」：要解析每个 deb 的 Pre-Depends 再排图，
+            //   而交替轮次是最小、幂等、且不会算错的成本。
+            val configureArgv = LinuxRootfsCatalog.postInstallArgv(option)
+            // ★必须写成**一个**字符串字面量（不是两段拼接）。
+            //   `_test_linux_pkg_distro.py` 的 C3b 判据是「同一个字面量里既有
+            //   $archives/*.deb 又有 dpkg -i」—— 它断言的是语义，
+            //   但实现上按字面量扫；拆成两段会让这条**真的**变红（不是假红）。
+            val installShell =
+                "set -- $archives/*.deb; [ -e \"\$1\" ] || exit 0; dpkg --force-not-root -i \"\$@\" || true"
+            // Keep the app-UID systemd guard even if APT changes its plan after preflight.
+            val command = if (!appUidMode) installShell else
+                "set --; for file in $archives/*.deb; do [ -e \"\$file\" ] || continue; " +
+                "case \"\$file\" in */systemd_*) continue;; esac; set -- \"\$@\" \"\$file\"; done; " +
+                "[ \"\$#\" -eq 0 ] || dpkg --force-not-root -i \"\$@\" || true"
+            var rounds = 0
+            var missing = verifyAptInstalled(option, packages)
+            var configureOk = missing.isEmpty()
+            while (missing.isNotEmpty() && rounds < 4) {
+                rounds++
+                // ① 解包（rc 不作判据：libc-bin postinst 会在真 PIE 的 ldconfig 上
+                //    段错误，但 deb 已解包，后续 quirks + configure 能收尾）
+                step("dpkg -i (round $rounds)", "/bin/sh", listOf("-c", command))
+                // ② 收尾：quirks（ldconfig shim 就位）→ configure（把 unpacked 推到 installed）
+                configureOk = configureArgv.fold(true) { acc, argv ->
+                    step(argv.joinToString(" "), argv.first(), argv.drop(1)) && acc
+                }
+                if (!configureOk && appUidMode && statusFile.isFile &&
+                    statusFile.bufferedReader().useLines { AptContainerPolicy.blocked(it) }) return blockedSystemd()
+                missing = verifyAptInstalled(option, packages)
+                sb.append("round $rounds: missing=").append(missing.joinToString(",")).append('\n')
+            }
+            // ⑥ 最后核对：请求的包**真的**进了 dpkg 数据库没有（v1.7.14）。
+            //
+            // 少了这一步就是假绿：③ 的 dpkg -i 明文「rc 不作判据」，而 configure 对
+            // 未解包的包不报错、返回 0 —— 两者叠加，解包全失败也会被判成装成功。
+            // 真机实证（2026-11-13）：cache 里 28 个 deb 齐、status 有 92 个包，
+            // 但 `grep ^Package: curl` 是 0，界面却写了成功标记，之后永不重试。
+            if (missing.isNotEmpty()) {
+                sb.append("still missing after install: ").append(missing.joinToString(",")).append('\n')
+                Log.w(TAG, "apt install reported success but these are not installed: " + missing.joinToString(","))
+            }
+            // 把整段流水账落到磁盘（v1.7.14）。理由：这条链路失败时用户只看到
+            // 「下载完了还是缺依赖」，而 logcat 环形缓冲几小时就被冲掉，事后无法归因。
+            // 落盘后无论用户什么时候复述问题，都能读到最后一次装包的真实输出。
+            runCatching {
+                val f = File(stateDir(), "apt-last.log")
+                val head = "# " + java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                    .format(java.util.Date()) +
+                    " pkg=" + option.family.id + "/" + option.flavor.id +
+                    " want=" + packages.joinToString(",") +
+                    " missing=" + missing.joinToString(",") + "\n"
+                val body = head + sb.toString()
+                f.writeText(if (body.length > 64_000) body.takeLast(64_000) else body)
+            }.onFailure { Log.w(TAG, "apt transcript write failed: " + it.message) }
+            return AptResult(configureOk && missing.isEmpty(), sb.toString())
+        } finally {
+            runCatching { step("clean apt batch", "/bin/sh", listOf("-c", "rm -rf $archives")) }
+                .onFailure { Log.w(TAG, "apt batch cleanup failed: " + it.message) }
         }
-        // ⑥ 最后核对：请求的包**真的**进了 dpkg 数据库没有（v1.7.14）。
-        //
-        // 少了这一步就是假绿：③ 的 dpkg -i 明文「rc 不作判据」，而 configure 对
-        // 未解包的包不报错、返回 0 —— 两者叠加，解包全失败也会被判成装成功。
-        // 真机实证（2026-11-13）：cache 里 28 个 deb 齐、status 有 92 个包，
-        // 但 `grep ^Package: curl` 是 0，界面却写了成功标记，之后永不重试。
-        if (missing.isNotEmpty()) {
-            sb.append("still missing after install: ").append(missing.joinToString(",")).append('\n')
-            Log.w(TAG, "apt install reported success but these are not installed: " + missing.joinToString(","))
-        }
-        // 把整段流水账落到磁盘（v1.7.14）。理由：这条链路失败时用户只看到
-        // 「下载完了还是缺依赖」，而 logcat 环形缓冲几小时就被冲掉，事后无法归因。
-        // 落盘后无论用户什么时候复述问题，都能读到最后一次装包的真实输出。
-        runCatching {
-            val f = File(stateDir(), "apt-last.log")
-            val head = "# " + java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
-                .format(java.util.Date()) +
-                " pkg=" + option.family.id + "/" + option.flavor.id +
-                " want=" + packages.joinToString(",") +
-                " missing=" + missing.joinToString(",") + "\n"
-            val body = head + sb.toString()
-            f.writeText(if (body.length > 64_000) body.takeLast(64_000) else body)
-        }.onFailure { Log.w(TAG, "apt transcript write failed: " + it.message) }
-        return AptResult(configureOk && missing.isEmpty(), sb.toString())
     }
 
     /**

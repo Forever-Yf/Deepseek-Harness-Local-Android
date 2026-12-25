@@ -64,7 +64,7 @@ internal object SessionListRebuild {
                 summaries.forEachLine { row ->
                     val index = row.substringBefore('\t').toIntOrNull() ?: return@forEachLine
                     val file = logs.getOrNull(index) ?: return@forEachLine
-                    val id = file.parentFile?.name ?: return@forEachLine
+                    val id = file.parentFile?.name?.let(BackupSessionFormat::sessionId) ?: return@forEachLine
                     val record = row.substringAfter('\t')
                     if (inspect != null) inspect(file, record)
                     else if (SessionListCache.put(home, id, record)) restored++
@@ -88,6 +88,10 @@ import { pipeline } from 'node:stream/promises';
 import { createInterface } from 'node:readline';
 const MB = 1024 * 1024;
 function check(ok) { if (!ok) throw Error('invalid session'); }
+function segment(s) {
+  if (s === '.' || s === '..') return '~002E'.repeat(s.length);
+  return s.replace(/[^A-Za-z0-9._-]/g, c => '~' + c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0'));
+}
 async function project(file) {
   const stat = fs.lstatSync(file);
   check(stat.isFile() && stat.size <= 256 * MB && fs.realpathSync(file) === file);
@@ -102,7 +106,8 @@ async function project(file) {
     check(line.length <= 4 * MB);
     const e = JSON.parse(line);
     if (!header) {
-      check(e.type === 'session' && e.version === 4 && e.id === id &&
+      check(e.type === 'session' && e.version === 4 && typeof e.id === 'string' &&
+        e.id.length > 0 && e.id.length <= id.length && segment(e.id) === id &&
         Number.isSafeInteger(e.createdAt) && e.createdAt >= 0 && typeof e.isSeeded === 'boolean' &&
         (e.cwd === undefined || (typeof e.cwd === 'string' && e.cwd.length <= 4096 && path.isAbsolute(e.cwd))));
       // A child can inherit the parent's environment, but it must never

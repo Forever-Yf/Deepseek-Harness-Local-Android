@@ -5,6 +5,9 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 
 internal object AptContainerPolicy {
+    // Only fixed ASCII and a UUID enter the guest shell. mkdir must still succeed exclusively.
+    fun newArchivePath(): String = "/var/cache/apt/archives/dsh-" + java.util.UUID.randomUUID()
+
     // fontconfig-config creates this location and tries to give it to root:staff.
     // Create the directory in the app-owned root before dpkg runs, even during
     // recovery of an interrupted installation. Never change an existing owner.

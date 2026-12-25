@@ -312,11 +312,6 @@ class ExtensionManager(private val ctx: Context) {
                 Log.i(TAG, "install ${ext.id}: unpack + publish took ${System.currentTimeMillis() - installT0}ms")
             }
             updateTask(ext.id) { it.copy(state = TaskState.DONE, progress = 1f, stage = "Done") }
-            // 30s 后从任务表移除：防 UI 重建时把历史完成重放成 Toast，也防 map 无限增长
-            taskScope.launch {
-                kotlinx.coroutines.delay(30_000)
-                _tasks.update { it - ext.id }
-            }
         } catch (e: CancellationException) {
             updateTask(ext.id) { it.copy(state = TaskState.FAILED, stage = "Cancelled") }
             throw e
@@ -325,22 +320,24 @@ class ExtensionManager(private val ctx: Context) {
             updateTask(ext.id) {
                 it.copy(state = TaskState.FAILED, stage = e.message ?: "Install failed", error = e.message)
             }
-            // 失败任务同样 30s 后移除（防重放/防增长）
-            taskScope.launch {
-                kotlinx.coroutines.delay(30_000)
-                _tasks.update { it - ext.id }
-            }
         } finally {
-            installing.remove(ext.id)
-            // 释放 enqueue 的占位，否则该扩展再也无法被 UI 入队（按钮永久无反应）
-            synchronized(pendingIds) { pendingIds.remove(ext.id) }
+            val finished = _tasks.value[ext.id]
+            if (finished != null && (finished.state == TaskState.DONE || finished.state == TaskState.FAILED)) {
+                taskScope.launch {
+                    kotlinx.coroutines.delay(30_000)
+                    _tasks.update { tasks -> expireTask(tasks, finished) }
+                }
+            }
             // 失败/取消时清掉下载缓存：installPhase 的 finally 只在解包阶段能跑到，
             // 而下载阶段就失败（镜像 404、校验不过）时，cacheDir 里的半成品 .deb
             // 没有任何路径会清理 → 永久残留（单扩展可达数百 MB）。
             // 成功路径由 installPhase 自己清理，这里再删一次是幂等的。
-            if (_tasks.value[ext.id]?.state != TaskState.DONE) {
+            if (finished?.state != TaskState.DONE) {
                 runCatching { File(ctx.cacheDir, "ext-${ext.id}").deleteRecursively() }
             }
+            // Release only after cleanup, or a quick retry may lose its new download.
+            installing.remove(ext.id)
+            synchronized(pendingIds) { pendingIds.remove(ext.id) }
         }
     }
 
@@ -2113,3 +2110,10 @@ class ExtensionManager(private val ctx: Context) {
         }
     }
 }
+
+// A retry can even finish with exactly the same error. Only the same instance may expire.
+internal fun expireTask(
+    tasks: Map<String, ExtensionManager.ExtTask>,
+    finished: ExtensionManager.ExtTask,
+): Map<String, ExtensionManager.ExtTask> =
+    if (tasks[finished.id] === finished) tasks - finished.id else tasks

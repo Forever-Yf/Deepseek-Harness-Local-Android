@@ -339,7 +339,7 @@ jobs:
   # Exercise the Node addon on the guest CPU, with networking off during upload.
   alpine-images:
     needs: fetch-runtime
-    if: github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-600' || github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-601' || github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-602'
+    if: github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-600' || github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-601' || github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-602' || github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-603'
     strategy:
       fail-fast: false
       matrix:
@@ -423,7 +423,7 @@ jobs:
             test/connection_recovery_test.dart test/maintenance_settings_test.dart \
             test/shared_draft_import_test.dart test/composer_options_test.dart
           flutter test --no-pub --reporter expanded \
-            --name 'regenerat|load earlier history|oldest visible page|missing explicit handoff|incompatible Hub|599 |601 |602 |retry after a lost prompt receipt|retract dialog|confirming reports' \
+            --name 'regenerat|load earlier history|oldest visible page|missing explicit handoff|incompatible Hub|599 |601 |602 |603 |retry after a lost prompt receipt|retract dialog|confirming reports' \
             test/message_actions_test.dart test/native_session_transport_test.dart \
             test/conversation_flow_test.dart test/engine_home_test.dart test/connections_page_test.dart
 
@@ -1124,7 +1124,7 @@ jobs:
   # PR 和贡献分支检查完整调试包。此 fork 发布前另用签名包验证覆盖安装。
   backup-roundtrip:
     needs: [build-apk]
-    if: github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && (github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-601' || github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-602')
+    if: github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && (github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-601' || github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-602' || github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-603')
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -1157,7 +1157,7 @@ jobs:
             grep -F 'certificate SHA-256 digest: 0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443' cert.txt
             "$tools/aapt" dump badging "$file" > info.txt
             code=417
-            if [[ "$file" == candidate.apk ]]; then code=602; fi
+            if [[ "$file" == candidate.apk ]]; then code=603; fi
             grep -F "package: name='app.dsh.mobile' versionCode='$code'" info.txt
             sha256sum "$file"
           done
@@ -1227,7 +1227,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        install: ${{ fromJSON(github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-602' && '["fresh","upgrade","from597","from598","from599","from600","from601"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-601' && '["fresh","upgrade","from597","from598","from599","from600"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-600' && '["fresh","upgrade","from597","from598","from599"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-599' && '["fresh","upgrade","from597","from598"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-598' && '["fresh","upgrade","from597"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/rc6-build580' && '["fresh","upgrade","rc6"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/integrate/')) && '["fresh","upgrade"]' || '["fresh"]') }}
+        install: ${{ fromJSON(github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-603' && '["fresh","upgrade","from597","from598","from599","from600","from601","from602"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-602' && '["fresh","upgrade","from597","from598","from599","from600","from601"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-601' && '["fresh","upgrade","from597","from598","from599","from600"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-600' && '["fresh","upgrade","from597","from598","from599"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-599' && '["fresh","upgrade","from597","from598"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-598' && '["fresh","upgrade","from597"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/rc6-build580' && '["fresh","upgrade","rc6"]' || github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/integrate/')) && '["fresh","upgrade"]' || '["fresh"]') }}
     timeout-minutes: 21
     permissions:
       contents: read
@@ -1268,7 +1268,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: previous.zip
-          key: signed-upgrade-602-${{ matrix.install }}-v1
+          key: signed-upgrade-603-${{ matrix.install }}-v1
       # Rebuilt from the exact 597 commit 88a6a8f5345cde7ad6e33187679b9116badf281a (run 51700980730).
       - name: Verify the signed build 597 on the 0.4 integration branch
         if: matrix.install == 'from597'
@@ -1287,16 +1287,17 @@ jobs:
           "$tools/aapt" dump badging previous.apk > previous-info.txt
           grep -F "package: name='app.dsh.mobile' versionCode='597'" previous-info.txt
           echo "VERIFY_WORKSPACE_04=from597" >> "$GITHUB_ENV"
+      # Rebuilt from the exact 598 commit b6397636fd1eafffe80f935fa5f7e4dea40ba2e3 (run 51802517281).
       - name: Verify the signed build 598 on the 0.4 integration branch
         if: matrix.install == 'from598'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if ! echo '0378eeaced10fe73bb70c989e8da14c9e6d3b444b9a4d4a2fb81f856c6185d6e  previous.zip' | sha256sum -c --status - 2>/dev/null; then
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17728333780/zip" >previous.zip
+          if ! echo 'b15c0881ae5d527ce76d29e72e3503b23fcfead5db6dc848ea6dc7aeedadcf83  previous.zip' | sha256sum -c --status - 2>/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17855867392/zip" >previous.zip
           fi
-          echo '0378eeaced10fe73bb70c989e8da14c9e6d3b444b9a4d4a2fb81f856c6185d6e  previous.zip' | sha256sum -c -
+          echo 'b15c0881ae5d527ce76d29e72e3503b23fcfead5db6dc848ea6dc7aeedadcf83  previous.zip' | sha256sum -c -
           unzip -p previous.zip '*-release.apk' >previous.apk
           tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
           "$tools/apksigner" verify --print-certs previous.apk >previous-cert.txt
@@ -1305,16 +1306,17 @@ jobs:
           grep -F "package: name='app.dsh.mobile' versionCode='598'" previous-info.txt
           # 597 and 598 both have v3 workspace registries.
           echo "VERIFY_WORKSPACE_04=from597" >> "$GITHUB_ENV"
+      # Rebuilt from the exact 599 commit af2e72698b28596d67aeac5c1a6422e93bcec38a (run 51802518643).
       - name: Verify the signed build 599 on the 0.4 integration branch
         if: matrix.install == 'from599'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if ! echo '38d64b26d0eb8e41576f653c36bae54149576a4ed5d0fc84fe72e5b03c40eeb4  previous.zip' | sha256sum -c --status - 2>/dev/null; then
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17753536432/zip" >previous.zip
+          if ! echo 'bf25ab568f7375c05620365358c0f1f7d2173989183ddd6b116d829b93a6dd1a  previous.zip' | sha256sum -c --status - 2>/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17854524186/zip" >previous.zip
           fi
-          echo '38d64b26d0eb8e41576f653c36bae54149576a4ed5d0fc84fe72e5b03c40eeb4  previous.zip' | sha256sum -c -
+          echo 'bf25ab568f7375c05620365358c0f1f7d2173989183ddd6b116d829b93a6dd1a  previous.zip' | sha256sum -c -
           unzip -p previous.zip '*-release.apk' >previous.apk
           tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
           "$tools/apksigner" verify --print-certs previous.apk >previous-cert.txt
@@ -1323,16 +1325,17 @@ jobs:
           grep -F "package: name='app.dsh.mobile' versionCode='599'" previous-info.txt
           echo "VERIFY_ENGINE_PATCH=599" >> "$GITHUB_ENV"
           echo "VERIFY_WORKSPACE_04=from597" >> "$GITHUB_ENV"
+      # Rebuilt from the exact 600 commit 6925817fd2d8ef8376ec1ee97cef2a51c907ba86 (run 51802520159).
       - name: Verify the signed build 600 on the 0.4 integration branch
         if: matrix.install == 'from600'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if ! echo '2836d7892ba8431a7b1b862c24a5252cfcf7e3944ffd6ce2a71411152fb77635  previous.zip' | sha256sum -c --status - 2>/dev/null; then
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17772549679/zip" >previous.zip
+          if ! echo 'ce8ba84011bcdae20d0df86dfeb259838848b929d0d9cf66a53818add0803ba2  previous.zip' | sha256sum -c --status - 2>/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17856155597/zip" >previous.zip
           fi
-          echo '2836d7892ba8431a7b1b862c24a5252cfcf7e3944ffd6ce2a71411152fb77635  previous.zip' | sha256sum -c -
+          echo 'ce8ba84011bcdae20d0df86dfeb259838848b929d0d9cf66a53818add0803ba2  previous.zip' | sha256sum -c -
           unzip -p previous.zip '*-release.apk' >previous.apk
           tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
           "$tools/apksigner" verify --print-certs previous.apk >previous-cert.txt
@@ -1358,6 +1361,24 @@ jobs:
           "$tools/aapt" dump badging previous.apk > previous-info.txt
           grep -F "package: name='app.dsh.mobile' versionCode='601'" previous-info.txt
           echo "VERIFY_ENGINE_PATCH=601" >> "$GITHUB_ENV"
+          echo "VERIFY_WORKSPACE_04=from597" >> "$GITHUB_ENV"
+      - name: Verify the signed build 602 on the 0.4 integration branch
+        if: matrix.install == 'from602'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! echo '2e7019ad05e1cf4f4c82ae5078eded7c80996cb42df3b01c6b3a3ce65443ad99  previous.zip' | sha256sum -c --status - 2>/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17815837664/zip" >previous.zip
+          fi
+          echo '2e7019ad05e1cf4f4c82ae5078eded7c80996cb42df3b01c6b3a3ce65443ad99  previous.zip' | sha256sum -c -
+          unzip -p previous.zip '*-release.apk' >previous.apk
+          tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
+          "$tools/apksigner" verify --print-certs previous.apk >previous-cert.txt
+          grep -F 'certificate SHA-256 digest: 0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443' previous-cert.txt
+          "$tools/aapt" dump badging previous.apk > previous-info.txt
+          grep -F "package: name='app.dsh.mobile' versionCode='602'" previous-info.txt
+          echo "VERIFY_ENGINE_PATCH=602" >> "$GITHUB_ENV"
           echo "VERIFY_WORKSPACE_04=from597" >> "$GITHUB_ENV"
       - name: Verify the signed rc.6 build 579 emulator artifact
         if: matrix.install == 'rc6'

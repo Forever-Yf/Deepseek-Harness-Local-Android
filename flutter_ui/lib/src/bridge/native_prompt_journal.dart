@@ -14,6 +14,7 @@ class NativePromptJournal implements PromptJournal, PromptDeliveryJournal {
   static const _codec = StandardMessageCodec();
   bool _available = true;
   bool _receipts = false;
+  bool _indexFailed = false;
   String? _receipt;
   int _unreadable = 0;
 
@@ -72,23 +73,33 @@ class NativePromptJournal implements PromptJournal, PromptDeliveryJournal {
   @override
   Future<List<PromptSubmission>> restore() async {
     Object? ids;
+    // Only an initial, absent bridge means a legacy host. During recovery, a
+    // missing reply cannot establish that there is no outstanding receipt.
+    final requireIndex = _receipts || _indexFailed;
+    _indexFailed = true;
     try {
       ids = await _invoke('list', {'includeReceipt': true});
-      if (ids is Map) {
-        _receipt = ids['receipt'] as String?;
-        _receipts = true;
-        ids = ids['ids'];
-      }
     } on MissingPluginException {
+      if (requireIndex) rethrow;
+      ids = null;
+    }
+    if (ids == null && !requireIndex) {
       _available = false;
+      _indexFailed = false;
       return const [];
     }
-    // Hosts predating the outbox and widget previews have no such channel.
-    if (ids == null) {
-      _available = false;
-      return const [];
+    if (ids is Map) {
+      if (!ids.containsKey('receipt') || ids['ids'] is! List) {
+        throw const FormatException('Incomplete outbox index');
+      }
+      _receipt = ids['receipt'] as String?;
+      _receipts = true;
+      ids = ids['ids'];
+    } else if (_receipts) {
+      throw const FormatException('Missing delivery information');
     }
     if (ids is! List) throw const FormatException('Invalid outbox index');
+    _indexFailed = false;
     final items = <PromptSubmission>[];
     _unreadable = 0;
     for (final id in ids) {

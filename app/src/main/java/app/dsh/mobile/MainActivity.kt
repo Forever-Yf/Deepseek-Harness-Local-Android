@@ -4672,63 +4672,110 @@ runCatching { (application as DshApp).supervisor.webUrl() }
      */
     private fun deliverInboxFiles(view: WebView, retry: Int = 0) {
         if (view !== webView || inboxAttempt != null || panelEpoch() == null || !startupWebReady) return
-        val files = runCatching { Inbox.pending(this) }.getOrNull().orEmpty()
-        if (files.isEmpty()) return
+        val snapshot = runCatching { Inbox.entries(this).map { it.id }.toSet() }.getOrNull().orEmpty()
+        if (snapshot.isEmpty()) return
         val attempt = Any()
         val generation = pageGeneration
-        val text = files.joinToString("\n") { "[received] $it" }
-        val jsText = org.json.JSONObject.quote(text)
-        val js = """
-            (function(){
-              const t = $jsText;
-              const visible = Array.from(document.querySelectorAll('[data-composer-input]'))
-                .filter(el => el.getClientRects().length && !el.disabled && !el.readOnly &&
-                  (el.isContentEditable || el.tagName === 'TEXTAREA'));
-              if (visible.length !== 1) return 'no-input';
-              const el = visible[0];
-              const read = () => el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '');
-              const requested = Array.from(new Set(t.split("\n")));
-              const missing = () => {
-                const existing = new Set(read().split(/\r?\n/));
-                return requested.filter(line => !existing.has(line));
-              };
-              // A previous callback can be lost before another share is appended.
-              const delta = missing().join("\n");
-              if (!delta) return 'ok';
-              el.focus();
-              if (el.tagName === 'TEXTAREA') {
-                const start = el.value.length;
-                const end = start;
-                const ins = (start ? "\n" : "") + delta;
-                el.setRangeText(ins, start, end, 'end');
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-              } else {
-                const selection = window.getSelection();
-                const range = document.createRange();
-                range.selectNodeContents(el);
-                range.collapse(false);
-                selection.removeAllRanges();
-                selection.addRange(range);
-                document.execCommand('insertText', false, (read().trim() ? "\n" : "") + delta);
-              }
-              return missing().length ? 'no-input' : 'ok';
-            })();
-        """.trimIndent()
         inboxAttempt = attempt
-        fun complete(result: String?) {
+        fun current() = view === webView && generation == pageGeneration && panelEpoch() != null
+        fun complete(result: String?, delivered: List<String> = emptyList(), owner: String = "") {
             if (inboxAttempt !== attempt) return
             inboxAttempt = null
-            if (view !== webView || generation != pageGeneration || panelEpoch() == null) return
-            if (result == "\"ok\"") {
-                val more = runCatching { Inbox.acknowledge(this, files) }.getOrDefault(false)
-                if (more) view.post { deliverInboxFiles(view) }
-            } else if (retry < 40) {
+            if (!current()) return
+            val more = if (result == "\"ok\"") {
+                runCatching { Inbox.acknowledge(this, delivered, owner) }.getOrNull()
+            } else null
+            if (more == true) view.post { deliverInboxFiles(view) }
+            else if (more == null && retry < 40) {
                 view.postDelayed({
                     if (generation == pageGeneration) deliverInboxFiles(view, retry + 1)
                 }, 300L)
             }
         }
-        runCatching { view.evaluateJavascript(js) { result -> complete(result) } }
+        fun onTarget(raw: String?) {
+            if (inboxAttempt !== attempt) return
+            val target = runCatching { org.json.JSONArray(raw ?: "") }.getOrNull()
+            val owner = target?.optString(0).orEmpty()
+            if (!current() || owner.isBlank()) { complete(null); return }
+            val seen = target?.optJSONArray(1)
+            val done = (0 until (seen?.length() ?: 0)).mapNotNull { seen?.optString(it) }
+                .filter { it in snapshot }
+            // Commit the binding before touching a draft. Losing either callback
+            // cannot make these ids eligible for delivery into a different chat.
+            val entries = runCatching { Inbox.claim(this, snapshot - done.toSet(), owner) }.getOrNull()
+            if (entries == null) { complete(null); return }
+            if (entries.isEmpty()) { complete("\"ok\"", done, owner); return }
+            val ids = entries.map { it.id }
+            val jsIds = org.json.JSONArray(ids).toString()
+            val jsOwner = org.json.JSONObject.quote(owner)
+            val files = entries.map { it.path }
+            val text = files.joinToString("\n") { "[received] $it" }
+            val jsText = org.json.JSONObject.quote(text)
+            val js = """
+                (function(){
+                  const t = $jsText;
+                  const ids = $jsIds, owner = $jsOwner;
+                  const current = () => window.__dshInboxTarget && window.__dshInboxTarget() === owner;
+                  if (!current()) return 'changed';
+                  const visible = Array.from(document.querySelectorAll('[data-composer-input]'))
+                    .filter(el => el.getClientRects().length && !el.disabled && !el.readOnly &&
+                      (el.isContentEditable || el.tagName === 'TEXTAREA'));
+                  if (visible.length !== 1) return 'no-input';
+                  const el = visible[0];
+                  const read = () => el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '');
+                  const requested = Array.from(new Set(t.split("\n")));
+                  const missing = () => {
+                    const existing = new Set(read().split(/\r?\n/));
+                    return requested.filter(line => !existing.has(line));
+                  };
+                  // A previous callback can be lost before another share is appended.
+                  const delta = missing().join("\n");
+                  const confirm = () => {
+                    if (!current() || missing().length) return 'no-input';
+                    const seen = window.__dshInboxSeen || (window.__dshInboxSeen = new Set());
+                    ids.forEach(id => seen.add(id));
+                    while (seen.size > 1024) seen.delete(seen.values().next().value);
+                    return 'ok';
+                  };
+                  if (!delta) return confirm();
+                  el.focus();
+                  if (!current() || el.isConnected === false) return 'changed';
+                  if (el.tagName === 'TEXTAREA') {
+                    const start = el.value.length;
+                    const end = start;
+                    const ins = (start ? "\n" : "") + delta;
+                    el.setRangeText(ins, start, end, 'end');
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                  } else {
+                    const selection = window.getSelection();
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    range.collapse(false);
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                    document.execCommand('insertText', false, (read().trim() ? "\n" : "") + delta);
+                  }
+                  return confirm();
+                })();
+            """.trimIndent()
+            runCatching { view.evaluateJavascript(js) { result -> complete(result, done + ids, owner) } }
+                .onFailure { complete(null) }
+        }
+        // Read the same selection used by the Web UI. Return opaque ids only.
+        val readTarget = """
+            (function(){
+              if (!window.__dshInboxTarget) {
+                window.__dshInboxTarget = function(){
+                  try {
+                    const saved = JSON.parse(window.localStorage.getItem('dsh.sessions.current'));
+                    return saved && typeof saved.sessionId === 'string' ? saved.sessionId : '';
+                  } catch (_) { return ''; }
+                };
+              }
+              return [window.__dshInboxTarget(), Array.from(window.__dshInboxSeen || [])];
+            })();
+        """.trimIndent()
+        runCatching { view.evaluateJavascript(readTarget) { raw -> onTarget(raw) } }
             .onFailure { complete(null) }
         // Never leave a queue blocked if the renderer drops its callback.
         view.postDelayed({ complete(null) }, 2_000L)

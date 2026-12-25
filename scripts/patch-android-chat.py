@@ -116,30 +116,76 @@ PI_RETRY = r'''						const chunk = result.value;
 						} else yield chunk;'''
 
 # Android host and container mounts may have different absolute paths.
-# Remember only working direct link: dependencies, never pnpm store internals.
-LINKS = '''		const androidLinks = [];
+# Keep local direct dependencies and both pnpm importers consistent.
+LINKS = r'''		const androidLinks = [];
 		const fsLinks = await import("node:fs/promises");
+		const { relative: relativeLink } = await import("node:path");
 		for (const [name, spec] of Object.entries(beforeDependencies)) {
-			if (typeof spec !== "string" || !spec.startsWith("link:") ||
-				!/^(@[a-z0-9_.-]+\\/)?[a-z0-9_-][a-z0-9_.-]*$/i.test(name)) continue;
+			if (typeof spec !== "string" || !spec.startsWith("link:") || spec.length === 5 ||
+				!/^(@[a-z0-9_.-]+\/)?[a-z0-9_-][a-z0-9_.-]*$/i.test(name)) continue;
 			const path = join(dir, "node_modules", name);
-			const target = await fsLinks.readlink(path).catch(() => undefined);
-			if (target && existsSync(join(path, "package.json"))) androidLinks.push({ name, spec, path, target });
+			const existing = await fsLinks.readlink(path).catch(error => {
+				if (error.code !== "ENOENT" && error.code !== "EINVAL") throw error;
+			});
+			const declared = resolve(dir, spec.slice(5));
+			// A host absolute path may not exist in the container. Prefer the
+			// declared source when visible, otherwise retain a working local link.
+			const source = existsSync(join(declared, "package.json")) ? declared :
+				existing && existsSync(join(path, "package.json")) ? resolve(dirname(path), existing) : declared;
+			androidLinks.push({ name, spec, path, source });
 		}
-		async function restoreAndroidLinks(deps) {
-			for (const { name, spec, path, target } of androidLinks) {
-				if (deps[name] !== spec || existsSync(join(path, "package.json"))) continue;
-				const original = resolve(dirname(path), target);
-				if (!existsSync(join(original, "package.json"))) throw new Error("Local plugin source is missing: " + name);
+		async function restoreAndroidLinks(deps, preparing = false) {
+			for (const { name, spec, path, source } of androidLinks) {
+				if (deps[name] !== spec) continue;
 				const entry = await fsLinks.lstat(path).catch(error => {
 					if (error.code !== "ENOENT") throw error;
 				});
-				if (entry && !entry.isSymbolicLink()) throw new Error("Cannot replace non-link plugin entry: " + name);
+				if (entry && !entry.isSymbolicLink()) {
+					if (preparing) continue;
+					throw new Error("Cannot replace non-link plugin entry: " + name);
+				}
+				if (!existsSync(join(source, "package.json"))) {
+					if (preparing) continue; // pnpm may be removing this dependency.
+					throw new Error("Local plugin source is missing: " + name);
+				}
+				if (entry && resolve(dirname(path), await fsLinks.readlink(path)) === source) continue;
 				await mkdir(dirname(path), { recursive: true });
 				const temporary = path + ".restore-" + randomUUID();
-				await fsLinks.symlink(target, temporary);
+				await fsLinks.symlink(relativeLink(dirname(path), source) || ".", temporary);
 				try { await fsLinks.rename(temporary, path); }
 				finally { await rm(temporary, { force: true }); }
+			}
+		}
+		// Repair before installedBefore is captured, or the compatibility guard
+		// would misclassify a recovered plugin as an unexpected new install.
+		await restoreAndroidLinks(beforeDependencies, true);
+		async function repairAndroidLocks(deps) {
+			const kept = androidLinks.filter(({ name, spec }) => deps[name] === spec);
+			if (!kept.length) return;
+			const { parseDocument, isScalar } = await import("yaml");
+			for (const { path } of savedFiles) {
+				if (!path.endsWith(".yaml")) continue;
+				const text = optionalFile(path);
+				if (!text) continue;
+				const doc = parseDocument(text);
+				if (doc.errors.length) throw doc.errors[0];
+				const edits = [];
+				for (const { name, source } of kept) {
+					for (const section of ["dependencies", "optionalDependencies", "devDependencies"]) {
+						for (const field of ["specifier", "version"]) {
+							const node = doc.getIn(["importers", ".", section, name, field], true);
+							if (!isScalar(node) || typeof node.value !== "string" || !node.value.startsWith("link:")) continue;
+							if (resolve(dir, node.value.slice(5)) === source) continue;
+							const [start, end] = node.range;
+							edits.push({ start, end, replacement: JSON.stringify("link:" + (relativeLink(dir, source) || ".")) });
+						}
+					}
+				}
+				// Keep all other importers, comments, integrity fields and pnpm changes byte-for-byte.
+				let fixed = text;
+				for (const { start, end, replacement } of edits.sort((a,b) => b.start - a.start))
+					fixed = fixed.slice(0, start) + replacement + fixed.slice(end);
+				if (fixed !== text) await writeFileAtomic(path, fixed, { mode: 384 });
 			}
 		}'''
 BEFORE_LINK = '\t\tconst beforeDependencies = directDependencies(before);'
@@ -159,10 +205,11 @@ PATCHES = {
         (PI_YIELD, PI_RETRY),
     ],
     "dsh-plugin-manager": [
+        ('const savedFiles = ["package.json", "pnpm-lock.yaml"]', 'const savedFiles = ["package.json", "pnpm-lock.yaml", "node_modules/.pnpm/lock.yaml"]'),
         (BEFORE_LINK, BEFORE_LINK + "\n" + LINKS),
-        (LINK_AFTER, LINK_AFTER + "\n\t\t\t\ttry { await restoreAndroidLinks(directDependencies(after)); }\n\t\t\t\tcatch (err) { await restore(); await restoreAndroidLinks(beforeDependencies); throw err; }"),
+        (LINK_AFTER, LINK_AFTER + "\n\t\t\t\ttry { await restoreAndroidLinks(directDependencies(after)); await repairAndroidLocks(directDependencies(after)); }\n\t\t\t\tcatch (err) { await restore(); await restoreAndroidLinks(beforeDependencies); throw err; }"),
         (LINK_FAIL, RESTORE_LINKS + "\n" + LINK_FAIL),
-        (REPAIR_LINK, REPAIR_LINK + "\n\t\t\t\t\tawait restoreAndroidLinks(beforeDependencies);"),
+        (REPAIR_LINK, REPAIR_LINK + "\n\t\t\t\t\tawait restore();\n\t\t\t\t\tawait restoreAndroidLinks(beforeDependencies);"),
     ],
     "dsh-compaction-basic": [
         (STEP, FREEZE + STEP),

@@ -38,7 +38,7 @@ import java.util.zip.ZipOutputStream
  * ## 刻意不包含
  *   · profiles/（API key、登录态）：zip 会被随手转发，凭据不能默认进包；
  *   · engine/extensions/：体积大、可重装；
- *   · node_modules/：可由包管理器重建，且动辄数万文件；
+ *   · 工作区中的 node_modules/：可由包管理器重建，且动辄数万文件；
  *   · 软链：只记录跳过数量，绝不跟随（防把链指向的外部内容打进包）。
  *
  * ## 失败策略
@@ -200,7 +200,7 @@ object DataExport {
                 root,
                 maxEntries = Int.MAX_VALUE,
                 skipDir = {
-                    it.name == "node_modules" || filter?.traverse(it) == false ||
+                    (dir == "workspaces" && it.name == "node_modules") || filter?.traverse(it) == false ||
                         (chats && it.parentFile == root && it.name.startsWith(".trash-")) ||
                         (chats && snapshot != null && it.parentFile?.parentFile == root && it.name !in snapshot.folders && defer(it))
                 },

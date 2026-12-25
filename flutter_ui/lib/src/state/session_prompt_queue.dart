@@ -71,6 +71,10 @@ class SessionPromptQueue extends ChangeNotifier {
     required bool retry,
     required bool queueOnly,
   }) async {
+    // A failed directory read is not a legacy host without receipts.
+    if (_loadingJournal || _restorationFailed) {
+      throw StateError('待发队列和发送记录尚未读取完成。');
+    }
     final delivery = _delivery;
     if (delivery == null || !delivery.tracksDelivery ||
         (queueOnly && (delivery.receipt == null || invalidReceipt))) {
@@ -90,7 +94,7 @@ class SessionPromptQueue extends ChangeNotifier {
   }
 
   Future<void> forgetReceipt() async {
-    if (!hasReceipt || _loadingJournal) return;
+    if (!hasReceipt || _loadingJournal || _restorationFailed) return;
     setSubmitting(true);
     try {
       await complete(_delivery?.receipt);
@@ -267,7 +271,8 @@ class SessionPromptQueue extends ChangeNotifier {
   }
 
   PromptSubmission? begin() {
-    if (_loadingJournal || submitting || sending || _items.isEmpty || _removing.contains(first)) return null;
+    if (_loadingJournal || _restorationFailed || submitting || sending ||
+        _items.isEmpty || _removing.contains(first)) return null;
     _sending = _items.first;
     notifyListeners();
     return _sending;

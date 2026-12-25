@@ -124,16 +124,17 @@ class ExtensionStoreActivity : ThemedActivity() {
      * Every list render then reads memory only.
      */
     private var linuxInstalled: Map<String, String>? = null
+    private var linuxReadGeneration = 0L
+    private var linuxReading = true
+    private val linuxReady get() = !linuxReading && linuxInstalled != null
 
     /** Per-extension selected version id (only meaningful for entries with versions). */
     private fun verPrefs() = getSharedPreferences("ext_versions", MODE_PRIVATE)
 
     private fun selectedVersion(ext: ExtensionManager.Extension): String? {
-        if (ext.versions.isEmpty()) return null
+        if (!linuxMode || ext.versions.isEmpty()) return null
         val v = verPrefs().getString(ext.id, null) ?: return null
-        // A selection stored in Alpine can be unavailable after switching to Ubuntu.
-        val row = ext.versions.firstOrNull { it.id == v } ?: return null
-        if (linuxMode && LinuxExtensionBridge.packagesOf(row.packages, linuxFamily).isEmpty()) return null
+        if (LinuxExtensionBridge.availableVersions(ext, linuxFamily).none { it.id == v }) return null
         return v
     }
 
@@ -185,8 +186,7 @@ class ExtensionStoreActivity : ThemedActivity() {
         items = manager.loadCatalog()
         bindTools()
         buildFilterChips()
-        renderAll()
-        loadLinuxSnapshot()
+        if (linuxMode) loadLinuxSnapshot() else renderAll()
 
         // Download task state stream: progress is restored after an Activity recreate,
         // and tasks keep running in ExtensionManager's process-level scope (background
@@ -386,6 +386,21 @@ class ExtensionStoreActivity : ThemedActivity() {
 
     /** Rebuild the list for the current filter; section headers only appear once per category. */
     private fun renderAll() {
+        if (linuxMode) {
+            val ready = linuxReady
+            findViewById<MaterialButton>(R.id.toolInstallAll).isEnabled = ready
+            findViewById<MaterialButton>(R.id.toolRepair).isEnabled = ready
+            findViewById<MaterialButton>(R.id.toolCheck).apply {
+                isEnabled = !linuxReading
+                setText(if (ready || linuxReading) R.string.ext_tool_check else R.string.about_update_action_retry)
+            }
+            if (!ready) {
+                adapter.submit(emptyList())
+                emptyView.visibility = View.GONE
+                refreshHeader()
+                return
+            }
+        }
         val shown = items.filter {
             categoryFilter == null ||
                 it.categoryKey.ifEmpty { legacyCategoryKey(it.category) } == categoryFilter
@@ -538,7 +553,7 @@ class ExtensionStoreActivity : ThemedActivity() {
     }
 
     /** Packages currently installed in the container (name -> version); empty means "none". */
-    private fun linuxHave(): Map<String, String> = linuxInstalled ?: emptyMap()
+    private fun linuxHave(): Map<String, String> = checkNotNull(linuxInstalled)
 
     /**
      * Count the default package set plus every optional version
@@ -564,29 +579,32 @@ class ExtensionStoreActivity : ThemedActivity() {
      * what makes Android show the "app isn't responding" dialog.
      */
     private fun loadLinuxSnapshot() {
-        if (!linuxMode) return
-        uiScope.launch {
-            val have = withContext(Dispatchers.IO) { readLinuxSnapshot() }
-            linuxInstalled = have
-            renderAll()
-        }
+        if (linuxMode) uiScope.launch { refreshLinuxSnapshotFromIo() }
     }
 
-    private fun readLinuxSnapshot(): Map<String, String>? {
-        if (linuxMode) linuxInstalled = runCatching { pkgManager.installed() }.getOrNull()
-        return linuxInstalled
-    }
-
-    /** Re-read the snapshot after an install/remove/repair (also off the main thread). */
-    private suspend fun refreshLinuxSnapshotFromIo() {
-        if (!linuxMode) return
-        val have = withContext(Dispatchers.IO) { readLinuxSnapshot() }
-        linuxInstalled = have
+    // Both supported base images contain packages. A failed or empty query is not
+    // evidence that every extension is missing. Never publish stale reads over a newer one.
+    private suspend fun refreshLinuxSnapshotFromIo(): Boolean {
+        if (!linuxMode) return false
+        val request = ++linuxReadGeneration
+        val family = linuxFamily
+        linuxReading = true
         renderAll()
+        val have = withContext(Dispatchers.IO) {
+            runCatching {
+                pkgManager.installed().takeIf { it.isNotEmpty() && family == LinuxExtensionBridge.activeFamily(this@ExtensionStoreActivity) }
+            }.getOrNull()
+        }
+        if (request != linuxReadGeneration || isFinishing || isDestroyed) return false
+        linuxInstalled = have
+        linuxReading = false
+        renderAll()
+        return have != null
     }
 
     /** Refresh one entry (all other call sites go through here, never through a full rebuild). */
     private fun refreshRow(ext: ExtensionManager.Extension) {
+        if (linuxMode && !linuxReady) return
         val state = stateOf(ext)
         refreshRowById(ext.id)
         refreshHeader()
@@ -599,6 +617,11 @@ class ExtensionStoreActivity : ThemedActivity() {
         if (linuxMode) {
             // Linux "installed" counts rootfs packages, a different measure from the
             // native extension directories, hence a different sentence.
+            if (!linuxReady) {
+                tvSubtitle.text = if (linuxReading) getString(R.string.linux_workbench_tools_loading)
+                    else getString(R.string.linux_workbench_tools_title) + " " + getString(R.string.linux_diag_unreadable)
+                return
+            }
             val active = items.count { stateOf(it) == ExtensionManager.ExtState.ACTIVATED }
             val osName = runCatching {
                 app.dsh.mobile.engine.LinuxEnvironmentManager.get(this).activeOption().displayName
@@ -941,7 +964,8 @@ class ExtensionStoreActivity : ThemedActivity() {
      */
     private fun refreshVersionBar(ext: ExtensionManager.Extension, refs: ExtRowRefs) {
         // Single-version entries have nothing to choose: hide the row entirely.
-        if (ext.versions.size <= 1) {
+        val choices = if (linuxMode) LinuxExtensionBridge.availableVersions(ext, linuxFamily) else emptyList()
+        if (choices.size <= 1) {
             refs.versionScroll.visibility = View.GONE
             refs.versions.removeAllViews()
             return
@@ -965,13 +989,14 @@ class ExtensionStoreActivity : ThemedActivity() {
         // Official behaviour: a Chip animates its checked icon and shape when
         // setChecked() flips an *already attached* chip. So the chips are built once
         // per version set and afterwards only have their checked state updated.
-        val wanted = ext.versions.map { it.id }
+        val wanted = choices.map { it.id }
         val current = (0 until refs.versions.childCount).map { refs.versions.getChildAt(it).tag as? String }
-        val reuse = current.size == wanted.size && current == wanted
+        val reuse = refs.versionScroll.tag == ext.id && current == wanted
+        refs.versionScroll.tag = ext.id
 
         if (!reuse) {
             refs.versions.removeAllViews()
-            ext.versions.forEach { v ->
+            choices.forEach { v ->
                 val chip = Chip(this).apply {
                     // Version number only: chip width is limited, "OpenJDK 17" would be
                     // truncated, and the entry name (OpenJDK) is already on the line above.
@@ -994,7 +1019,7 @@ class ExtensionStoreActivity : ThemedActivity() {
 
         // Update text (check marks / partial counts change after an install) and checked
         // state in place -- setChecked on an attached chip animates.
-        ext.versions.forEachIndexed { index, v ->
+        choices.forEachIndexed { index, v ->
             val chip = refs.versions.getChildAt(index) as? Chip ?: return@forEachIndexed
             val pkgs = LinuxExtensionBridge.packagesOf(v.packages, linuxFamily)
             val n = pkgs.count { have.containsKey(it) }
@@ -1007,7 +1032,7 @@ class ExtensionStoreActivity : ThemedActivity() {
                     partially -> append("  ").append(n).append('/').append(pkgs.size)
                 }
             }
-            chip.isEnabled = !linuxMode || pkgs.isNotEmpty()
+            chip.isEnabled = pkgs.isNotEmpty()
             chip.isChecked = chip.isEnabled && hi == v.id
         }
     }
@@ -1049,7 +1074,7 @@ class ExtensionStoreActivity : ThemedActivity() {
      */
     private fun onPickVersion(ext: ExtensionManager.Extension, versionId: String, pkgs: List<String>) {
         // An empty plan must never enter the remove-and-switch path.
-        if (linuxMode && pkgs.isEmpty()) return
+        if (!linuxMode || !linuxReady || pkgs.isEmpty()) return
         val have = linuxHave()
         if (ExtensionVersionPlan.isReady(pkgs, have)) {
             setSelectedVersion(ext, versionId)
@@ -1086,6 +1111,7 @@ class ExtensionStoreActivity : ThemedActivity() {
     // ================= actions =================
 
     private fun onAction(ext: ExtensionManager.Extension) {
+        if (linuxMode && !linuxReady) return
         // Linux mode has no two-step download/activate: an apk is usable once
         // installed, so install and remove are single steps.
         if (linuxMode) {
@@ -1118,7 +1144,8 @@ class ExtensionStoreActivity : ThemedActivity() {
      * "activate" step, and takes noticeably longer (unpacking plus post-install
      * scripts), hence the progress dialog.
      */
-    private fun linuxInstall(ext: ExtensionManager.Extension) {
+    private fun linuxInstall(ext: ExtensionManager.Extension, ver: String? = selectedVersion(ext)) {
+        if (!linuxReady) return
         LinuxExtensionBridge.unavailableReason(ext, linuxFamily)?.let { reason ->
             app.dsh.mobile.ui.DshDialog(this)
                 .title(ext.name)
@@ -1127,9 +1154,8 @@ class ExtensionStoreActivity : ThemedActivity() {
                 .show()
             return
         }
-        val ver = selectedVersion(ext)
         val pkgs = LinuxExtensionBridge.resolvePackages(ext, ver, linuxFamily)
-            ?: LinuxExtensionBridge.packagesOf(ext.packages, linuxFamily)
+            ?.takeIf { it.isNotEmpty() } ?: return
         val shownName = ver?.let { id -> ext.versions.firstOrNull { it.id == id }?.label ?: id }
             ?.let { "$ver ($it)" } ?: ext.name
         // rootOnly entries still install without root (they are useful to a root user,
@@ -1187,7 +1213,7 @@ class ExtensionStoreActivity : ThemedActivity() {
                 // The installed table must be re-read after an install, otherwise the
                 // status dot keeps showing the cached (stale) state.
                 uiScope.launch {
-                    refreshLinuxSnapshotFromIo()
+                    if (!refreshLinuxSnapshotFromIo()) return@launch
                     if (r.ok) {
                         // 'this' inside a coroutine lambda is the CoroutineScope, not the
                         // Activity, so the toast context has to be named explicitly.
@@ -1222,6 +1248,7 @@ class ExtensionStoreActivity : ThemedActivity() {
         // presence.versionId means "the default package set is installed" (a legal
         // result, not a failure); resolvePackages(null) resolves back to the default
         // set, so null must not be treated as "not found".
+        if (!linuxReady) return
         val target = versionId ?: installedPresence(ext)?.versionId
         val pkgs = LinuxExtensionBridge.resolvePackages(ext, target, linuxFamily)
             ?: LinuxExtensionBridge.packagesOf(ext.packages, linuxFamily)
@@ -1239,10 +1266,9 @@ class ExtensionStoreActivity : ThemedActivity() {
                     work = { onLine -> LinuxExtensionBridge.remove(this, ext, target, onLine) },
                     failed = { !it.ok },
                     resultText = { it.rawOutput },
-                    onDone = {
+                    onDone = { result ->
                         uiScope.launch {
-                            refreshLinuxSnapshotFromIo()
-                            onRemoved?.invoke()
+                            if (refreshLinuxSnapshotFromIo() && result.ok) onRemoved?.invoke()
                         }
                     },
                 )
@@ -1360,54 +1386,48 @@ class ExtensionStoreActivity : ThemedActivity() {
      * - none present          -> not installed (not counted, not repaired).
      */
     private fun runLinuxHealthCheck() {
-        val progress = showProgress(getString(R.string.ext_checking))
-        Thread({
-            val have = runCatching { pkgManager.installed() }.getOrElse { emptyMap() }
-            linuxInstalled = have
+        if (linuxReading) return
+        uiScope.launch {
+            if (!refreshLinuxSnapshotFromIo()) return@launch
             val checked = items.map { it to stateOf(it) }
             val installed = checked.filter {
                 it.second == ExtensionManager.ExtState.ACTIVATED ||
                     it.second == ExtensionManager.ExtState.DOWNLOADED
             }
             val partial = installed.filter { it.second == ExtensionManager.ExtState.DOWNLOADED }
-            runOnUiThread {
-                dismissProgress(progress)
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                renderAll()
-                if (installed.isEmpty()) {
-                    alert(getString(R.string.ext_check_title), getString(R.string.ext_linux_check_none))
-                    return@runOnUiThread
-                }
-                val detail = partial.joinToString(NEWLINE) { entry ->
-                    // Naming the missing packages is far more useful than "incomplete"
-                    // (same source as the per-row partial tag).
-                    val missing = LinuxExtensionBridge.partialNote(entry.first, linuxFamily)
-                    LIST_BULLET + " " + entry.first.name + (missing?.let { m -> " (missing: $m)" } ?: "")
-                }
-                val msg = if (partial.isEmpty())
-                    getString(R.string.ext_check_all_ok, installed.size)
-                else getString(
-                    R.string.ext_linux_check_summary,
-                    installed.size,
-                    installed.size - partial.size,
-                    partial.size,
-                    detail,
-                )
-                com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
-                    .setTitle(getString(R.string.ext_check_title))
-                    .setMessage(msg)
-                    .setPositiveButton(R.string.ob_got_it, null)
-                    .apply {
-                        // Repair reuses repairBroken()'s Linux branch; confirmRepair()
-                        // must never run here (that is the Termux download queue, a
-                        // different system from the container package database).
-                        if (partial.isNotEmpty()) {
-                            setNeutralButton(getString(R.string.ext_repair_go)) { _, _ -> repairBroken() }
-                        }
-                    }
-                    .show()
+            if (installed.isEmpty()) {
+                alert(getString(R.string.ext_check_title), getString(R.string.ext_linux_check_none))
+                return@launch
             }
-        }, "ext-linux-health").apply { isDaemon = true; start() }
+            val detail = partial.joinToString(NEWLINE) { entry ->
+                // Naming the missing packages is far more useful than "incomplete"
+                // (same source as the per-row partial tag).
+                val missing = LinuxExtensionBridge.partialNote(entry.first, linuxFamily)
+                LIST_BULLET + " " + entry.first.name + (missing?.let { m -> " (missing: $m)" } ?: "")
+            }
+            val msg = if (partial.isEmpty())
+                getString(R.string.ext_check_all_ok, installed.size)
+            else getString(
+                R.string.ext_linux_check_summary,
+                installed.size,
+                installed.size - partial.size,
+                partial.size,
+                detail,
+            )
+            com.google.android.material.dialog.MaterialAlertDialogBuilder(this@ExtensionStoreActivity)
+                .setTitle(getString(R.string.ext_check_title))
+                .setMessage(msg)
+                .setPositiveButton(R.string.ob_got_it, null)
+                .apply {
+                    // Repair reuses repairBroken()'s Linux branch; confirmRepair()
+                    // must never run here (that is the Termux download queue, a
+                    // different system from the container package database).
+                    if (partial.isNotEmpty()) {
+                        setNeutralButton(getString(R.string.ext_repair_go)) { _, _ -> repairBroken() }
+                    }
+                }
+                .show()
+        }
     }
 
     private fun alert(title: String, msg: String) {
@@ -1419,19 +1439,34 @@ class ExtensionStoreActivity : ThemedActivity() {
     }
 
     /** Install all missing: enqueue every not-installed extension (concurrent downloads). */
+    private fun linuxTargets(state: ExtensionManager.ExtState): List<List<String>> {
+        if (!linuxReady) return emptyList()
+        return items.mapNotNull { ext ->
+            if (ext.apkUrl.isNotBlank() || LinuxExtensionBridge.unavailableReason(ext, linuxFamily) != null ||
+                stateOf(ext) != state) return@mapNotNull null
+            LinuxExtensionBridge.resolvePackages(ext, selectedVersion(ext), linuxFamily)?.takeIf { it.isNotEmpty() }
+        }
+    }
+
     private fun installAllMissing() {
-        val missing = items.filter { stateOf(it) == ExtensionManager.ExtState.NOT_DOWNLOADED }
-        if (missing.isEmpty()) { alert(getString(R.string.ext_install_all_title), getString(R.string.ext_install_all_none)); return }
+        if (linuxMode && !linuxReady) return
+        val generation = linuxReadGeneration
+        val targets = if (linuxMode) linuxTargets(ExtensionManager.ExtState.NOT_DOWNLOADED) else emptyList()
+        val missing = if (linuxMode) emptyList() else items.filter {
+            !it.linuxOnly && stateOf(it) == ExtensionManager.ExtState.NOT_DOWNLOADED
+        }
+        val count = if (linuxMode) targets.size else missing.size
+        if (count == 0) { alert(getString(R.string.ext_install_all_title), getString(R.string.ext_install_all_none)); return }
         app.dsh.mobile.ui.DshDialog(this)
             .title(getString(R.string.ext_install_all_title))
-            .message(getString(R.string.ext_install_all_msg, missing.size))
+            .message(getString(R.string.ext_install_all_msg, count))
             .positive(getString(R.string.ext_install_all_go)) {
                 if (linuxMode) {
                     // Linux mode adds every package in one apk call: apk resolves the
                     // dependency closure itself, and calling it once per extension
                     // re-parses the index every time (measured: 20 entries took 4+ min).
-                    val pkgs = missing.flatMap { LinuxExtensionBridge.packagesOf(it.packages, linuxFamily) }
-                        .distinct()
+                    if (!linuxReady || generation != linuxReadGeneration) return@positive
+                    val pkgs = targets.flatten().distinct()
                     val progress = showProgress(getString(R.string.ext_linux_installing_all, pkgs.size))
                     Thread({
                         val r = runCatching { pkgManager.install(pkgs) }
@@ -1439,20 +1474,19 @@ class ExtensionStoreActivity : ThemedActivity() {
                         runOnUiThread {
                             dismissProgress(progress)
                             if (isFinishing || isDestroyed) return@runOnUiThread
-                            linuxInstalled = runCatching { pkgManager.installed() }.getOrNull()
+                            loadLinuxSnapshot()
                             Toast.makeText(
                                 this,
-                                if (r.ok) getString(R.string.ext_install_all_started, missing.size)
-                                else getString(R.string.ext_linux_install_failed, missing.size) +
+                                if (r.ok) getString(R.string.ext_install_all_started, count)
+                                else getString(R.string.ext_linux_install_failed, count) +
                                     ": " + r.rawOutput.take(200),
                                 Toast.LENGTH_LONG
                             ).show()
-                            renderAll()
                         }
                     }, "ext-linux-install-all").start()
                 } else {
                     missing.forEach { runCatching { manager.enqueue(it) } }
-                    notice(getString(R.string.ext_install_all_started, missing.size))
+                    notice(getString(R.string.ext_install_all_started, count))
                     refreshHeader()
                 }
             }
@@ -1466,37 +1500,32 @@ class ExtensionStoreActivity : ThemedActivity() {
         // guaranteed by apk's own database (apk fix can repair it), so "repair" means
         // re-running apk add for the installed entries.
         if (linuxMode) {
-            val progress = showProgress(getString(R.string.ext_checking))
-            Thread({
-                linuxInstalled = runCatching { pkgManager.installed() }.getOrElse { emptyMap() }
-                val partial = items.filter { stateOf(it) == ExtensionManager.ExtState.DOWNLOADED }
-                runOnUiThread {
-                    dismissProgress(progress)
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    if (partial.isEmpty()) {
-                        alert(getString(R.string.ext_repair_title), getString(R.string.ext_repair_none))
-                        return@runOnUiThread
-                    }
-                    val pkgs = partial.flatMap { LinuxExtensionBridge.packagesOf(it.packages, linuxFamily) }.distinct()
-                    val p2 = showProgress(getString(R.string.ext_linux_installing_all, pkgs.size))
-                    Thread({
-                        val r = runCatching { pkgManager.install(pkgs) }
-                            .getOrElse { LinuxPackageManager.OpResult(false, pkgs, it.message ?: "unknown error") }
-                        runOnUiThread {
-                            dismissProgress(p2)
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            linuxInstalled = runCatching { pkgManager.installed() }.getOrNull()
-                            Toast.makeText(
-                                this,
-                                if (r.ok) getString(R.string.ext_repair_started, partial.size)
-                                else getString(R.string.ext_unknown_error) + ": " + r.rawOutput.take(200),
-                                Toast.LENGTH_LONG
-                            ).show()
-                            renderAll()
-                        }
-                    }, "ext-linux-repair").start()
+            if (!linuxReady) return
+            uiScope.launch {
+                if (!refreshLinuxSnapshotFromIo()) return@launch
+                val partial = linuxTargets(ExtensionManager.ExtState.DOWNLOADED)
+                if (partial.isEmpty()) {
+                    alert(getString(R.string.ext_repair_title), getString(R.string.ext_repair_none))
+                    return@launch
                 }
-            }, "ext-linux-repair-scan").start()
+                val pkgs = partial.flatten().distinct()
+                val p2 = showProgress(getString(R.string.ext_linux_installing_all, pkgs.size))
+                Thread({
+                    val r = runCatching { pkgManager.install(pkgs) }
+                        .getOrElse { LinuxPackageManager.OpResult(false, pkgs, it.message ?: "unknown error") }
+                    runOnUiThread {
+                        dismissProgress(p2)
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        loadLinuxSnapshot()
+                        Toast.makeText(
+                            this@ExtensionStoreActivity,
+                            if (r.ok) getString(R.string.ext_repair_started, partial.size)
+                            else getString(R.string.ext_unknown_error) + ": " + r.rawOutput.take(200),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }, "ext-linux-repair").start()
+            }
             return
         }
         val progress = showProgress(getString(R.string.ext_checking))
@@ -1543,6 +1572,7 @@ class ExtensionStoreActivity : ThemedActivity() {
     }
 
     private fun confirmUninstall(ext: ExtensionManager.Extension) {
+        if (linuxMode && !linuxReady) return
         if (stateOf(ext) == ExtensionManager.ExtState.NOT_DOWNLOADED) return
         app.dsh.mobile.ui.DshDialog(this)
             .title(getString(R.string.ext_uninstall_title))
@@ -1561,8 +1591,10 @@ class ExtensionStoreActivity : ThemedActivity() {
 
     /** Reinstall: overwrite by re-downloading (wipe the old directory, then unpack and publish). */
     private fun confirmReinstall(ext: ExtensionManager.Extension) {
+        if (linuxMode && !linuxReady) return
         if (stateOf(ext) == ExtensionManager.ExtState.NOT_DOWNLOADED) return
-        val installPresence = installedPresence(ext)
+        val installPresence = if (linuxMode) installedPresence(ext) else null
+        val version = if (installPresence == null) selectedVersion(ext) else installPresence.versionId
         app.dsh.mobile.ui.DshDialog(this)
             .title(getString(R.string.ext_reinstall_title))
             .message(
@@ -1570,14 +1602,14 @@ class ExtensionStoreActivity : ThemedActivity() {
                     getString(R.string.ext_linux_reinstall_msg, ext.name,
                         (LinuxExtensionBridge.resolvePackages(
                             ext,
-                            installPresence?.versionId ?: if (installPresence == null) selectedVersion(ext) else null,
+                            version,
                             linuxFamily,
                         ) ?: LinuxExtensionBridge.packagesOf(ext.packages, linuxFamily)).joinToString(" + "))
                 else getString(R.string.ext_reinstall_msg, ext.name, ext.packages.joinToString(" + "))
             )
             .positive(getString(R.string.ext_dialog_reinstall), destructive = true) {
                 if (linuxMode) {
-                    linuxInstall(ext)   // apk has no "re-download": add again and it overwrites
+                    linuxInstall(ext, version)   // apk has no "re-download": add again and it overwrites
                     return@positive
                 }
                 notice(getString(R.string.ext_reinstall_start, ext.name))

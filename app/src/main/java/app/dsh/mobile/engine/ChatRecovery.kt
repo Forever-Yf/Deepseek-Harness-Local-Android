@@ -75,7 +75,7 @@ object ChatRecovery {
         val root = readRegistry(home)
         val registered = root?.let(::registeredSessionIds).orEmpty()
         val legacy = root != null && WorkspaceRegistrySchema.version(root) == 2
-        val pending = mutableListOf<File>()
+        val pending = linkedMapOf<File, String>()
         // EngineConfig can externalise sessions/ through an app-managed link.
         // Resolve that root once and never follow links within the project tree.
         val sessionsRoot = File(home, "sessions").canonicalFile
@@ -97,11 +97,11 @@ object ChatRecovery {
             if (replay != null && file.name == SESSION_FILE && !legacy && meta?.legacy != true) {
                 // A fresh environment checkpoint still cannot identify a hidden
                 // subagent. Re-read the header before offering a conversation.
-                pending += file
+                pending[file] = id
             } else if (!legacy && meta?.legacy != true && file.name == SESSION_FILE &&
                 ((meta?.environmentId == null && meta?.standalone != true) ||
                     File(cache, "$id.json").lastModified() < file.lastModified())) {
-                pending += file
+                pending[file] = id
             } else if (meta != null) collect(id, file, meta)
         }
 
@@ -121,15 +121,15 @@ object ChatRecovery {
             for (dir in nested) {
                 val f = File(dir, SESSION_FILE)
                 if (Files.isSymbolicLink(f.toPath()) || !f.isFile) continue
-                inspect(dir.name, f)
+                inspect(BackupSessionFormat.sessionId(dir.name) ?: continue, f)
             }
         }
 
         if (pending.isNotEmpty() && replay != null) {
-            val verified = replay(pending)
-            for (file in pending) {
+            val verified = replay(pending.keys.toList())
+            for ((file, id) in pending) {
                 val meta = verified[file] ?: continue
-                if (meta.environmentId != null) collect(file.parentFile!!.name, file, meta)
+                if (meta.environmentId != null) collect(id, file, meta)
             }
         }
         return ScanResult(orphans.sortedByDescending { it.createdAt }, registered.size, total)

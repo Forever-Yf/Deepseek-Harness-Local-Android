@@ -268,6 +268,7 @@ class ChatController extends ChangeNotifier {
   };
 
   bool get canSend =>
+      !_queue.restorationFailed &&
       !_queue.loadingMarker && !_queue.needsReselection && !_queue.submitting &&
       permissionKnown &&
       !_permissionWriteInFlight &&
@@ -301,9 +302,11 @@ class ChatController extends ChangeNotifier {
   }
 
   /// Whether a message can join the running turn now (DSH steering).
-  bool get canSteer => isBusy && transport is SteeringTransport;
+  bool get canSteer =>
+      !_queue.restorationFailed && isBusy && transport is SteeringTransport;
 
   bool get canDispatchQueued =>
+      !_queue.restorationFailed &&
       !_queue.submitting && !_queue.loadingMarker && !_queue.sending &&
       _queue.first != null &&
       queuedDispatchError == null &&

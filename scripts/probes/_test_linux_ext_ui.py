@@ -164,11 +164,28 @@ def main():
     ok("linuxMode is lazy (survives activity recreate)",
        re.search(r"private val linuxMode[^\n]*by lazy", act) is not None)
     # 坑 2：曾经每行都调 apk info -v，20 行 = 20 次容器进程 → 页面卡死
-    ok("installed snapshot taken once in buildList",
-       "if (linuxMode) linuxInstalled = runCatching { pkgManager.installed() }" in act)
-    # 坑 3：装完不刷新快照 → 状态点不更新
-    ok("snapshot refreshed after install",
-       act.count("linuxInstalled = runCatching { pkgManager.installed() }") >= 3)
+    reads = act.split("private suspend fun refreshLinuxSnapshotFromIo()", 1)[-1].split("\n    }", 1)[0]
+    ok("initial snapshot and all refreshes share one off-main inventory query",
+       "if (linuxMode) loadLinuxSnapshot() else renderAll()" in act
+       and act.count("pkgManager.installed()") == 1
+       and re.search(r"withContext\(Dispatchers.IO\)\s*\{\s*runCatching\s*\{\s*pkgManager.installed\(\)", reads))
+    ok("discard stale/empty snapshots and block mass installs before loading",
+       "it.isNotEmpty()" in reads and "request != linuxReadGeneration" in reads
+       and "linuxInstalled ?: emptyMap()" not in act
+       and "R.id.toolInstallAll).isEnabled = ready" in act
+       and "R.id.toolRepair).isEnabled = ready" in act)
+    for action in ("doLinuxInstall", "linuxRemove", "installAllMissing", "repairBroken"):
+        body = act.split("private fun " + action + "(", 1)[-1].split("\n    }", 1)[0]
+        ok("fresh package data after " + action,
+           ("refreshLinuxSnapshotFromIo()" if action in ("doLinuxInstall", "linuxRemove")
+            else "loadLinuxSnapshot()") in body)
+    ok("bulk installs and repairs use selected supported packages",
+       act.count("linuxTargets(ExtensionManager.ExtState.") == 2
+       and "resolvePackages(ext, selectedVersion(ext), linuxFamily)" in act
+       and "LinuxExtensionBridge.unavailableReason(ext, linuxFamily) != null" in act)
+    ok("only advertise supported Linux version choices",
+       "if (linuxMode) LinuxExtensionBridge.availableVersions(ext, linuxFamily) else emptyList()" in act
+       and "if (choices.size <= 1)" in act)
     # 坑 4：不可用条目曾经仍可点，得到 ERROR: unable to select packages
     # v1.10 结构变更：行内主操作由「一个 refs.action 按钮」改成三颗官方样式的
     # MaterialButton（tonal / filled / outlined 按状态显示其一，见 showAction）。

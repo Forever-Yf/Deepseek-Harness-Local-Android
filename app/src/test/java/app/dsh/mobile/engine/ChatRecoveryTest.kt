@@ -71,7 +71,7 @@ class ChatRecoveryTest {
         home.resolve("storages/workspace.json").apply { parentFile!!.mkdirs(); writeText(root.toString()) }
         val cache = home.resolve("storages/session_projcache/sessions")
         fun write(id: String, owner: String?, title: Boolean) {
-            val log = home.resolve("sessions/--shared--/$id/session.v4.jsonl.zstd")
+            val log = home.resolve("sessions/--shared--/${BackupSessionFormat.segment(id)}/session.v4.jsonl.zstd")
             log.parentFile!!.mkdirs()
             val header = """{"type":"session","version":4,"id":"$id","createdAt":1,"cwd":"/shared","isSeeded":false,"delegationDepth":0}"""
             val events = mutableListOf("""{"type":"turn/start","seq":0,"time":2,"data":{"turn":1}}""")
@@ -87,6 +87,7 @@ class ChatRecoveryTest {
         }
         write("moved", env, true)
         write("removed", "gone", false)
+        write("中文:/测试", env, false)
         write("standalone", null, true)
         val title = cache.resolve("moved.json").readText()
         assertFalse(title.contains("untrusted"))
@@ -95,9 +96,12 @@ class ChatRecoveryTest {
         val scan = ChatRecovery.scan(home) { logs ->
             SessionListRebuild.inspect(node, home.canonicalFile, home, logs)
         }
-        assertEquals(setOf("moved", "removed"), scan.orphans.map { it.sessionId }.toSet())
-        assertEquals(1, ChatRecovery.attachOrphans(root, scan.orphans) { null })
-        assertEquals(listOf("moved"), WorkspaceRegistrySchema.ids(right, "sessionIds"))
+        assertEquals(setOf("moved", "removed", "中文:/测试"), scan.orphans.map { it.sessionId }.toSet())
+        assertEquals(2, ChatRecovery.attachOrphans(root, scan.orphans) { null })
+        assertEquals(setOf("moved", "中文:/测试"), WorkspaceRegistrySchema.ids(right, "sessionIds").toSet())
+        home.resolve("storages/workspace.json").writeText(root.toString())
+        assertEquals(0, ChatWiper.list(home).ghosts)
+        assertEquals(1, ChatWiper.list(home).items.count { it.sessionId == "中文:/测试" })
         assertEquals(0, wrong.getJSONArray("sessionIds").length())
         assertEquals(title, cache.resolve("moved.json").readText())
         assertFalse(cache.resolve("removed.json").exists())
