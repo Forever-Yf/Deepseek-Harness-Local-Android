@@ -190,10 +190,12 @@ class RuntimeInstaller(private val ctx: Context) {
      * 有意的 —— 运行时本身没问题就不该回滚，插件故障归 ProfileGuardian 管。
      * 改动之前先读 docs/RUNTIME_SWAP.md。
      */
-    fun markHealthy(bootId: String? = null) = synchronized(INSTALL_LOCK) {
-        val marker = pendingMarker()
-        if (bootId == null || !marker.isFile || RuntimeTrial.owned(marker.readText().trim(), bootId)) {
-            markHealthyLocked()
+    fun markHealthy(bootId: String? = null) {
+        synchronized(INSTALL_LOCK) {
+            val marker = pendingMarker()
+            if (bootId == null || !marker.isFile || RuntimeTrial.owned(marker.readText().trim(), bootId)) {
+                markHealthyLocked()
+            }
         }
     }
 
@@ -478,7 +480,7 @@ class RuntimeInstaller(private val ctx: Context) {
     // and the count of earlier crashes, even across an app process restart.
     internal fun armTrial(bootId: String, isCurrent: () -> Boolean) {
         synchronized(INSTALL_LOCK) {
-            if (!isCurrent()) throw kotlinx.coroutines.CancellationException("Boot cancelled")
+            if (!isCurrent()) throw java.util.concurrent.CancellationException("Boot cancelled")
             val marker = pendingMarker()
             if (marker.isFile) atomicWriteText(marker, RuntimeTrial.arm(marker.readText().trim(), bootId))
         }

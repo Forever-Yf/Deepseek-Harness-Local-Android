@@ -169,21 +169,17 @@ object LinuxExtensionBridge {
         // Termux 的 openjdk-17 是 JDK;Ubuntu 的主包是 openjdk-17-jdk
         "openjdk-17" to listOf("openjdk-17-jdk"),
         "openjdk-21" to listOf("openjdk-21-jdk"),
-        // Version rows have independent Alpine names. Keep the requested major,
-        // including when that version has no candidate on the selected mirror.
+        // These version rows use Alpine names. Never substitute a different
+        // major for an unavailable one. See UBUNTU_UNAVAILABLE below.
         "openjdk8" to listOf("openjdk-8-jdk"),
         "openjdk11" to listOf("openjdk-11-jdk"),
         "openjdk17" to listOf("openjdk-17-jdk"),
         "openjdk21" to listOf("openjdk-21-jdk"),
-        "php82" to listOf("php8.2-cli"),
         "php83" to listOf("php8.3-cli"),
-        "php84" to listOf("php8.4-cli"),
         "clang15" to listOf("clang-15"),
         "clang16" to listOf("clang-16"),
         "clang17" to listOf("clang-17"),
         "clang18" to listOf("clang-18"),
-        "clang19" to listOf("clang-19"),
-        "clang20" to listOf("clang-20"),
         // Termux 的 ndk-sysroot（bionic）在 glibc 下对应 libc6-dev
         "ndk-sysroot" to listOf("libc6-dev"),
         // Termux 的 readline 含头文件与静态库,对应 Debian 系的 -dev 包
@@ -307,6 +303,10 @@ object LinuxExtensionBridge {
      * 把这三个也照 Alpine 那样一股脑置灰，会让 Ubuntu 用户白丢三个能用的工具。
      */
     private val UBUNTU_UNAVAILABLE: Map<String, String> = mapOf(
+        "php82" to "PHP 8.2 is not in the Ubuntu 24.04 archive",
+        "php84" to "PHP 8.4 is not in the Ubuntu 24.04 archive",
+        "clang19" to "Clang 19 is not in the bundled Ubuntu index",
+        "clang20" to "Clang 20 is not in the bundled Ubuntu index",
         "aapt2" to "aapt2 is not packaged by Ubuntu; use the Android SDK copy or the bundled aapt",
         "d8" to "d8 is not packaged by Ubuntu; dalvik-exchange only ships the older dx",
         "llama-cpp" to "not available in the Ubuntu repositories",

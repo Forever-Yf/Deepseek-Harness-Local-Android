@@ -10,6 +10,8 @@ import java.util.UUID
 /** Local, per-session outbox. Only explicitly queued messages retain their payload. */
 internal object NativePromptOutbox {
     private val ticket = Regex("native-q-[0-9]{1,20}")
+    private const val INVALID_RECEIPT = "invalid"
+    private val digestPattern = Regex("[A-Za-z0-9+/]{43}=")
 
     private fun write(file: File, bytes: ByteArray) {
         val dir = requireNotNull(file.parentFile)
@@ -31,9 +33,12 @@ internal object NativePromptOutbox {
     // attachment names/bytes. Never restore permissions or issue an RPC here.
     private fun receiptId(receipt: File): String? {
         if (!receipt.exists()) return null
-        val id = receipt.readText().substringBefore('\n')
-        check(ticket.matches(id))
-        return id
+        if (receipt.length() !in 1L..128L) return INVALID_RECEIPT
+        val text = receipt.readText()
+        val id = text.substringBefore('\n')
+        return if (ticket.matches(id) && digestPattern.matches(text.substringAfter('\n', ""))) {
+            id
+        } else INVALID_RECEIPT
     }
 
     @Synchronized
@@ -46,23 +51,31 @@ internal object NativePromptOutbox {
         val receipt = File(directory, "unconfirmed")
         val action = call.argument<String>("action")
         if (action == "list") {
-            val entries = if (directory.exists()) checkNotNull(directory.listFiles()) else emptyArray()
+            val entries = if (directory.exists()) checkNotNull(directory.listFiles()) else emptyArray<File>()
             // The writer holds this same lock. Only interrupted writes remain.
             entries.filter { it.name.endsWith(".tmp") }.forEach { it.delete() }
             val ids = entries.filter { it.isFile && ticket.matches(it.name) }.map { it.name }.sorted()
             if (call.argument<Boolean>("includeReceipt") != true) return ids
             // If a retry was durably queued just before exit, the queue owns its id.
-            val pending = receiptId(receipt)
-            if (pending != null && pending in ids) Files.deleteIfExists(receipt.toPath())
+            val pending = runCatching { receiptId(receipt) }.getOrElse { INVALID_RECEIPT }
+            if (pending != null && pending in ids) {
+                runCatching { Files.deleteIfExists(receipt.toPath()) }
+            }
             return mapOf("ids" to ids, "receipt" to pending?.takeUnless { it in ids })
         }
         val id = requireNotNull(call.argument<String>("id"))
+        if (action == "complete" && id == INVALID_RECEIPT) {
+            // Explicit user acknowledgement only. Never discard a newer valid receipt.
+            check(receiptId(receipt) == INVALID_RECEIPT)
+            Files.deleteIfExists(receipt.toPath())
+            return true
+        }
         require(ticket.matches(id))
         val file = File(directory, id)
         return when (action) {
             "prepare" -> {
                 val previous = receiptId(receipt)
-                check(previous == call.argument<String>("previous"))
+                check(previous != INVALID_RECEIPT && previous == call.argument<String>("previous"))
                 val body = requireNotNull(call.argument<ByteArray>("body"))
                 val fingerprint = java.util.Base64.getEncoder().encodeToString(
                     MessageDigest.getInstance("SHA-256").digest(body)

@@ -59,6 +59,7 @@ class SessionPromptQueue extends ChangeNotifier {
   bool get submitting => _submitting;
   bool get tracksDelivery => _delivery?.tracksDelivery == true;
   bool get hasReceipt => !_submitting && _delivery?.receipt != null;
+  bool get invalidReceipt => _delivery?.receipt == 'invalid';
 
   // Shared by controllers which hand this Session over to one another.
   void setSubmitting(bool value) {
@@ -72,7 +73,9 @@ class SessionPromptQueue extends ChangeNotifier {
   }) async {
     final delivery = _delivery;
     if (delivery == null || !delivery.tracksDelivery ||
-        (queueOnly && delivery.receipt == null)) return item.requestId!;
+        (queueOnly && (delivery.receipt == null || invalidReceipt))) {
+      return item.requestId!;
+    }
     return delivery.prepare(item, retry: retry, queueOnly: queueOnly);
   }
 
@@ -100,10 +103,9 @@ class SessionPromptQueue extends ChangeNotifier {
   Future<void> retryRestore() async {
     final journal = _journal;
     if (journal == null || _loadingJournal || _submitting || sending ||
-        _removing.isNotEmpty || (_items.isNotEmpty && !journal.available)) return;
-    _loadingJournal = true;
-    notifyListeners();
+        _removing.isNotEmpty || !journal.available) return;
     ready = _restore(journal);
+    notifyListeners();
     await ready;
   }
 

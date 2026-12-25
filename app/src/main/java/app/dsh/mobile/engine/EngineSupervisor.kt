@@ -493,7 +493,7 @@ class EngineSupervisor(private val ctx: Context) {
         return !alive && portFree
     }
 
-    /** 轮询等待端口释放；超时返回是否已释放。 */
+    /** Preserve rollback evidence without charging intentional stops or known external failures. */
     private fun pauseStoppedTrial(bootId: String?) {
         if (bootId == null) return
         // Never hold the publication lock over disk I/O. A newer trial cannot be
@@ -502,6 +502,7 @@ class EngineSupervisor(private val ctx: Context) {
             .onFailure { Log.w(TAG, "could not pause pending runtime trial", it) }
     }
 
+    /** 轮询等待端口释放；超时返回是否已释放。 */
     private fun awaitPortFree(timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
@@ -822,6 +823,7 @@ class EngineSupervisor(private val ctx: Context) {
             // 健康超时自杀、安装异常、Healthy 后运行中退出都不算配置崩溃。
             attemptOutput = null
             var deterministicFailure: String? = null
+            var trialId: String? = null
             val bootT0 = System.currentTimeMillis()
             var stepT = bootT0
             // v1.4.8：启动过程可视化。每轮尝试开一笔新记录 —— 插件恢复重启会让同一轮
@@ -1080,7 +1082,11 @@ class EngineSupervisor(private val ctx: Context) {
                 }
                 val bootId = java.util.UUID.randomUUID().toString()
                 val ownsSpawn = synchronized(entryPublicationLock) {
-                    if (stopping || maintenanceStop) false else { entryBootId = bootId; true }
+                    if (stopping || maintenanceStop) false else {
+                        if (process?.exitFuture?.isDone == true) process = null
+                        entryBootId = bootId
+                        true
+                    }
                 }
                 if (!ownsSpawn) break
                 // v1.5.0：内置「用户态插件」预装（mobile-layout 等）。
@@ -1093,6 +1099,7 @@ class EngineSupervisor(private val ctx: Context) {
                 hubStatusBeforeBoot = RemoteHubStatus.readHost(ctx)?.optString("instanceId")
                 step("profile-plugins")
                 mark("spawn")
+                trialId = bootId
                 val proc = withContext(Dispatchers.IO) {
                     val installer = RuntimeInstaller(ctx)
                     installer.armTrial(bootId) {
@@ -1167,6 +1174,7 @@ class EngineSupervisor(private val ctx: Context) {
                             )
                             // 不把 degraded engine 暴露给 WebView；只重启一次本轮，
                             // PluginRecovery 的持久化上限负责阻止无限重启风暴。
+                            if (!proc.exitFuture.isDone) pauseStoppedTrial(bootId)
                             proc.stop(graceMs = 1_500)
                             deterministicFailure = null
                             // ⚠️ v1.4.9（用户反馈「等几十分钟引擎都准备不好」）：
@@ -1290,6 +1298,7 @@ class EngineSupervisor(private val ctx: Context) {
                     val status = proc.exitFuture.get()
                     if (!linuxBootFault && LinuxStartupFault.shouldFallback(EngineModeSelector.lastMode, status)) {
                         if (shouldExitLoop()) break
+                        pauseStoppedTrial(bootId)
                         linuxBootFault = true
                         lastLinuxFailure = LinuxStartupFault.reason
                         Log.w(TAG, LinuxStartupFault.reason)
@@ -1316,6 +1325,7 @@ class EngineSupervisor(private val ctx: Context) {
                 // 进而 SAFE MODE（归档配置）——这正是用户报的二次启动起不来的放大机制。
                 // 现在明确隔离：这类失败只退避重试，绝不判罪。
                 if (e.message?.contains("no usable su") == true) {
+                    pauseStoppedTrial(trialId)
                     Log.w(TAG, "su unavailable right now — treating as transient, not a config failure")
                     deterministicFailure = null
                 } else {
@@ -1358,6 +1368,7 @@ class EngineSupervisor(private val ctx: Context) {
             if (shouldExitLoop() || maintenanceStop) break
             val portEvidence = looksLikePortConflict()
             if (portEvidence) {
+                pauseStoppedTrial(trialId)
                 if (++portRetries > EngineConfig.MAX_PORT_RECLAIMS) {
                     failTerminal(
                         ctx.getString(R.string.error_port_foreign, LocalPorts.web),
@@ -1800,7 +1811,7 @@ internal class ReadyExitWindow {
     }
     private val exits = java.util.ArrayDeque<Long>()
     fun exceeded(elapsedMs: Long): Boolean {
-        while (!exits.isEmpty() && elapsedMs - exits.first >= WINDOW_MS) exits.removeFirst()
+        while (!exits.isEmpty() && elapsedMs - exits.getFirst() >= WINDOW_MS) exits.removeFirst()
         exits.addLast(elapsedMs)
         return exits.size >= LIMIT
     }

@@ -131,7 +131,10 @@ class ExtensionStoreActivity : ThemedActivity() {
     private fun selectedVersion(ext: ExtensionManager.Extension): String? {
         if (ext.versions.isEmpty()) return null
         val v = verPrefs().getString(ext.id, null) ?: return null
-        return v.takeIf { id -> ext.versions.any { it.id == id } }
+        // A selection stored in Alpine can be unavailable after switching to Ubuntu.
+        val row = ext.versions.firstOrNull { it.id == v } ?: return null
+        if (linuxMode && LinuxExtensionBridge.packagesOf(row.packages, linuxFamily).isEmpty()) return null
+        return v
     }
 
     private fun setSelectedVersion(ext: ExtensionManager.Extension, versionId: String) {
@@ -1004,7 +1007,8 @@ class ExtensionStoreActivity : ThemedActivity() {
                     partially -> append("  ").append(n).append('/').append(pkgs.size)
                 }
             }
-            chip.isChecked = hi == v.id
+            chip.isEnabled = !linuxMode || pkgs.isNotEmpty()
+            chip.isChecked = chip.isEnabled && hi == v.id
         }
     }
 
@@ -1044,6 +1048,8 @@ class ExtensionStoreActivity : ThemedActivity() {
      * - another version is installed: confirm "remove X, then install Y".
      */
     private fun onPickVersion(ext: ExtensionManager.Extension, versionId: String, pkgs: List<String>) {
+        // An empty plan must never enter the remove-and-switch path.
+        if (linuxMode && pkgs.isEmpty()) return
         val have = linuxHave()
         if (ExtensionVersionPlan.isReady(pkgs, have)) {
             setSelectedVersion(ext, versionId)

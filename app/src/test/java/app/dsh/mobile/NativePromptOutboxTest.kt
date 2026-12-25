@@ -88,6 +88,25 @@ class NativePromptOutboxTest {
     }
 
     @Test
+    fun corruptReceiptNeverHidesQueuedMessages() {
+        val root = Files.createTempDirectory("damaged-receipt").toFile()
+        try {
+            op(root, "save")
+            val directory = File(root, "native-outbox").listFiles()!!.single()
+            File(directory, "unconfirmed").writeText("native-q-9999")
+            val index = op(root, "list", includeReceipt = true) as Map<*, *>
+            assertEquals(listOf("native-q-1234"), index["ids"])
+            assertEquals("invalid", index["receipt"])
+            op(root, "complete", "invalid")
+            assertArrayEquals(data, op(root, "read") as ByteArray)
+            op(root, "prepare", "native-q-4567")
+            assertTrue(runCatching { op(root, "complete", "invalid") }.isFailure)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun durableEntriesAreOrderedAndScopedAndAnIncompleteWriteIsNotAQueueEntry() {
         val root = Files.createTempDirectory("pending-prompts").toFile()
         try {

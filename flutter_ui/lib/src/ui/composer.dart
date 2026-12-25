@@ -313,7 +313,9 @@ class _ComposerState extends State<Composer> {
               ]),
             if (controller.hasReceipt)
               Wrap(children: [
-                const Text('上次发送未确认。请先查看记录，重发相同内容会复用原编号。'),
+                Text(controller.invalidReceipt
+                    ? '上次发送记录损坏，无法判断是否送达。请先查看会话再决定是否重发。'
+                    : '上次发送未确认。请先查看记录，重发相同内容会复用原编号。'),
                 TextButton(
                   key: const ValueKey('forget-prompt-receipt'),
                   onPressed: controller.forgetReceipt,

@@ -53,6 +53,7 @@ class ChatController extends ChangeNotifier {
   bool get queueRestoreFailed => _queue.restorationFailed;
   int get unreadablePrompts => _queue.unreadable;
   bool get hasReceipt => _queue.hasReceipt;
+  bool get invalidReceipt => _queue.invalidReceipt;
   Future<void> retryQueueRestore() => _queue.retryRestore();
   Future<void> forgetReceipt() => _queue.forgetReceipt();
   Future<void> get queueReady => _queue.ready;
@@ -330,6 +331,16 @@ class ChatController extends ChangeNotifier {
     }
   }
 
+  // A file provider can issue a fresh handle for exactly the same bytes.
+  bool _sameFiles(List<PromptAttachment> before, List<PromptAttachment> after) {
+    if (before.length != after.length) return false;
+    for (var i = 0; i < before.length; i++) {
+      if (before[i].name != after[i].name ||
+          !listEquals(before[i].bytes, after[i].bytes)) return false;
+    }
+    return true;
+  }
+
   /// Sends [text]. While a turn runs it waits for the next turn, unless
   /// [steer] asks to join the running one and the Host supports that.
   Future<bool> sendPrompt(String text, {bool steer = false}) async {
@@ -344,7 +355,7 @@ class ChatController extends ChangeNotifier {
         (_modelRevision == 0 || pending.modelRevision == _modelRevision) &&
         (_permissionRevision == 0 ||
             pending.permissionRevision == _permissionRevision) &&
-        listEquals(pending.attachments, attachments);
+        _sameFiles(pending.attachments, attachments);
     // Keep today's selection and delivery mode. Never reapply a permission
     // captured by a controller that is no longer on screen.
     var submission = PromptSubmission(

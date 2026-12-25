@@ -2806,6 +2806,35 @@ void main() {
     denyWrite = true;
     expect(await second.sendPrompt('blocked'), isFalse);
     expect(next.sent.last.text, 'new draft');
+    denyWrite = false;
+
+    // Lose a steering receipt, rebuild the journal, then re-select the
+    // same bytes through a new file handle after the turn has ended.
+    PromptAttachment attachment(String handle) => PromptAttachment(
+      id: handle, name: 'doc.txt', bytes: Uint8List.fromList([5, 6, 7]),
+    );
+    final steering = _DeliveryTransport()..loseReceipt = true;
+    final third = await open(steering);
+    steering.frames.add(const ChatEvent.delta(
+      generation: 1, sequence: 1, messageId: 'stream', role: ChatRole.assistant,
+      text: 'running', done: false,
+    ));
+    third.addAttachments([attachment('first-handle')]);
+    expect(await third.sendPrompt('plus file', steer: true), isFalse);
+    final prior = steering.sent.single;
+    expect(prior.steer, isTrue);
+    expect(ticket, prior.requestId);
+    third.dispose();
+    final fresh = _DeliveryTransport();
+    final fourth = await open(fresh);
+    addTearDown(fourth.dispose);
+    expect(fourth.attachments, isEmpty);
+    expect(fresh.sent, isEmpty);
+    fourth.addAttachments([attachment('new-handle')]);
+    expect(await fourth.sendPrompt('plus file'), isTrue);
+    expect(fresh.sent.single.steer, isFalse);
+    expect(fresh.sent.single.requestId, prior.requestId);
+    expect(ticket, isNull);
   });
 
   test('602 damaged outbox row stays on disk, good and new records remain usable', () async {

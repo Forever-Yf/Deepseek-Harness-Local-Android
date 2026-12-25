@@ -244,6 +244,10 @@ def main():
         for it in cat["items"]:
             for p in it.get("packages", []):
                 yield it["id"], p
+            # Version chips carry their own package names, independent of defaults.
+            for row in it.get("versions", []):
+                for p in row.get("packages", []):
+                    yield it["id"], p
 
     catalog_ids = {it["id"] for it in cat["items"]}
     used_pkgs = {p for _, p in catalog_packages()}
