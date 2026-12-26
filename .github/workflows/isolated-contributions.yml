@@ -1,0 +1,140 @@
+name: Isolated Android contributions
+on:
+  push:
+    branches: ['test/isolated-603-contributions']
+permissions:
+  contents: read
+jobs:
+  android:
+    name: Tests (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: dns
+            sha: ed3bc047d1b65f2f7eae96aae345927c1c3975aa
+          - variant: chat
+            sha: e040af73e93649320c98d4bd7b9a75d3e7f8ba7f
+          - variant: outbox
+            sha: 2085e86779c66ab34e5db5e5f3de85cbeadd4ac7
+          - variant: combined
+            sha: 1585b17e88bdb9f82f96e48caf52602057e53a31
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.24.0"
+      - name: Verify base and merge isolated commits for the combined test
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          if [ "${{ matrix.variant }}" = combined ]; then
+            git config user.name 'Local regression'
+            git config user.email 'noreply@localhost'
+            git merge --no-edit ed3bc047d1b65f2f7eae96aae345927c1c3975aa
+            git merge --no-edit 550fccbf7504ee30ffffd6fa89cce17dc45631bd
+            git merge --no-edit 15b5ab79909163466957382323b5c109c9631373
+            git merge --no-edit e040af73e93649320c98d4bd7b9a75d3e7f8ba7f
+            git merge --no-edit 2085e86779c66ab34e5db5e5f3de85cbeadd4ac7
+            git merge --no-edit eb19dc8fc95b7e12beb63d3675d1becea35e1439
+          fi
+          git diff --check 18d807ed387000d7e5b094f94bdab437be3ac4e3
+          git diff --stat 18d807ed387000d7e5b094f94bdab437be3ac4e3
+          python3 scripts/check-i18n.py
+          python3 scripts/probes/_test_linux_ext_bridge.py
+          python3 scripts/probes/_test_chat_wiper.py
+          python3 scripts/probes/_test_linux_apt_nonroot.py
+          if test -f scripts/test-chat-storage.mjs; then node --test scripts/test-chat-storage.mjs; fi
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.0"
+          channel: stable
+          cache: true
+      - name: Prepare Android wrapper
+        working-directory: flutter_ui
+        run: |
+          node --version
+          if [ ! -f .android/include_flutter.groovy ]; then
+            flutter create --template module --project-name dsh_native_chat "$RUNNER_TEMP/module"
+            cp -a "$RUNNER_TEMP/module/.android" .android
+          fi
+          flutter pub get
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.5.0"
+      - name: Native session and delivery tests
+        if: matrix.variant == 'outbox' || matrix.variant == 'combined'
+        working-directory: flutter_ui
+        run: |
+          dart analyze lib
+          flutter test --no-pub --reporter expanded test/engine_home_test.dart test/native_session_transport_test.dart test/shared_draft_import_test.dart
+      - name: All debug unit tests without APK asset packaging
+        if: success() || failure()
+        run: gradle -p . :app:testDebugUnitTest -x :app:prepareRuntimeAssets -Pabi=x86_64 -Ppackage=noruntime --stacktrace
+      - name: Summarize JUnit results
+        if: always()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          results = list(Path("app/build/test-results/testDebugUnitTest").glob("TEST*.xml"))
+          assert results, 'No Gradle test results'
+          totals = dict(tests=0,failures=0,errors=0,skipped=0)
+          for file in sorted(results):
+              suite = ET.parse(file).getroot()
+              counts = {k:int(suite.get(k)) for k in totals}
+              for k in totals: totals[k]+=counts[k]
+              if any(w in file.name for w in ['ChatWiper','NativePrompt','LinuxDns']) or any(counts[k] for k in ['failures','errors','skipped']):
+                  print(suite.get("name"), counts)
+              for failure in suite.iter("failure"): print(failure.text[:1500])
+          print('JUnit total', totals)
+          assert totals["failures"] == 0 and totals["errors"] == 0
+          PY
+
+  runtime:
+    name: Runtime (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: plugins-rc4
+            sha: 550fccbf7504ee30ffffd6fa89cce17dc45631bd
+            version: 0.3.0-rc.4
+          - variant: opt-in-alpha
+            sha: eb19dc8fc95b7e12beb63d3675d1becea35e1439
+            version: 0.4.0-alpha.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.24.0"
+      - name: Collect and validate selected runtime
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          npm i --no-save --no-audit --no-fund esbuild@0.28.2
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq apt dpkg-dev zip unzip
+          chmod +x scripts/collect-termux-runtime.sh scripts/build-runtime.sh
+          ./scripts/build-runtime.sh --abi arm64-v8a --dsh-version "${{ matrix.version }}" --out runtime.zip
+          unzip -q runtime.zip -d runtime-check
+          if [ "${{ matrix.variant }}" = plugins-rc4 ]; then
+            node --no-global-search-paths scripts/test-android-plugin-links.mjs runtime-check
+          else
+            node --no-global-search-paths scripts/verify-engine-android.mjs runtime-check "${{ matrix.version }}"
+          fi
