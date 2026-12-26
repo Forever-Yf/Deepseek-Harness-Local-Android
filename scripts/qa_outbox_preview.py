@@ -24,6 +24,11 @@ cases = r"""
         final data = file.readAsBytesSync().buffer.asByteData();
         final family = FontLoader('PreviewCJK')..addFont(Future.value(data));
         await family.load();
+        final icons = io.File(io.Platform.environment['PREVIEW_ICONS'] ?? '');
+        if (icons.existsSync()) {
+          await (FontLoader('MaterialIcons')
+            ..addFont(Future.value(icons.readAsBytesSync().buffer.asByteData()))).load();
+        }
       });
       String? ticket;
       nativeMessenger.setMockMethodCallHandler(nativeChannel, (call) async {
@@ -38,17 +43,18 @@ cases = r"""
         if (call.method == 'writeSessionDraft') return true;
         return defaultPrefs.handle(call);
       });
+      final catalog = _Rpc()..catalog = Future.value({'items': [_row('preview', title: '项目周报')]});
+      var peerCount = 0;
       final peer = _Rpc()
-        ..catalog = Future.value({'items': [_row('preview', title: '项目周报')]})
         ..sessionValues = {'permissions': {'currentValue': 'read-only'}}
         ..promptReceipt = Future.value(<String,Object?>{});
       const key = material.ValueKey('preview-root');
       await tester.pumpWidget(material.RepaintBoundary(
         key: key,
-        child: material.MaterialApp(
+        child: MaterialApp(
           debugShowCheckedModeBanner: false,
-          theme: material.ThemeData(fontFamily: 'PreviewCJK'),
-          home: EngineHome(host: _host('preview'), createRpc: (_) => peer),
+          theme: ThemeData(fontFamily: 'PreviewCJK'),
+          home: EngineHome(host: _host('preview'), createRpc: (_) => peerCount++ == 0 ? catalog : peer),
         ),
       ));
       await _settle(tester);

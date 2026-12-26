@@ -22,7 +22,7 @@ jobs:
           sparse-checkout: flutter_ui
       - uses: actions/checkout@v4
         with:
-          ref: 2085e86779c66ab34e5db5e5f3de85cbeadd4ac7
+          ref: 55637ea5348ff9937f449901bd10ee0af960b76e
           path: after
           persist-credentials: false
           sparse-checkout: flutter_ui
@@ -39,12 +39,17 @@ jobs:
           sudo apt-get install -y -qq fonts-noto-cjk python3-pil
           export PREVIEW_FONT="$(find /usr/share/fonts -iname 'NotoSansCJK-Regular.ttc' -print -quit)"
           test -f "$PREVIEW_FONT"
+          export PREVIEW_ICONS="$(find "$(dirname "$(readlink -f "$(command -v flutter)")")/cache" -name 'MaterialIcons-Regular.otf' -print -quit)"
           export PREVIEW_DIR="$GITHUB_WORKSPACE/previews"
           mkdir -p "$PREVIEW_DIR"
           status=0
           for side in before after; do
             cd "$GITHUB_WORKSPACE/$side/flutter_ui"
             flutter pub get
+            if [ "$side" = after ]; then
+              dart analyze --fatal-infos lib
+              flutter test --no-pub --reporter expanded test/engine_home_test.dart test/native_session_transport_test.dart test/shared_draft_import_test.dart
+            fi
             python3 "$GITHUB_WORKSPACE/scripts/qa_outbox_preview.py" "$side"
             flutter test --no-pub --reporter expanded test/qa_outbox_preview_test.dart || status=1
           done
@@ -80,8 +85,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: dns
-            sha: 5521d502c060b99b91f6fd4af06770a252dd45d7
           - variant: combined
             sha: 1585b17e88bdb9f82f96e48caf52602057e53a31
     steps:
@@ -104,7 +107,7 @@ jobs:
             git merge --no-edit 550fccbf7504ee30ffffd6fa89cce17dc45631bd
             git merge --no-edit 15b5ab79909163466957382323b5c109c9631373
             git merge --no-edit e040af73e93649320c98d4bd7b9a75d3e7f8ba7f
-            git merge --no-edit 2085e86779c66ab34e5db5e5f3de85cbeadd4ac7
+            git merge --no-edit 55637ea5348ff9937f449901bd10ee0af960b76e
             git merge --no-edit eb19dc8fc95b7e12beb63d3675d1becea35e1439
           fi
           git diff --check 18d807ed387000d7e5b094f94bdab437be3ac4e3
