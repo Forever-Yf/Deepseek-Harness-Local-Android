@@ -10,6 +10,7 @@ import 'package:dsh_native_chat/src/state/chat_state.dart';
 import 'package:dsh_native_chat/src/state/session_prompt_queue.dart';
 import 'package:dsh_native_chat/src/transport/native_action_transport.dart';
 import 'package:dsh_native_chat/src/transport/dsh_rpc_connection.dart';
+import 'package:dsh_native_chat/src/transport/native_file_delivery_service.dart';
 import 'package:dsh_native_chat/src/transport/native_session_transport.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -265,6 +266,66 @@ void main() {
     await rpc.close();
     await host.close();
     await changed.close();
+  });
+
+  test('604 live workspace moves refresh file RPCs and ignore stale moves', () async {
+    final peer = DshRpcConnection(webUrl: host.webUrl);
+    var files = NativeFileDeliveryService(
+      rpc: peer,
+      sessionId: 'parent',
+      workspaceRoot: '/old',
+    );
+    final changes = StreamController<void>.broadcast(sync: true);
+    final live = NativeSessionTransport(
+      rpc: peer,
+      sessionId: 'parent',
+      onWorkspaceSnapshot: (values) {
+        files = files.withSnapshot(values, fallbackRoot: '/old');
+        changes.add(null);
+      },
+    );
+    final sub = live.events.listen((_) {});
+    addTearDown(() async {
+      await live.close();
+      await sub.cancel();
+      await changes.close();
+    });
+    final previous = host.onCall!;
+    host.onCall = (r) async {
+      if (r.endpoint != 'workspaceFiles/read') return previous(r);
+      final location = args(r)['location'] as Map;
+      return {'absolutePath': location['path'], 'text': 'ok', 'eof': true};
+    };
+    await live.connect();
+    final open = host.frames.firstWhere((r) => r.frame['type'] == 'open');
+    Future<void> move(int seq, Map<String, Object?> data) async {
+      final changed = changes.stream.first.timeout(const Duration(seconds: 3));
+      host.item(open, record(seq, 'workspace-root/change', data));
+      await changed;
+    }
+    Future<Object?> read() async {
+      await files.preview(displayName: 'file', target: 'x.txt');
+      return args(host.requests.lastWhere(
+        (r) => r.endpoint == 'workspaceFiles/read',
+      ))['location'];
+    }
+
+    await move(1, {
+      'cwd': '/shadow',
+      'host': {'id': 'exec', 'cwd': '/remote'},
+    });
+    expect(await read(), {'path': '/remote/x.txt', 'hostId': 'exec'});
+    await expectLater(
+      files.preview(displayName: 'file', target: '/old/x.txt'),
+      throwsFormatException,
+    );
+    host.item(open, record(1, 'workspace-root/change', {'cwd': '/stale'}));
+    await move(2, {'cwd': '/local'});
+    expect(await read(), {'path': '/local/x.txt'});
+    await expectLater(
+      files.preview(displayName: 'file', target: '/remote/x.txt'),
+      throwsFormatException,
+    );
   });
 
   test('load earlier history by exclusive sequence and continue the live follow', () async {

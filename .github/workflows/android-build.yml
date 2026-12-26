@@ -1217,6 +1217,29 @@ jobs:
       - name: Export, clear, restore, merge and restart in the disposable AVD
         run: python3 -u scripts/qa601/backup.py
 
+  # Cache the exact 603 signed test fixture while the one-day artifact still exists.
+  # The emulator job separately verifies the archive, signer, package and version.
+  cache-603-upgrade:
+    if: github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android' && github.ref == 'refs/heads/integrate/dsh-0.4.0-fixes-604'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: previous.zip
+          key: signed-upgrade-603-from603-v1
+      - name: Preserve the verified upgrade input independently of APK build time
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ ! -e previous.zip ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17856556430/zip" >previous.zip
+          fi
+          echo '833559e8d269c353a6c975c8e18d8989fcb74ac6eedd232613e99648f1272225  previous.zip' | sha256sum -c -
+
   verify-startup:
     needs: [build-apk]
     if: >-

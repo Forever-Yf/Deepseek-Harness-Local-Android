@@ -606,6 +606,15 @@ class NativeSessionTransport
     final seq = event?['seq'];
     if (seq is! int || seq <= before) return;
     final type = event?['type'];
+    if (type == 'workspace-root/change') {
+      final data = _map(event?['data']);
+      if (data?['cwd'] is! String) return;
+      onWorkspaceSnapshot?.call({
+        'workingDirectory': data?['cwd'],
+        'workingDirectoryHost': data?['host'],
+      });
+      return;
+    }
     if (type == 'model/selection' || type == 'request/header') {
       _modelConfigurationCut = seq;
     } else if (type == 'permission/preset' ||
