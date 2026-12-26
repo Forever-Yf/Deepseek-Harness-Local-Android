@@ -14,7 +14,7 @@ import tempfile
 import unittest
 
 
-DEFAULT_VERSION = "0.4.0-alpha.1"
+DEFAULT_VERSION = "0.4.0-alpha.2"
 SOURCE = Path(__file__).resolve().with_name("build-runtime.sh")
 BASH = shutil.which("bash")
 

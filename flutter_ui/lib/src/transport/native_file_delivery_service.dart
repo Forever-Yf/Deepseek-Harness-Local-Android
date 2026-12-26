@@ -6,6 +6,8 @@ import 'package:path/path.dart' as p;
 import '../bridge/host_bridge.dart';
 import 'dsh_rpc_connection.dart';
 
+typedef _FileLocation = ({String path, String? hostId});
+
 class FilePreviewData {
   const FilePreviewData({
     required this.displayName,
@@ -17,11 +19,13 @@ class FilePreviewData {
     this.byteLength = 0,
     this.version = '',
     this.truncated = false,
+    this.hostId,
   });
   final String displayName;
   final String target;
   final String mime;
   final String absolutePath;
+  final String? hostId;
   final String? text;
   final Uint8List? bytes;
   final int byteLength;
@@ -37,10 +41,40 @@ class NativeFileDeliveryService {
     required this.rpc,
     required this.sessionId,
     required this.workspaceRoot,
+    this.hostId,
   });
   final DshRpcConnection rpc;
   final String sessionId;
   final String workspaceRoot;
+  final String? hostId;
+
+  // A session list row only carries the local cwd. The opened session also
+  // identifies the execution host, whose working directory may differ.
+  NativeFileDeliveryService withSnapshot(
+    Map<String, Object?> values, {
+    required String fallbackRoot,
+  }) {
+    final host = values['workingDirectoryHost'];
+    final id = host is Map ? host['id'] : null;
+    final root = host is Map ? host['cwd'] : values['workingDirectory'];
+    final validHost = host == null ||
+        (id is String &&
+            id.trim().isNotEmpty &&
+            root is String &&
+            root.isNotEmpty);
+    final directory = !validHost
+        ? ''
+        : root is String && root.isNotEmpty ? root : fallbackRoot;
+    final nextHost = id is String ? id : null;
+    if (nextHost == hostId && directory == workspaceRoot) return this;
+    return NativeFileDeliveryService(
+      rpc: rpc,
+      sessionId: sessionId,
+      workspaceRoot: directory,
+      hostId: nextHost,
+    );
+  }
+
   static const maxPreviewBytes = 8 * 1024 * 1024;
   static const maxShareBytes = 32 * 1024 * 1024;
   static const maxPreviewLines = 800;
@@ -54,10 +88,10 @@ class NativeFileDeliveryService {
     required String displayName,
     required String target,
   }) async {
-    final path = _resolve(target);
-    final mime = mimeFor(path);
+    final location = _resolve(target);
+    final mime = mimeFor(location.path);
     if (isTextMime(mime)) {
-      final page = await _call('read', path, {
+      final page = await _call('read', location, {
         'range': {'offset': 1, 'limit': maxPreviewLines},
       });
       final text = page['text'];
@@ -67,6 +101,7 @@ class NativeFileDeliveryService {
         target: target,
         mime: mime,
         absolutePath: page['absolutePath'] as String,
+        hostId: location.hostId,
         text: text,
         byteLength: _size(page),
         version: page['version']?.toString() ?? '',
@@ -74,12 +109,13 @@ class NativeFileDeliveryService {
       );
     }
     if (mime.startsWith('image/')) {
-      final file = await _bytes(path, maxPreviewBytes);
+      final file = await _bytes(location, maxPreviewBytes);
       return FilePreviewData(
         displayName: displayName,
         target: target,
         mime: mime,
         absolutePath: file['absolutePath'] as String,
+        hostId: location.hostId,
         bytes: file['data'] as Uint8List,
         byteLength: _size(file),
         version: file['version']?.toString() ?? '',
@@ -89,32 +125,32 @@ class NativeFileDeliveryService {
   }
 
   Future<bool> open({required String target, required String mime}) async {
-    final path = _resolve(target);
-    final file = await _bytes(path, maxShareBytes);
+    final location = _resolve(target);
+    final file = await _bytes(location, maxShareBytes);
     return HostBridge.openFileBytes(
       file['data'] as Uint8List,
       name: _paths.basename(file['absolutePath'] as String),
-      mime: mimeFor(path, fallback: mime),
+      mime: mimeFor(location.path, fallback: mime),
     );
   }
 
   Future<bool> share({required String target, required String mime}) async {
-    final path = _resolve(target);
-    final file = await _bytes(path, maxShareBytes);
+    final location = _resolve(target);
+    final file = await _bytes(location, maxShareBytes);
     return HostBridge.shareFileBytes(
       file['data'] as Uint8List,
       name: _paths.basename(file['absolutePath'] as String),
-      mime: mimeFor(path, fallback: mime),
+      mime: mimeFor(location.path, fallback: mime),
     );
   }
 
-  Future<Map<String, Object?>> _bytes(String path, int limit) async {
-    final info = await _call('stat', path);
+  Future<Map<String, Object?>> _bytes(_FileLocation location, int limit) async {
+    final info = await _call('stat', location);
     if (_size(info) > limit)
       throw const DshRpcException('file/too-large', '文件超过本次操作的大小上限');
     // No byte range: DSH's per-range limit is 2 MiB. The complete-file endpoint
     // returns one snapshot (up to its 32 MiB cap), with no partial-image decode.
-    final file = await _call('readBytes', path, {
+    final file = await _call('readBytes', location, {
       'options': <String, Object?>{},
     });
     final bytes = file['data'];
@@ -130,14 +166,35 @@ class NativeFileDeliveryService {
 
   Future<Map<String, Object?>> _call(
     String method,
-    String path, [
+    _FileLocation file, [
     Map<String, Object?> extra = const {},
   ]) async {
-    final value = await rpc.call('workspaceFiles/$method', {
-      'workspaceFileScopeId': sessionId,
-      'path': path,
-      ...extra,
-    });
+    final endpoint = 'workspaceFiles/$method';
+    final args = {'workspaceFileScopeId': sessionId, ...extra};
+    Object? value;
+    try {
+      value = await rpc.call(endpoint, {
+        ...args,
+        'location': {
+          'path': file.path,
+          if (file.hostId != null) 'hostId': file.hostId,
+        },
+      });
+    } on DshRpcException catch (error) {
+      // Older Remote Hub peers use a relative path. Retry only their exact
+      // argument mismatch, never an authorization error or an explicit host.
+      if (file.hostId != null ||
+          error.code != 'gateway/arguments-invalid' ||
+          !error.message.contains('missing "path"; unexpected "location"')) {
+        rethrow;
+      }
+      value = await rpc.call(endpoint, {
+        ...args,
+        'path': _paths
+            .relative(file.path, from: workspaceRoot)
+            .replaceAll('\\', '/'),
+      });
+    }
     if (value is! Map<String, Object?> || value['absolutePath'] is! String) {
       throw const FormatException('DSH 文件响应无效');
     }
@@ -146,19 +203,33 @@ class NativeFileDeliveryService {
     return {...value, 'absolutePath': absolute.replaceAll('\\', '/')};
   }
 
-  String _resolve(String target) {
+  _FileLocation _resolve(String target) {
     if (workspaceRoot.isEmpty || !_paths.isAbsolute(workspaceRoot)) {
       throw const FormatException('当前会话没有可用工作目录');
     }
     var raw = target.trim();
+    var host = hostId;
     if (raw.startsWith('dsh-resource://file/')) {
       final uri = Uri.parse(raw);
       final pieces = uri.pathSegments;
       if (pieces.isEmpty) throw const FormatException('文件资源地址无效');
       if (pieces.first == 'session' && pieces.length >= 3) {
         if (pieces[1] != sessionId) throw const FormatException('文件属于其他会话');
+        final hosts = uri.queryParametersAll['host'];
+        if (hosts != null) {
+          if (hosts.length != 1 ||
+              hosts.single.trim().isEmpty ||
+              hosts.single.contains('\u0000') ||
+              (hostId != null && hosts.single != hostId)) {
+            throw const FormatException('文件主机地址无效');
+          }
+          host = hosts.single;
+        }
         raw = pieces.skip(2).join('/');
       } else if (pieces.first == 'absolute' && pieces.length >= 2) {
+        if (uri.queryParameters.containsKey('host')) {
+          throw const FormatException('文件主机地址无效');
+        }
         raw = pieces.skip(1).join('/');
         if (!RegExp(r'^[A-Za-z]:/').hasMatch(raw)) raw = '/$raw';
       } else {
@@ -190,9 +261,7 @@ class NativeFileDeliveryService {
       _paths.isAbsolute(raw) ? raw : _paths.join(workspaceRoot, raw),
     );
     _checkInside(absolute);
-    return _paths
-        .relative(absolute, from: _paths.normalize(workspaceRoot))
-        .replaceAll('\\', '/');
+    return (path: absolute.replaceAll('\\', '/'), hostId: host);
   }
 
   void _checkInside(String absolute) {

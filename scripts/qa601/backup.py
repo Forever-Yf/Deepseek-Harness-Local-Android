@@ -522,7 +522,7 @@ def check_interrupted_retry(backup,raw,expected):
     idle()
     # Keep the first archive outside the document picker during the second pass.
     assert read(backup)==raw
-    original_copy=backup.rsplit('/',1)[0]+'/.qa603-first-export.dat'
+    original_copy=backup.rsplit('/',1)[0]+'/.qa604-first-export.dat'
     assert not exists(original_copy)
     shell('mv '+q(backup)+' '+q(original_copy))
     assert read(original_copy)==raw
@@ -540,8 +540,8 @@ def check_interrupted_retry(backup,raw,expected):
     assert 'Success' in shell('pm clear '+PKG)
     for directory in (EXT+'/Download/DSH MOBILE', EXTERNAL):
         if exists(directory):
-            assert not exists(directory+'-qa603-second')
-            shell('mv '+q(directory)+' '+q(directory+'-qa603-second'))
+            assert not exists(directory+'-qa604-second')
+            shell('mv '+q(directory)+' '+q(directory+'-qa604-second'))
     assert not exists(WORKFILE) and not exists(HOME+'/'+logical)
     assert read(fresh)==second
     grant()
@@ -668,7 +668,7 @@ def main():
         write(path, PATCH_PAYLOAD)
         shell('chmod 644 '+q(path))
     assert 'Success' in adb('install','-r','candidate.apk')
-    assert 'versionCode=603 ' in shell('dumpsys package '+PKG)
+    assert 'versionCode=604 ' in shell('dumpsys package '+PKG)
     verify_disk(expected,WORKDATA,before_clear=True)
     if SCENARIO!='legacy':
         # Exercise real DSH's v2 to v3 migration before a v3 backup.
@@ -686,7 +686,7 @@ def main():
         uid=shell("stat -c %u "+DATA)
         shell(f"chown -R {uid}:{uid} {DATA}/files/native-workspaces && restorecon -RF {DATA}/files/native-workspaces")
         verify_disk(expected,WORKDATA,before_clear=True)
-    print('PASS signed 417 to 603 in-place upgrade with chat hashes, titles, prefs and projects')
+    print('PASS signed 417 to 604 in-place upgrade with chat hashes, titles, prefs and projects')
     adb('logcat','-c')
     backup=export_zip()
     raw=read(backup)
@@ -741,7 +741,7 @@ def main():
     grant()
     if SCENARIO=='recovery':
         verify_recovery(backup,raw,expected)
-        print('ALL BACKUP 603 CHECKS PASSED',SCENARIO)
+        print('ALL BACKUP 604 CHECKS PASSED',SCENARIO)
         return
     import_zip(backup)
     verify_disk(expected, WORKDATA)
@@ -773,7 +773,7 @@ def main():
             raise AssertionError('Engine did not resume after live import')
         verify_disk(expected,local)
         print('PASS running-engine restore and resume')
-    print('ALL BACKUP 603 CHECKS PASSED',SCENARIO)
+    print('ALL BACKUP 604 CHECKS PASSED',SCENARIO)
 
 if __name__=='__main__':
     try:

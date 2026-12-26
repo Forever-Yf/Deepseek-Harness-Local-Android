@@ -807,6 +807,7 @@ class _ChatShellState extends State<ChatShell> with WidgetsBindingObserver {
       },
       onEdit:
           previewData.isText &&
+              previewData.hostId == null &&
               previewData.byteLength <= 1000000 &&
               host != null &&
               host.workspaceGeneration.isNotEmpty

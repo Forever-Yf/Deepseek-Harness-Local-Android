@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 
-VERSION = "0.4.0-alpha.1"
+VERSION = "0.4.0-alpha.2"
 
 # Use the explicit effort only on its own route. The header records resolved
 # adapter defaults too, which must not override a new adapter configuration.

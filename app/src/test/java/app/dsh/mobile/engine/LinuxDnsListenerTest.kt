@@ -55,4 +55,18 @@ class LinuxDnsListenerTest {
         }
         LinuxDnsListener.bind(0, port).use { assertEquals(port, it.port) }
     }
+
+    @Test fun interruptedRebindKeepsInterruptAndPublishedPort() {
+        DatagramSocket(0, host).use { blocker ->
+            val busy = blocker.localPort
+            Thread.currentThread().interrupt()
+            try {
+                val attempt = runCatching { LinuxDnsListener.bind(0, busy).use { } }
+                assertTrue(attempt.exceptionOrNull() is java.net.BindException)
+                assertTrue(Thread.currentThread().isInterrupted)
+            } finally {
+                Thread.interrupted()
+            }
+        }
+    }
 }

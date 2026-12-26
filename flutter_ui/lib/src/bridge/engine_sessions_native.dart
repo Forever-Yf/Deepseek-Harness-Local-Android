@@ -1210,6 +1210,18 @@ class _EngineHomeContentState extends State<_EngineHomeContent> {
         enableInteractions: !_remote,
         supportsAttachments: !_remote,
         activateBlankSession: row.blank,
+        onWorkspaceSnapshot: (values) {
+          if (!mounted || !widget.current() || !identical(rpc, _chatRpc)) {
+            return;
+          }
+          final next = _fileDelivery?.withSnapshot(
+            values,
+            fallbackRoot: workspaceRoot,
+          );
+          if (!identical(next, _fileDelivery)) {
+            setState(() => _fileDelivery = next);
+          }
+        },
         onAgentPresetState: (id, started) {
           if (!mounted || !widget.current() || !identical(rpc, _chatRpc))
             return;

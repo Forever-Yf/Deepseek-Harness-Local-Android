@@ -9,9 +9,13 @@ class FileRpc extends DshRpcConnection {
   String absolute = '/work/报告 (1).dart';
   Object? data = Uint8List.fromList([0, 255, 128, 1]);
   bool eof = true;
+  DshRpcException? locationFailure;
   @override
   Future<Object?> call(String endpoint, Map<String, Object?> args) async {
     calls.add({'endpoint': endpoint, ...args});
+    if (args.containsKey('location') && locationFailure != null) {
+      throw locationFailure!;
+    }
     return {
       'absolutePath': absolute,
       'version': 'v1',
@@ -44,7 +48,7 @@ void main() {
         target: '100% code.dart',
       );
       expect(preview.text, 'const n = 1;');
-      expect(rpc.calls.first['path'], '100% code.dart');
+      expect(rpc.calls.first['location'], {'path': '/work/100% code.dart'});
       expect(
         NativeFileDeliveryService.mimeFor('report.pdf?download=1'),
         'application/pdf',
@@ -60,9 +64,83 @@ void main() {
       );
       expect(preview.text, 'const n = 1;');
       expect(rpc.calls.first['workspaceFileScopeId'], 's1');
-      expect(rpc.calls.first['path'], '报告 (1).dart');
+      expect(rpc.calls.first['location'], {'path': '/work/报告 (1).dart'});
+      expect(rpc.calls.first.containsKey('path'), isFalse);
     },
   );
+  test('604 sends the execution host and absolute path on both image RPCs', () async {
+    service = service.withSnapshot({
+      'workingDirectory': '/different-local-root',
+      'workingDirectoryHost': {'id': 'dev-01', 'cwd': '/remote'},
+    }, fallbackRoot: '/work');
+    rpc.absolute = '/remote/picture.png';
+    final preview = await service.preview(
+      displayName: 'picture',
+      target: 'dsh-resource://file/session/s1/picture.png?host=dev-01',
+    );
+    expect(preview.hostId, 'dev-01');
+    expect(rpc.calls.map((call) => call['endpoint']), [
+      'workspaceFiles/stat',
+      'workspaceFiles/readBytes',
+    ]);
+    for (final call in rpc.calls) {
+      expect(call['workspaceFileScopeId'], 's1');
+      expect(call['location'], {'path': '/remote/picture.png', 'hostId': 'dev-01'});
+      expect(call.containsKey('path'), isFalse);
+    }
+    rpc.absolute = '/remote/report.txt';
+    await service.preview(displayName: 'report', target: 'report.txt');
+    expect(rpc.calls.last['location'], {
+      'path': '/remote/report.txt',
+      'hostId': 'dev-01',
+    });
+    await expectLater(
+      service.preview(
+        displayName: 'other',
+        target: 'dsh-resource://file/session/s1/report.txt?host=dev-02',
+      ),
+      throwsFormatException,
+    );
+    expect(rpc.calls, hasLength(3));
+  });
+  test('604 falls back only for the legacy local path descriptor', () async {
+    rpc.locationFailure = const DshRpcException(
+      'gateway/arguments-invalid',
+      'args fields do not match the descriptor: missing "path"; unexpected "location"',
+    );
+    rpc.absolute = '/work/sub/code.txt';
+    await service.preview(displayName: 'code', target: 'sub/code.txt');
+    expect(rpc.calls, hasLength(2));
+    expect(rpc.calls.last['path'], 'sub/code.txt');
+    expect(rpc.calls.last.containsKey('location'), isFalse);
+    await expectLater(
+      service.preview(
+        displayName: 'code',
+        target: 'dsh-resource://file/session/s1/sub/code.txt?host=other',
+      ),
+      throwsA(same(rpc.locationFailure)),
+    );
+    expect(rpc.calls, hasLength(3));
+    rpc.locationFailure = const DshRpcException(
+      'workspace-file/host-not-authorized',
+      'host denied',
+    );
+    await expectLater(
+      service.preview(displayName: 'code', target: 'sub/code.txt'),
+      throwsA(same(rpc.locationFailure)),
+    );
+    expect(rpc.calls, hasLength(4));
+  });
+  test('604 malformed remote binding cannot use the local directory', () async {
+    final unavailable = service.withSnapshot({
+      'workingDirectoryHost': {'id': 'remote'},
+    }, fallbackRoot: '/work');
+    await expectLater(
+      unavailable.preview(displayName: 'code', target: 'sub/code.txt'),
+      throwsFormatException,
+    );
+    expect(rpc.calls, isEmpty);
+  });
   test(
     'absolute resources and file URIs resolve to same workspace path',
     () async {
@@ -114,6 +192,8 @@ void main() {
         '../secret.txt',
         '/work2/secret.txt',
         'dsh-resource://file/session/other/x.txt',
+        'dsh-resource://file/session/s1/x.txt?host=',
+        'dsh-resource://file/session/s1/x.txt?host=a&host=b',
         'https://evil.test/x.png',
         'javascript:x.txt',
         'bad\u0000.txt',

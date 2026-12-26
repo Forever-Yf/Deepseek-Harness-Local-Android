@@ -39,6 +39,7 @@ class NativeSessionTransport
     this.supportsAttachments = true,
     this.activateBlankSession = false,
     this.onAgentPresetState,
+    this.onWorkspaceSnapshot,
     Expando<String>? pendingReceiptIds,
   }) : _unconfirmedSubmissions = pendingReceiptIds ?? Expando<String>(),
        _subagents = NativeSubagentTransport(rpc) {
@@ -54,6 +55,7 @@ class NativeSessionTransport
   final bool enableInteractions;
   final bool activateBlankSession;
   final void Function(String? presetId, bool started)? onAgentPresetState;
+  final void Function(Map<String, Object?> values)? onWorkspaceSnapshot;
   NativeInteractions? _interactions;
   StreamSubscription<NativeInteractionsState>? _interactionUpdates;
   String? _interactionError;
@@ -594,7 +596,10 @@ class NativeSessionTransport
       final projection = _map(frame['projections']);
       final values = _map(projection?['values']);
       final cut = projection?['asOfSeq'] ?? projection?['seq'];
-      if (values != null && cut is int) _applyConfiguration(values, cut);
+      if (values != null && cut is int) {
+        _applyConfiguration(values, cut);
+        onWorkspaceSnapshot?.call(values);
+      }
       return;
     }
     final event = _map(frame['event']);
