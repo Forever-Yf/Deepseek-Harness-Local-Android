@@ -40,7 +40,7 @@ const info = await sol().resolveModel(selected.provider, selected.model)
 
 
 const {AgentModel,modelSelectionProjectionDefinition: selectionProjection}=await import(entry("dsh-agent"))
-async function compare(oldEffort,nextEffort,{isDefault=false,fallback=false,pressure=true}={}){
+async function compare(oldEffort,nextEffort,{isDefault=false,fallback=false,pressure=true,queuedEffort}={}){
  const old={ ...selected, reasoningEffort:oldEffort }
  const header=isDefault?{config:old,adapterDefaults:{reasoningEffort:true}}:{config:old}
  let state=selectionProjection.init()
@@ -82,7 +82,10 @@ async function compare(oldEffort,nextEffort,{isDefault=false,fallback=false,pres
  engine.ctx.tokenMeter={measure:()=>({nodes:[0,1].map(seq=>({seq,tokens:3000,heuristicTokens:3000})),totalTokens:6000,surfaceTokens:6000})}
  if(pressure){
   session.append("turn/start",{turn:2})
-  await hooks["agent/pre-step"]({agent,signal,modelSelection:model.current()},()=>{})
+  const modelSelection = model.current()
+  // A preference queued after preparation only applies to the next step.
+  if (queuedEffort) model.current = () => ({ ...next, reasoningEffort: queuedEffort })
+  await hooks["agent/pre-step"]({agent,signal,modelSelection},()=>{})
  }else await engine.compactNow(agent,signal).catch(e=>log.push(e.message))
  if(!payloads.length) console.log('diag',log,events.map(e=>e.type))
  assert.equal(payloads.length,1)
@@ -94,6 +97,8 @@ await compare('off','high')
 await compare('high','off')
 
 await compare('off','high',{isDefault:true})
+await compare('off','high',{queuedEffort:'medium'})
+await compare('high','off',{queuedEffort:'high'})
 console.log('PASS current effort on automatic and manual summaries')
 const adapter=sol()
 const big='中'.repeat(350000)

@@ -5,20 +5,16 @@ import json
 from pathlib import Path
 import sys
 
-VERSION = "0.4.0-alpha.2"
+VERSION = "0.4.0-rc.1"
 
-# Use the explicit effort only on its own route. The header records resolved
-# adapter defaults too, which must not override a new adapter configuration.
-PURPOSE = '\t\tpurpose: "compaction",'
-EFFORT = '''		...(() => {
-			if (config.summarizationProvider.length > 0) return {};
-			const header = agent.session.requestHeader();
-			const choice = androidStepChoices.get(agent) ?? agent.model?.current?.() ??
-				(header?.adapterDefaults?.reasoningEffort ? {} : header?.config ?? agent.options);
-			if (choice?.provider !== target.provider || choice.model !== target.model ||
-				!info.reasoning?.efforts?.some(e => e.id === choice.reasoningEffort)) return {};
-			return { reasoningEffort: choice.reasoningEffort };
-		})(),'''
+# RC.1 validates the route and supported efforts, then adds the field once.
+# Feed that logic the selection frozen at step preparation. A dedicated
+# summarizer or an inferred adapter default must not inherit stale settings.
+ROUTED = 'const routed = agent.session.requestHeader()?.config;'
+ANDROID_ROUTED = '''const androidHeader = agent.session.requestHeader();
+	const routed = config.summarizationProvider.length > 0 ? undefined :
+		androidStepChoices.get(agent) ?? agent.model?.current?.() ??
+		(androidHeader?.adapterDefaults?.reasoningEffort ? undefined : androidHeader?.config ?? agent.options);'''
 
 # Upstream logs the partial output as an assistant/attempt before calling
 # beforeResend. Keep that ordering and its recovery after durable progress.
@@ -215,7 +211,7 @@ PATCHES = {
         (STEP, FREEZE + STEP),
         (SWITCH, "await androidWithChoice(agent, modelSelection, () => " + SWITCH[6:] + ")"),
         (PRESSURE, "await androidWithChoice(agent, modelSelection, () => " + PRESSURE[6:] + ")"),
-        (PURPOSE, PURPOSE + "\n" + EFFORT),
+        (ROUTED, ANDROID_ROUTED),
         (UNRECOVERED, STOP_FAILED),
         (RESEND, CHECK_PROGRESS),
     ],
