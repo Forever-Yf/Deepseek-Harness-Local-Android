@@ -139,16 +139,16 @@ assert.equal((await run(big, () => new Response("quota", { status: 429 }))).erro
 console.log("#108 verified UTF-8 and 40 MiB payloads, 413 recovery, 429, offline and post-header resets")
 
 // Execute the shipped retry listener and projection, replacing only timers' delays.
-let recover, projection, state, dispose
+let recover, projection, state
+const retryContext = new (await import(entry("cordis"))).Context()
 await retry.apply({
-  fiber: { uid: 1 },
+  fiber: retryContext.fiber,
   sessionProjections: { register(p) {
     projection = p
     state = p.init()
     return { stateOf: () => state }
   } },
   on(name, handler) { assert.equal(name, "agent/request-finish"); recover = handler; return () => {} },
-  effect(setup) { dispose = setup() },
 })
 const session = {
   append(type, data) { state = projection.apply(state, { type, data }) },
@@ -177,7 +177,8 @@ for (const sample of [small, postHeaders, offline, custom]) {
 session.append("step/start")
 assert.equal(await attempt(large, { ...policy, maxRetries: 0 }), undefined)
 for (let n = 0; n < 3; n++) assert.equal(await attempt(large, { ...policy, mode: "always" }), "retry")
-await dispose()
+await retryContext.fiber.dispose()
+assert(retryContext.fiber.isDisposed)
 
 // Verify that a 413 only schedules a resend after compaction has advanced
 // the durable session surface, and respects the existing one-retry budget.

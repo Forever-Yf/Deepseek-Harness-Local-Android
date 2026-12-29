@@ -102,16 +102,16 @@ await compare('high','off',{queuedEffort:'high'})
 console.log('PASS current effort on automatic and manual summaries')
 const adapter=sol()
 const big='中'.repeat(350000)
-let recover, projection, state, dispose
+let recover, projection, state
+const retryContext = new (await import(entry("cordis"))).Context()
 await retry.apply({
-  fiber: { uid: 1 },
+  fiber: retryContext.fiber,
   sessionProjections: { register(p) {
     projection = p
     state = p.init()
     return { stateOf: () => state }
   } },
   on(name, handler) { assert.equal(name, "agent/request-finish"); recover = handler; return () => {} },
-  effect(setup) { dispose = setup() },
 })
 const session = {
   append(type, data) { state = projection.apply(state, { type, data }) },
@@ -136,5 +136,6 @@ for (const [kind,response] of [
  }catch(err){throw err}
 }
 
-await dispose()
+await retryContext.fiber.dispose()
+assert(retryContext.fiber.isDisposed)
 console.log("PASS PI upload retry policy and 413")

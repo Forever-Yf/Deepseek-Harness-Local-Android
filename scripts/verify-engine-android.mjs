@@ -117,12 +117,15 @@ const env = {
 }
 const write = (name) => ({
   op: "write", path: path.join(cwd, name), display: name,
-  content: "saved", expected: { kind: "createIfAbsent" },
+  content: "saved", options: { createMode: 0o644, expected: { kind: "createIfAbsent" } },
 })
 try {
   const normal = write("entry.txt")
+  const { options: create, ...legacy } = normal
+  await assert.rejects(fileOperation({ ...legacy, expected: create.expected }, env), { code: "FS_INVALID_ARGUMENT" })
   assert.equal((await fileOperation(normal, env)).operation, "create")
   assert.equal(await fs.readFile(normal.path, "utf8"), normal.content)
+  assert.equal((await fs.stat(normal.path)).mode & 0o777, create.createMode & ~process.umask())
   await assert.rejects(fileOperation(normal, env), { code: "FS_NOT_OBSERVED" })
 
   // A concurrent creator wins between the initial stat and the link.
@@ -161,7 +164,7 @@ if (is04) {
   const ctx = new Context()
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-jsonl-"))
   try {
-    await ctx.plugin(jsonl, { root, compression: "none" })
+    await ctx.use(jsonl, { root, compression: "none" })
     const store = ctx.sessionPersistence
     const id = "probe"
     const writer = await store.create({ id, version, createdAt: 1000, cwd: root, isSeeded: false })
@@ -192,8 +195,8 @@ if (sinceRc(4)) {
   const { apply } = await fromBundle("dsh-tool-bash")
   const ctx = new Context()
   try {
-    await ctx.plugin(Subprocess)
-    await ctx.plugin(BashExecutor, { timeoutMs: 5000 })
+    await ctx.use(Subprocess)
+    await ctx.use(BashExecutor, { timeoutMs: 5000 })
     let bash
     apply({
       shell: ctx.shell, shellEnv: { collect: () => ({}) },

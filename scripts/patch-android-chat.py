@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 
-VERSION = "0.4.0-rc.1"
+VERSION = "0.4.1-alpha.1"
 
 # RC.1 validates the route and supported efforts, then adds the field once.
 # Feed that logic the selection frozen at step preparation. A dedicated
@@ -65,7 +65,8 @@ INTERRUPTED = '''				if (!(error instanceof LlmError) && connection.androidDefau
 # The upstream serialized failure schema has no upload metadata. Match only
 # our anchored diagnostic and the immediately preceding retry of this chain.
 # No change to the journal, projection schema, or other providers' errors.
-LIFETIME = '\tconst lifetime = new AbortController();'
+# Cordis now supplies the plugin signal. Keep state scoped to each apply().
+RETRY_SETUP = '\tconst random = internals.random ?? Math.random;'
 RETRY_ID = '\t\tconst retryId = previous?.retryId ?? brandString(randomUUID());'
 RETRY_GUARD = r'''		const upload = policy.mode === "normal" && failure.code === "TRANSPORT" &&
 			/^(?:DeepSeek Messages|Pi) upload interrupted \((\d+) B\) before response headers\./.exec(failure.message)?.[1];
@@ -222,7 +223,7 @@ PATCHES = {
         (ABORT, ABORT + "\n" + INTERRUPTED),
     ],
     "dsh-llm-retry": [
-        (LIFETIME, "\tconst androidUploads = new WeakMap();\n" + LIFETIME),
+        (RETRY_SETUP, "\tconst androidUploads = new WeakMap();\n" + RETRY_SETUP),
         (RETRY_ID, RETRY_ID + "\n" + RETRY_GUARD),
     ],
 }
