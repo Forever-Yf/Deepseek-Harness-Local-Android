@@ -327,6 +327,30 @@ def verify_engine_patch(version, source_code, previous_version):
     print(f"PASS preserved a {source_code} local engine edit without activating it ({strategy})", flush=True)
 
 
+def visible_splash_actions(view_dump):
+    """Read the activity's live view bounds without waiting for timer ticks to stop."""
+    bounds = {}
+    stack = []
+    for line in view_dump.splitlines():
+        if "View Hierarchy:" in line:
+            stack.clear()
+            continue
+        node = re.match(r"^(\s*)[^ ]+\{[0-9a-fA-F]+ ([VIG]).*? (-?\d+),(-?\d+)-(-?\d+),(-?\d+)(?: |})", line)
+        if node is None:
+            continue
+        indent = len(node[1])
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        _, left, top, visible = stack[-1] if stack else (0, 0, 0, True)
+        x, y, r, b = map(int, node.groups()[2:])
+        visible = visible and node[2] == "V" and x < r and y < b
+        stack.append((indent, left+x, top+y, visible))
+        key = re.search(r":id/(splashLogs|splashMaintenance)\b", line)
+        if visible and key is not None:
+            bounds[key[1]] = (left+(x+r)//2, top+(y+b)//2)
+    return bounds
+
+
 def verify_cold_start_recovery():
     """Exercise real pre-HTTP failures only on the disposable signed upgrade emulator."""
     assert os.environ.get("GITHUB_ACTIONS") == "true" and adb("get-serialno").startswith("emulator-")
@@ -357,21 +381,43 @@ def verify_cold_start_recovery():
         wait_log(exited, 50)
         adb("shell", f"echo 'setInterval(() => {{}}, 1000)' > {entry}")
         wait_log("startup retry visible attempt=", 15)
-        for _ in range(5):
-            buttons = ui_nodes()
-            control = by_id(buttons, "splashLogs")
-            if control is not None and by_id(buttons, "splashMaintenance") is not None:
+        # uiautomator dump requires a quiet UI. The splash clock ticks every
+        # 250 ms; use the actual on-screen Android view tree during this phase.
+        for _ in range(15):
+            view_dump = adb("shell", "dumpsys", "activity", "top")
+            controls = visible_splash_actions(view_dump)
+            if "splashLogs" in controls and "splashMaintenance" in controls:
                 break
+            time.sleep(0.4)
         else:
+            for line in view_dump.splitlines():
+                if ":id/splash" in line:
+                    print("Startup view", line.strip().split("}", 1)[0][:175])
             raise AssertionError("Expected recovery controls on the cold-start screen")
-        tap(control)
+        print("PASS visible recovery actions", controls, flush=True)
+        adb("shell", "input", "tap", *controls["splashLogs"])
         for _ in range(15):
             if resumed("LogViewerActivity"):
                 break
             time.sleep(0.4)
         else:
             raise AssertionError("Could not open startup diagnostics")
-        adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        # ActivityManager can report resumed before the window receives input focus.
+        # Wait for the log viewer to be drawn, then use its own Back control.
+        for _ in range(8):
+            back = by_id(ui_nodes(), "btnBack")
+            if back is not None and resumed("LogViewerActivity"):
+                tap(back)
+                break
+        else:
+            raise AssertionError("Log viewer did not draw its Back button")
+        for _ in range(30):
+            if resumed("MainActivity"):
+                break
+            time.sleep(0.3)
+        else:
+            raise AssertionError("Log viewer did not return to the startup screen")
+        print("PASS opened diagnostics and returned to MainActivity", flush=True)
         wait_log(timeout, 85)
     finally:
         # Keep the original inode, mode and SELinux label.
@@ -384,10 +430,13 @@ def verify_cold_start_recovery():
         for reason in (exited, timeout):
             assert adb("shell", f"grep -Fq '{reason}' {root}/{name} && echo ok") == "ok"
     time.sleep(4)
-    assert resumed("MainActivity")
-    assert by_id(ui_nodes(), "splashLogs") is None
-    verify_native_chat()
-    print("PASS cold exit and HTTP timeout: visible recovery, logs, automatic WebUI restart and native chat", flush=True)
+    if not resumed("MainActivity"):
+        active = adb("shell", "dumpsys", "activity", "activities")
+        print("Foreground after recovery", [x[:155] for x in active.splitlines()
+            if "mResumedActivity:" in x or "topResumedActivity=" in x])
+        raise AssertionError("MainActivity lost focus after startup recovery")
+    assert not visible_splash_actions(adb("shell", "dumpsys", "activity", "top"))
+    print("PASS cold exit and HTTP timeout: visible recovery, logs and automatic WebUI restart", flush=True)
 
 
 def main():
@@ -458,6 +507,10 @@ def main():
                             verify_workspace_upgrade(original, registry_snapshot(3))
                         if verify_patch:
                             verify_engine_patch(version, source_code, previous_version)
+                        # Opening native chat changes the persisted default. Exercise the
+                        # Web recovery path first, then verify the native handoff.
+                        if source_code == "605":
+                            verify_cold_start_recovery()
                         verify_native_chat()
                     if previous and i == 1:
                         assert adb("shell", f"cat {marker}") == "preserved"
@@ -474,8 +527,6 @@ def main():
                     print("PASS", occupied, flush=True)
         finally:
             httpd.shutdown()
-    if source_code == "605":
-        verify_cold_start_recovery()
 
 
 if __name__ == "__main__":
