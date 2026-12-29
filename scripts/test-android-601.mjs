@@ -104,8 +104,11 @@ const adapter=sol()
 const big='中'.repeat(350000)
 let recover, projection, state
 const retryContext = new (await import(entry("cordis"))).Context()
+// Cordis restarts the root on dispose; a plugin's own fiber is disposable.
+const retryFiber = await retryContext.use(function retryFixture() {})
+assert(retryFiber.isLive)
 await retry.apply({
-  fiber: retryContext.fiber,
+  fiber: retryFiber,
   sessionProjections: { register(p) {
     projection = p
     state = p.init()
@@ -136,6 +139,8 @@ for (const [kind,response] of [
  }catch(err){throw err}
 }
 
+await retryFiber.dispose()
+assert(retryFiber.isDisposed)
+assert.equal(await recover(null, () => "detached"), "detached")
 await retryContext.fiber.dispose()
-assert(retryContext.fiber.isDisposed)
 console.log("PASS PI upload retry policy and 413")

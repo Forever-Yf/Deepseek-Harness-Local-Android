@@ -141,8 +141,11 @@ console.log("#108 verified UTF-8 and 40 MiB payloads, 413 recovery, 429, offline
 // Execute the shipped retry listener and projection, replacing only timers' delays.
 let recover, projection, state
 const retryContext = new (await import(entry("cordis"))).Context()
+// Cordis restarts the root on dispose; a plugin's own fiber is disposable.
+const retryFiber = await retryContext.use(function retryFixture() {})
+assert(retryFiber.isLive)
 await retry.apply({
-  fiber: retryContext.fiber,
+  fiber: retryFiber,
   sessionProjections: { register(p) {
     projection = p
     state = p.init()
@@ -177,8 +180,10 @@ for (const sample of [small, postHeaders, offline, custom]) {
 session.append("step/start")
 assert.equal(await attempt(large, { ...policy, maxRetries: 0 }), undefined)
 for (let n = 0; n < 3; n++) assert.equal(await attempt(large, { ...policy, mode: "always" }), "retry")
+await retryFiber.dispose()
+assert(retryFiber.isDisposed)
+assert.equal(await recover(null, () => "detached"), "detached")
 await retryContext.fiber.dispose()
-assert(retryContext.fiber.isDisposed)
 
 // Verify that a 413 only schedules a resend after compaction has advanced
 // the durable session surface, and respects the existing one-retry budget.
