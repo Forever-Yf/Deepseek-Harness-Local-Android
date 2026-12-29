@@ -1,0 +1,36 @@
+name: Unsigned alpha runtime verification
+on:
+  push:
+    branches: ["test/dsh-0.4.1-alpha.1-631"]
+permissions:
+  contents: read
+jobs:
+  alpha-engine-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.24.0"
+      - name: Build standalone ARM64 runtime without any APK or signing material
+        run: |
+          set -euo pipefail
+          python3 -m unittest -v scripts.test_build_runtime_version
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq apt dpkg-dev zip unzip
+          bash scripts/build-runtime.sh --abi arm64-v8a --dsh-version 0.4.1-alpha.1 --out runtime.zip
+          unzip -q runtime.zip -d runtime-check
+          jq -e '.engineVersion == "0.4.1-alpha.1"' runtime-check/BUILD.json
+      - name: Test Android file operations, plugin API and native chat contract
+        run: |
+          set -euo pipefail
+          node scripts/verify-engine-android.mjs runtime-check 0.4.1-alpha.1
+          node --no-global-search-paths scripts/test-android-601.mjs runtime-check
+          node --no-global-search-paths scripts/test-android-plugin-links.mjs runtime-check
+          node --no-global-search-paths scripts/test-android-resume.cjs
+          node --no-global-search-paths scripts/test-android-chat.mjs runtime-check
+          node --no-global-search-paths scripts/test-android-effort.mjs runtime-check
+          node --no-global-search-paths scripts/test-linux-sharp.cjs runtime-check arm64-v8a

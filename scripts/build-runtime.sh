@@ -19,7 +19,7 @@ CHECK=""
 # 0.3.0-rc.1 起 engines 要求 node ^24.22.3 || >=26.13.1（0.2.x 只要 >=24.9.0）。
 # Termux 现役 nodejs-lts 24.23.0 满足；换更旧的 Termux 镜像前先核这一条，
 # 否则 npm install 会在 engines 处报错、或运行时行为不一致。
-DSH_VERSION="${DSH_VERSION:-0.4.0-rc.1}"
+DSH_VERSION="${DSH_VERSION:-0.4.1-alpha.1}"
 
 usage() {
   echo "usage: $0 --abi arm64-v8a|x86_64 --out <zip> | --check <zip> --abi ..." >&2
@@ -95,8 +95,8 @@ if got != want:
 PY
 
   # 补丁标记（Gradle 只校验，不现场打）
-  python3 - "$zip" "$SCRIPT_DIR" <<'PY'
-import re, sys, zipfile, runpy
+  python3 - "$zip" <<'PY'
+import re, sys, zipfile
 z = zipfile.ZipFile(sys.argv[1])
 def text(name):
     return z.read(name).decode("utf-8", "replace") if name in z.namelist() else ""
@@ -198,8 +198,7 @@ if "[diagnostics: script tags: " not in cm:
     )
 # 2026-12-14（issue #108 第二项）：上下文超限时的可操作提示。
 ui = text("lib/node_modules/@deepseek-ai/dsh-client-ui-chat/lib/client.js")
-native_copy = runpy.run_path(sys.argv[2] + "/patch-ui-chat-context-window-copy.py")["native_failure_copy"]
-if "message.failure.contextWindowExceeded" not in ui and not native_copy(ui):
+if "message.failure.contextWindowExceeded" not in ui:
     raise SystemExit(
         "runtime lacks ui-chat context-window copy patch (issue #108 第二项未修): "
         "run scripts/patch-ui-chat-context-window-copy.py against the runtime",
