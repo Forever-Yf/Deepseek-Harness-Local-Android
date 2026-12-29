@@ -1,0 +1,225 @@
+name: Verify 631 signed APK and history upgrade
+on:
+  push:
+    branches: ['verify/build-631']
+permissions:
+  actions: read
+  contents: read
+env:
+  SOURCE: b65fda20180b85f1bfc0eb5ac1fd1b4e76955fe9
+  RUN_ID: '52548455007'
+  APK: dsh-android-v1.8.0-rc.2-arm64-v8a-release.apk
+jobs:
+  verify:
+    if: github.repository == 'Forever-Yf/Deepseek-Harness-Local-Android'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Download signed full packages and verify pinned digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/actions/runs/$RUN_ID" | jq -e --arg sha "$SOURCE" '.head_sha==$sha and .head_branch=="integrate/dsh-0.4.0-fixes-631" and .event=="push"'
+          get_package() {
+            gh api "$repo/actions/artifacts/$1" | jq -e --arg sha "$2" --arg run "$RUN_ID" --arg arch "$3" '
+              (.workflow_run.id | tostring) == $run and .name==("dsh-android-apk-"+$arch+"-full") and .digest==("sha256:"+$sha) and .expired==false'
+            gh api "$repo/actions/artifacts/$1/zip" > "$4"
+            echo "$2  $4" | sha256sum -c -
+          }
+          get_package 18156951747 32f3cd5f000ee775fd50211299f334e2ce702157428908282ab165e26b30e453 arm64-v8a build.zip
+          get_package 18155339895 54340a5fb96499e008a7e574e6538687a3b084572d481ce9d411a83979d019b3 x86_64 device.zip
+          unzip -p device.zip '*-release.apk' > candidate.apk
+      - name: Verify the exact APK, release certificate and runtime
+        run: |
+          set -euo pipefail
+          mkdir apk
+          unzip -p build.zip '*-release.apk' > "apk/$APK"
+          unzip -p build.zip meta-arm64-v8a-full.json > apk/meta-arm64-v8a-full.json
+          sha256sum "apk/$APK"
+          printf 'APK_SHA=%s\n' "$(sha256sum "apk/$APK" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          python3 - "apk/$APK" <<'PY'
+          import hashlib, io, json, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              assert apk.testzip() is None
+              manifest = json.loads(apk.read('assets/runtime/MANIFEST.json'))
+              payload = apk.read('assets/runtime.zip')
+              assert hashlib.sha256(payload).hexdigest() == manifest['runtime']['sha256']
+              with zipfile.ZipFile(io.BytesIO(payload)) as runtime:
+                  assert runtime.testzip() is None
+                  package = json.loads(runtime.read('lib/node_modules/@deepseek-ai/dsh/package.json'))
+                  assert package['version'] == '0.4.0-rc.2'
+                  print('Verified bundled DSH', package['version'], 'runtime', manifest['runtime']['version'])
+          PY
+          sdk=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
+          "$sdk/apksigner" verify --print-certs "apk/$APK" > cert.txt
+          grep -F 'certificate SHA-256 digest: 0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443' cert.txt
+          "$sdk/aapt" dump badging "apk/$APK" > info.txt
+          grep -F "package: name='app.dsh.mobile' versionCode='631' versionName='1.8.0-rc.2'" info.txt
+          python3 scripts/verify-apk-assets.py "apk/$APK" --expect-package full --expect-abi arm64-v8a
+          "$sdk/apksigner" verify --print-certs candidate.apk | grep -F 'certificate SHA-256 digest: 0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443'
+      - name: Verify the signed build 605 on the 0.4 integration branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! echo '6f8b7fec8556b9750ea991bd11d0b84ec7212b60013c33395769834aed55368b  previous.zip' | sha256sum -c --status - 2>/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18021507655/zip" >previous.zip
+          fi
+          echo '6f8b7fec8556b9750ea991bd11d0b84ec7212b60013c33395769834aed55368b  previous.zip' | sha256sum -c -
+          unzip -p previous.zip '*-release.apk' >previous.apk
+          tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
+          "$tools/apksigner" verify --print-certs previous.apk >previous-cert.txt
+          grep -F 'certificate SHA-256 digest: 0b79590417ba7b8d54a9a078f2542be047be39aa1a992ce2649cad2054d0d443' previous-cert.txt
+          "$tools/aapt" dump badging previous.apk > previous-info.txt
+          grep -F "package: name='app.dsh.mobile' versionCode='605'" previous-info.txt
+          echo "VERIFY_ENGINE_PATCH=605" >> "$GITHUB_ENV"
+          echo "VERIFY_WORKSPACE_04=from597" >> "$GITHUB_ENV"
+      - name: 启动全新 Android 15 模拟器
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          if ! test -w /dev/kvm; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          image="system-images;android-35;google_apis;x86_64"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          for n in 1 2 3; do
+            if sdkmanager --install emulator platform-tools "$image" > "$RUNNER_TEMP/sdk.log" 2>&1; then break; fi
+            tail -c 480 "$RUNNER_TEMP/sdk.log"
+            sleep 5
+          done
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME/dsh.avd"
+          printf 'avd.ini.encoding=UTF-8\npath=%s/dsh.avd\ntarget=android-35\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/dsh.ini"
+          cat > "$ANDROID_AVD_HOME/dsh.avd/config.ini" <<'AVD'
+          AvdId=dsh
+          abi.type=x86_64
+          hw.cpu.arch=x86_64
+          image.sysdir.1=system-images/android-35/google_apis/x86_64/
+          tag.id=google_apis
+          hw.lcd.width=720
+          hw.lcd.height=1600
+          hw.lcd.density=320
+          hw.ramSize=3072
+          disk.dataPartition.size=6G
+          hw.gpu.enabled=yes
+          hw.gpu.mode=swiftshader_indirect
+          hw.keyboard=yes
+          showDeviceFrame=no
+          AVD
+          test -f "$ANDROID_HOME/system-images/android-35/google_apis/x86_64/system.img"
+          emulator -list-avds | grep -x dsh
+          adb start-server
+          nohup emulator @dsh -accel on -no-window -no-boot-anim -no-snapshot -no-audio -no-metrics -gpu swiftshader_indirect -memory 3072 -cores 2 > "$RUNNER_TEMP/emu.log" 2>&1 </dev/null &
+          emulator_pid=$!
+          for i in {1..85}; do
+            kill -0 "$emulator_pid" 2>/dev/null || { tail -25 "$RUNNER_TEMP/emu.log"; exit 1; }
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
+            sleep 3
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 || { tail -20 "$RUNNER_TEMP/emu.log"; exit 1; }
+          adb shell wm size 720x1600
+          adb shell wm density 320
+          adb shell wm dismiss-keyguard
+          adb shell svc power stayon true
+          for k in transition_animation_scale window_animation_scale animator_duration_scale; do adb shell settings put global "$k" 0; done
+          adb shell dumpsys webviewupdate | grep 'Current WebView package'
+      - name: Open synthetic pinned and archived conversations after signed upgrade
+        env:
+          BACKUP_SCENARIO: history
+        run: |
+          PYTHONPATH=scripts/qa601 python3 -u - <<'PY'
+          from backup import *
+          def main():
+              assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('GITHUB_REPOSITORY')=='Forever-Yf/Deepseek-Harness-Local-Android'
+              assert adb('get-serialno').startswith('emulator-') and shell('getprop ro.kernel.qemu')=='1'
+              assert shell('getprop ro.build.version.sdk')=='35'
+              assert shell('pm path '+PKG,False)=='', 'requires a new empty AVD'
+              if SCENARIO=='external':
+                  shell('mkdir -p '+EXTERNAL+'/sessions '+EXTERNAL+'/workspaces')
+              print(adb('install','previous.apk'))
+              assert 'versionCode=605 ' in shell('dumpsys package '+PKG)
+              grant()
+              startup.launch((),first=True,legacy=False)
+              for _ in range(20):
+                  if exists(WS): break
+                  time.sleep(1)
+              assert exists(WS)
+              print(adb('root'))
+              adb('wait-for-device')
+              assert shell('id -u')=='0', 'requires SDK userdebug emulator for synthetic fixture setup'
+              # A newly created project and the Web UI may be ready before the initial
+              # blank session is fully written, especially on a busy CI host.
+              for _ in range(35):
+                  name=shell("find "+HOME+"/sessions/ -type f -name 'session.v4.jsonl.zstd' | head -1",False)
+                  if name.startswith(HOME) and name.split('/')[-2].encode() in read(HOME+'/'+seed593.REGISTRY):
+                      break
+                  time.sleep(1)
+              else:
+                  raise AssertionError('web onboarding did not finish creating its first session')
+              time.sleep(2)
+              idle()
+              print('Storage setup',shell("logcat -d | grep -E 'externalise sessions|workspaces=false|dsh-home/sessions|publicDataRoot:|externalise failed:|public storage NOT writable' | tail -10",False))
+              adb('logcat','-c')
+              assert state("original 605")["unit"]["version"] == 3
+              expected=stage(Path('fixture593'))
+              state('seeded')
+              # Exercise real DSH's v2 to v3 migration before a v3 backup.
+              startup.launch(())
+              time.sleep(4)
+              idle()
+              fresh=state("migrated")
+              assert fresh["unit"]["version"]==3
+              row=fresh["tables"]["workspaces"][seed593.WID]
+              env=fresh["tables"]["environments"][row["defaultEnvironmentId"]]
+              assert env["resources"]==[dict(kind="dir",path=WS)]
+              env["resources"].append(dict(kind="dir",path=EXTRA))
+              write(EXTRA+"/secondary.txt",b"second directory on 0.4")
+              write(HOME+"/"+seed593.REGISTRY,seed593.encode(fresh))
+              uid=shell("stat -c %u "+DATA)
+              shell(f"chown -R {uid}:{uid} {DATA}/files/native-workspaces && restorecon -RF {DATA}/files/native-workspaces")
+              verify_disk(expected,WORKDATA,before_clear=True)
+          
+              before = startup.registry_snapshot(3)
+              print("PASS seeded history, two workspaces and multiple directories on signed 605")
+              assert "Success" in adb("install", "-r", "candidate.apk")
+              assert "versionCode=631 " in shell("dumpsys package "+PKG)
+              verify_disk(expected, WORKDATA, before_clear=True)
+              startup.launch(())
+              startup.verify_workspace_upgrade(before, startup.registry_snapshot(3))
+              verify_disk(expected, WORKDATA, before_clear=True)
+              verify_titles_ui(expected)
+              print("PASS 605 to 631: content hashes, attachments, preferences and visible pinned and archived titles")
+              for _ in range(6):
+                  target = find(nodes(), lambda n: "多帧日志" in label(n))
+                  if target is not None:
+                      hit(target)
+                      break
+              else:
+                  raise AssertionError("archived entry is not selectable")
+              for _ in range(10):
+                  messages = " ".join(label(n) for n in nodes())
+                  if "593-B" in messages or "测试回复完整保留" in messages:
+                      print("PASS rendered conversation from the original 605 archive")
+                      return
+                  time.sleep(1)
+              raise AssertionError("No restored message in the visible conversation")
+          
+          main()
+          PY
+      - name: Save only the signed ARM64 APK without an outer ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: apk/${{ env.APK }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
