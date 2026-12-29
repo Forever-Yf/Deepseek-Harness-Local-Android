@@ -356,7 +356,7 @@ jobs:
           adb shell svc power stayon true
           for k in transition_animation_scale window_animation_scale animator_duration_scale; do adb shell settings put global "$k" 0; done
           adb shell dumpsys webviewupdate | grep 'Current WebView package'
-      - name: Verify signed 605 startup and recovery with the exact 631 binary
+      - name: Verify 605 recovery and log viewer navigation on the exact signed 631 binary
         env:
           VERIFY_ENGINE_PATCH: '605'
         run: |

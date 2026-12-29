@@ -402,7 +402,22 @@ def verify_cold_start_recovery():
             time.sleep(0.4)
         else:
             raise AssertionError("Could not open startup diagnostics")
-        adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        # ActivityManager can report resumed before the window receives input focus.
+        # Wait for the log viewer to be drawn, then use its own Back control.
+        for _ in range(8):
+            back = by_id(ui_nodes(), "btnBack")
+            if back is not None and resumed("LogViewerActivity"):
+                tap(back)
+                break
+        else:
+            raise AssertionError("Log viewer did not draw its Back button")
+        for _ in range(30):
+            if resumed("MainActivity"):
+                break
+            time.sleep(0.3)
+        else:
+            raise AssertionError("Log viewer did not return to the startup screen")
+        print("PASS opened diagnostics and returned to MainActivity", flush=True)
         wait_log(timeout, 85)
     finally:
         # Keep the original inode, mode and SELinux label.
@@ -415,7 +430,11 @@ def verify_cold_start_recovery():
         for reason in (exited, timeout):
             assert adb("shell", f"grep -Fq '{reason}' {root}/{name} && echo ok") == "ok"
     time.sleep(4)
-    assert resumed("MainActivity")
+    if not resumed("MainActivity"):
+        active = adb("shell", "dumpsys", "activity", "activities")
+        print("Foreground after recovery", [x[:155] for x in active.splitlines()
+            if "mResumedActivity:" in x or "topResumedActivity=" in x])
+        raise AssertionError("MainActivity lost focus after startup recovery")
     assert not visible_splash_actions(adb("shell", "dumpsys", "activity", "top"))
     verify_native_chat()
     print("PASS cold exit and HTTP timeout: visible recovery, logs, automatic WebUI restart and native chat", flush=True)
