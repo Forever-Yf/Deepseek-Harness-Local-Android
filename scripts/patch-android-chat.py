@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 
-VERSION = "0.4.0-rc.1"
+VERSION = "0.4.0-rc.2"
 
 # RC.1 validates the route and supported efforts, then adds the field once.
 # Feed that logic the selection frozen at step preparation. A dedicated

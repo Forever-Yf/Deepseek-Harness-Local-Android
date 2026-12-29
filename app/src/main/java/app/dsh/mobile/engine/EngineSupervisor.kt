@@ -774,6 +774,14 @@ class EngineSupervisor(private val ctx: Context) {
     private suspend fun shouldExitLoop(): Boolean =
         stopping || !kotlinx.coroutines.currentCoroutineContext().isActive
 
+    // Persist only wait status or timeout, never the command, URL or credentials.
+    // BootTrace.begin clears the in-memory record when the next attempt starts.
+    private fun recordStartupFailure(reason: String) {
+        Log.w(TAG, reason)
+        BootTrace.fail(ctx, reason)
+        runCatching { EngineLog.append(logFile(), "$reason\n") }
+    }
+
     private suspend fun supervisionLoop() {
         var backoffIndex = 0
         var portRetries = 0
@@ -1296,20 +1304,32 @@ class EngineSupervisor(private val ctx: Context) {
                     // A loader crash before HTTP readiness is not evidence of a bad
                     // plugin. Retry with native paths before attempting any isolation.
                     val status = proc.exitFuture.get()
+                    if (shouldExitLoop() || maintenanceStop) break
+                    val signal = status and 0x7f
+                    val detail = when {
+                        status < 0 -> "waitStatus=$status"
+                        signal == 0 -> "exitCode=${(status ushr 8) and 0xff}"
+                        else -> "signal=$signal core=${(status and 0x80) != 0}"
+                    }
+                    val failure = "engine stopped before HTTP readiness: $detail"
                     if (!linuxBootFault && LinuxStartupFault.shouldFallback(EngineModeSelector.lastMode, status)) {
                         if (shouldExitLoop()) break
                         pauseStoppedTrial(bootId)
                         linuxBootFault = true
                         lastLinuxFailure = LinuxStartupFault.reason
                         Log.w(TAG, LinuxStartupFault.reason)
-                        BootTrace.fail(ctx, LinuxStartupFault.reason)
+                        recordStartupFailure("$failure; ${LinuxStartupFault.reason}")
                         continue
                     }
+                    recordStartupFailure(failure)
                     proc.drainExitOutput()
                     deterministicFailure = failureSignature(status)
                 } else {
                     // 健康检查超时：引擎没死是我们主动停的——很可能是慢启动，
                     // 绝不计入崩溃计数（m1.6.4 真机误伤教训）
+                    if (!shouldExitLoop() && !maintenanceStop) {
+                        recordStartupFailure("engine HTTP readiness timeout after ${EngineConfig.HEALTH_TIMEOUT_MS}ms")
+                    }
                     proc.stop()
                 }
             } catch (e: EngineStartException) {

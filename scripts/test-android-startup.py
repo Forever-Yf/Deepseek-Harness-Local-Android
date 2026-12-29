@@ -292,14 +292,14 @@ PATCH_TEXT = "example-local-engine-change"
 
 
 def seed_engine_patch(source_code):
-    """Only use the synthetic account in the signed 599 through 604 upgrade emulator jobs."""
+    """Only use the synthetic account in the signed 599 through 605 upgrade emulator jobs."""
     assert os.environ.get("GITHUB_ACTIONS") == "true" and adb("get-serialno").startswith("emulator-")
     assert adb("shell", "id", "-u") == "0"
-    assert source_code in ("599", "600", "601", "602", "603", "604")
+    assert source_code in ("599", "600", "601", "602", "603", "604", "605")
     assert f"versionCode={source_code} " in adb("shell", "dumpsys", "package", PACKAGE)
     baseline = f"{PATCH_DATA}/files/engine/.runtime-fingerprints-v1.gz"
     has_baseline = adb("shell", f"if test -s {baseline}; then echo yes; else echo no; fi")
-    assert has_baseline == ("yes" if source_code in ("600", "601", "602", "603", "604") else "no"), (source_code, has_baseline)
+    assert has_baseline == ("yes" if source_code in ("600", "601", "602", "603", "604", "605") else "no"), (source_code, has_baseline)
     path = f"{PATCH_DATA}/files/{PATCH_PATH}"
     adb("shell", f"test ! -e {path} && echo {PATCH_TEXT} > {path} && chmod 644 {path}")
     assert adb("shell", "cat", path) == PATCH_TEXT
@@ -320,11 +320,74 @@ def verify_engine_patch(version, source_code, previous_version):
         with zipfile.ZipFile(path) as saved:
             assert saved.read(PATCH_PATH) == (PATCH_TEXT + "\n").encode()
             manifest = json.loads(saved.read("manifest.json"))
-            strategy = {"599": "incoming", "600": "installed", "601": "installed", "602": "installed", "603": "installed", "604": "installed"}[source_code]
+            strategy = {"599": "incoming", "600": "installed", "601": "installed", "602": "installed", "603": "installed", "604": "installed", "605": "installed"}[source_code]
             assert manifest["source"] == previous_version and manifest["target"] == version
             assert manifest["comparedTo"] == strategy, (source_code, manifest["comparedTo"])
             assert all(name == "manifest.json" or name.startswith("engine/") for name in saved.namelist())
     print(f"PASS preserved a {source_code} local engine edit without activating it ({strategy})", flush=True)
+
+
+def verify_cold_start_recovery():
+    """Exercise real pre-HTTP failures only on the disposable signed upgrade emulator."""
+    assert os.environ.get("GITHUB_ACTIONS") == "true" and adb("get-serialno").startswith("emulator-")
+    assert adb("shell", "getprop", "ro.kernel.qemu") == "1" and adb("shell", "id", "-u") == "0"
+    root = f"{PATCH_DATA}/files/engine"
+    entry = f"{root}/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
+    saved = f"{PATCH_DATA}/cache/ci-631-original.js"
+    adb("shell", "am", "force-stop", PACKAGE)
+    adb("logcat", "-c")
+    adb("shell", f"test -s {entry} && test ! -e {saved} && cp {entry} {saved}")
+    # Fail once. The next attempt will stay alive without opening a port, so
+    # the log button and the 45 s watchdog can be checked before auto-recovery.
+    exited = "engine stopped before HTTP readiness: exitCode=77"
+    timeout = "engine HTTP readiness timeout after 45000ms"
+    def wait_log(marker, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            lines = adb("logcat", "-d", "-s", "EngineSupervisor", "DshWebView", "AndroidRuntime")
+            assert "Process: app.dsh.mobile," not in lines, "Android app crashed"
+            if marker in lines:
+                return lines
+            time.sleep(0.2)
+        raise AssertionError("Missing startup event: " + marker)
+
+    try:
+        adb("shell", f"echo 'process.exit(77)' > {entry}")
+        adb("shell", "am", "start", "-n", PACKAGE + "/.MainActivity")
+        wait_log(exited, 50)
+        adb("shell", f"echo 'setInterval(() => {{}}, 1000)' > {entry}")
+        wait_log("startup retry visible attempt=", 15)
+        for _ in range(5):
+            buttons = ui_nodes()
+            control = by_id(buttons, "splashLogs")
+            if control is not None and by_id(buttons, "splashMaintenance") is not None:
+                break
+        else:
+            raise AssertionError("Expected recovery controls on the cold-start screen")
+        tap(control)
+        for _ in range(15):
+            if resumed("LogViewerActivity"):
+                break
+            time.sleep(0.4)
+        else:
+            raise AssertionError("Could not open startup diagnostics")
+        adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        wait_log(timeout, 85)
+    finally:
+        # Keep the original inode, mode and SELinux label.
+        adb("shell", f"cat {saved} > {entry} && cmp {saved} {entry} && rm {saved}")
+    lines = wait_log("WebUI finished on :", 90)
+    assert lines.index(exited) < lines.index(timeout) < lines.index("WebUI finished on :")
+    assert lines.count("startup retry visible attempt=") >= 2
+    assert "engine healthy on :" in lines and "plugin health: ok=true" in lines
+    for name in ("boot.log", "engine.log"):
+        for reason in (exited, timeout):
+            assert adb("shell", f"grep -Fq '{reason}' {root}/{name} && echo ok") == "ok"
+    time.sleep(4)
+    assert resumed("MainActivity")
+    assert by_id(ui_nodes(), "splashLogs") is None
+    verify_native_chat()
+    print("PASS cold exit and HTTP timeout: visible recovery, logs, automatic WebUI restart and native chat", flush=True)
 
 
 def main():
@@ -339,7 +402,7 @@ def main():
     original = None
     source_code = os.environ.get("VERIFY_ENGINE_PATCH", "")
     verify_patch = bool(source_code)
-    assert not verify_patch or (previous and source_code in ("599", "600", "601", "602", "603", "604")), "expected signed 599 through 604 APK"
+    assert not verify_patch or (previous and source_code in ("599", "600", "601", "602", "603", "604", "605")), "expected signed 599 through 605 APK"
     if previous:
         from597 = os.environ.get("VERIFY_WORKSPACE_04") == "from597" or verify_patch
         launch((), first=True, legacy=not from597)
@@ -411,6 +474,8 @@ def main():
                     print("PASS", occupied, flush=True)
         finally:
             httpd.shutdown()
+    if source_code == "605":
+        verify_cold_start_recovery()
 
 
 if __name__ == "__main__":
