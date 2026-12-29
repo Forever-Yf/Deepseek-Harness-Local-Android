@@ -436,8 +436,7 @@ def verify_cold_start_recovery():
             if "mResumedActivity:" in x or "topResumedActivity=" in x])
         raise AssertionError("MainActivity lost focus after startup recovery")
     assert not visible_splash_actions(adb("shell", "dumpsys", "activity", "top"))
-    verify_native_chat()
-    print("PASS cold exit and HTTP timeout: visible recovery, logs, automatic WebUI restart and native chat", flush=True)
+    print("PASS cold exit and HTTP timeout: visible recovery, logs and automatic WebUI restart", flush=True)
 
 
 def main():
@@ -508,6 +507,10 @@ def main():
                             verify_workspace_upgrade(original, registry_snapshot(3))
                         if verify_patch:
                             verify_engine_patch(version, source_code, previous_version)
+                        # Opening native chat changes the persisted default. Exercise the
+                        # Web recovery path first, then verify the native handoff.
+                        if source_code == "605":
+                            verify_cold_start_recovery()
                         verify_native_chat()
                     if previous and i == 1:
                         assert adb("shell", f"cat {marker}") == "preserved"
@@ -524,8 +527,6 @@ def main():
                     print("PASS", occupied, flush=True)
         finally:
             httpd.shutdown()
-    if source_code == "605":
-        verify_cold_start_recovery()
 
 
 if __name__ == "__main__":
