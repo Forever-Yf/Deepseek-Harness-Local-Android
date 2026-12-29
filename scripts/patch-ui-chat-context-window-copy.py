@@ -212,8 +212,30 @@ def patch_old_shape(text: str) -> tuple[str, list[str]]:
     return text, applied
 
 
+
+def native_failure_copy(text: str) -> bool:
+    """0.4.1 has its own localized cause, next action and diagnostic details."""
+    import re
+    rule = (
+        r"""["'\x60]?CONTEXT_WINDOW_EXCEEDED["'\x60]?\s*:\s*\{\s*"""
+        r"""cause\s*:\s*["'\x60]contextWindow["'\x60]\s*,\s*"""
+        r"""action\s*:\s*["'\x60]compact["'\x60]\s*,\s*"""
+        r"""diagnostic\s*:\s*(?:!0|true)\s*,?\s*\}"""
+    )
+    if len(re.findall(rule, text)) != 1:
+        return False
+    # Every shipped locale needs the cause and an actionable /compact hint.
+    for key, token in (("message.failure.contextWindow", ""), ("message.failureAction.compact", "/compact")):
+        values = re.findall(r"""["'\x60]""" + re.escape(key) + r"""["'\x60]\s*:\s*(["'\x60])(.+?)\1""", text)
+        if len(values) != len(COPY) or any(token not in v for _, v in values):
+            raise SystemExit(f"Invalid built-in context-window translation: {key}, {len(values)} entries")
+    return "message.failureWithAction" in text
+
+
 def patch_text(text: str) -> tuple[str, list[str]]:
     """按真实产物形态分派。认不出形态就红，不猜。"""
+    if native_failure_copy(text):
+        return text, ["verified upstream localized overflow and /compact action"]
     if KEY in text:
         return text, ["already-patched"]
     if NEW_FM_OLD in text:

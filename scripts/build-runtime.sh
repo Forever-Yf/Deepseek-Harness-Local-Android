@@ -95,8 +95,8 @@ if got != want:
 PY
 
   # 补丁标记（Gradle 只校验，不现场打）
-  python3 - "$zip" <<'PY'
-import re, sys, zipfile
+  python3 - "$zip" "$SCRIPT_DIR" <<'PY'
+import re, sys, zipfile, runpy
 z = zipfile.ZipFile(sys.argv[1])
 def text(name):
     return z.read(name).decode("utf-8", "replace") if name in z.namelist() else ""
@@ -198,7 +198,8 @@ if "[diagnostics: script tags: " not in cm:
     )
 # 2026-12-14（issue #108 第二项）：上下文超限时的可操作提示。
 ui = text("lib/node_modules/@deepseek-ai/dsh-client-ui-chat/lib/client.js")
-if "message.failure.contextWindowExceeded" not in ui:
+native_copy = runpy.run_path(sys.argv[2] + "/patch-ui-chat-context-window-copy.py")["native_failure_copy"]
+if "message.failure.contextWindowExceeded" not in ui and not native_copy(ui):
     raise SystemExit(
         "runtime lacks ui-chat context-window copy patch (issue #108 第二项未修): "
         "run scripts/patch-ui-chat-context-window-copy.py against the runtime",
