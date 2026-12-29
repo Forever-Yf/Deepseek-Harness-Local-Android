@@ -120,14 +120,19 @@ check("D1 有 socketsAlive 健康标记", "socketsAlive" in dns)
 check("D2 currentPort 同时判 running 与 socketsAlive",
       re.search(r"fun currentPort\(\)[^\n]*running\.get\(\)\s*&&\s*socketsAlive\.get\(\)", dns) is not None)
 start_block = re.search(r"fun start\([^\n]*\): Int \{([\s\S]*?)\n    /\*\*", dns)
-check("D3 start 仅在 socket 和监听循环健康时复用端口，否则停止并重绑",
+check("D3 start 仅在 socket 和监听循环健康、探测有效时复用端口，否则停止并重绑",
       start_block is not None and re.search(
           r"if \(running\.get\(\) && port > 0\) \{\s*"
-          r"if \(socketsAlive\.get\(\) && loopAlive\.get\(\)\) return port"
+          r"if \(currentPort\(\) > 0\) return port"
           r"[\s\S]*?\bcloseListeners\(\)", start_block.group(1)) is not None
-      and "wanted.set(true)" in start_block.group(1)
+      and 0 <= start_block.group(1).find("wanted.set(true)") < start_block.group(1).find("startWatchdog()") < start_block.group(1).find("LinuxDnsListener.bind(")
+      and "socketsAlive.get() && loopAlive.get()" in dns.split("fun currentPort()", 1)[1].split("else 0", 1)[0]
+      and "server?.isClosed == false && udp?.isClosed == false" in dns
+      and "lastProbeOkAt.get() in 0L..PROBE_FRESH_MS" in dns
       and re.search(r"fun stop\(\) \{\s*wanted.set\(false\)\s*closeListeners\(\)", dns)
       and "while (wanted.get())" in dns
+      and "observed != generation.get()" in dns
+      and "private fun closeListeners()" in dns
       and "running.set(false)" in dns.split("private fun closeListeners()", 1)[1].split("\n    }", 1)[0])
 for name, loop, operation in (("D4", "acceptLoop", "ss.accept()"),
                               ("D5", "udpLoop", "us.receive(pkt)")):

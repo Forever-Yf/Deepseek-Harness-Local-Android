@@ -91,6 +91,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify engine version selection and Android startup driver
+        run: python3 -m unittest -v scripts.test_build_runtime_version scripts.test_android_startup_driver
+
       - name: 计算本地 runtime 脚本指纹
         id: local
         run: echo "sha=$(python3 scripts/runtime-inputs-sha.py .)" >> "$GITHUB_OUTPUT"
