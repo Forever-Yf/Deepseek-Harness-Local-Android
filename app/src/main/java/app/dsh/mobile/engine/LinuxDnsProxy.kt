@@ -178,6 +178,7 @@ object LinuxDnsProxy {
 
     /** 看门狗扫描间隔。20s 足够早地发现问题，又不会频繁占用一次 socket 往返。 */
     private const val WATCHDOG_INTERVAL_MS = 20_000L
+    private const val PROBE_FRESH_MS = WATCHDOG_INTERVAL_MS * 3
 
     /** 探针单次等待上限。走过回环 + 一次本地应答，1s 都嫌多；给 3s 容忍调度抖动。 */
     private const val PROBE_TIMEOUT_MS = 3_000
@@ -341,7 +342,7 @@ object LinuxDnsProxy {
         // start() 还在直接返回 port。healthCheck() 无副作用（只是 state 查询），
         // 放在幂等判据里代价可以忽略。
         if (running.get() && port > 0) {
-            if (socketsAlive.get() && loopAlive.get()) return port
+            if (currentPort() > 0) return port
             log(
                 'w',
                 "listener is dead (running=$running, port=$port, socketsAlive=${socketsAlive.get()}, " +
@@ -365,7 +366,8 @@ object LinuxDnsProxy {
             socketsAlive.set(true)
             loopAlive.set(true)
             probeFails.set(0)
-            lastProbeOkAt.set(0)
+            // Give the new listener a grace period until the first watchdog tick.
+            lastProbeOkAt.set(System.currentTimeMillis())
 
             val myGen = generation.incrementAndGet()
             thread(name = "dns-tcp", isDaemon = true) { acceptLoop(ssFinal, myGen) }
@@ -410,7 +412,11 @@ object LinuxDnsProxy {
      * 而所有日志都显示代理「在跑」。返回 0 会让调用方不带该变量、
      * 或触发一次 [start] 重绑。
      */
-    fun currentPort(): Int = if (running.get() && socketsAlive.get() && loopAlive.get()) port else 0
+    @Synchronized
+    fun currentPort(): Int = if (running.get() && socketsAlive.get() && loopAlive.get() &&
+        server?.isClosed == false && udp?.isClosed == false &&
+        System.currentTimeMillis() - lastProbeOkAt.get() in 0L..PROBE_FRESH_MS
+    ) port else 0
 
     // ==================== 看门狗 ====================
 
@@ -430,7 +436,7 @@ object LinuxDnsProxy {
                 while (wanted.get()) {
                     Thread.sleep(WATCHDOG_INTERVAL_MS)
                     val observed = generation.get()
-                    val listening = running.get()
+                    val listening = running.get() && socketsAlive.get()
                     val ok = listening && runCatching { probeOnce() }.getOrDefault(false)
                     synchronized(this@LinuxDnsProxy) {
                         if (!wanted.get() || observed != generation.get()) return@synchronized

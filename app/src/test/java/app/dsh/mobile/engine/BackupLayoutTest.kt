@@ -45,6 +45,17 @@ class BackupLayoutTest {
         file.outputStream().use { DataExport.exportTo(dirs, it, "test", "test", node = verificationNode(), cacheDir = tmp.root) }
     }
 
+    @Test fun legacyTrashIsSkippedBeforeSessionValidationWithoutHidingProjectFiles() {
+        val deleted = "sessions/.trash-old/gone/session.v4.jsonl.zstd"
+        val kept = "workspaces/project/.trash-old/note.txt"
+        val zip = archive(deleted to "discarded partial log", kept to "keep")
+        val result = DataExport.importFrom(layout(), zip)
+        assertEquals(0, result.sessionFiles)
+        assertEquals(listOf(deleted), result.skipped)
+        assertFalse(home.resolve("sessions/.trash-old").exists())
+        assertEquals("keep", home.resolve(kept).readText())
+    }
+
     @Test fun registryReplacedAfterScanIsExportedAsACompleteFile() {
         val dirs = layout()
         val initial = """{"global":{"workspaceIds":[]},"tables":{"workspaces":{}}}"""

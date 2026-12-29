@@ -56,6 +56,34 @@ class LinuxDnsListenerTest {
         LinuxDnsListener.bind(0, port).use { assertEquals(port, it.port) }
     }
 
+    @Test fun staleOrClosedListenersCannotPublishAPortAndRestartRetainsThePort() {
+        val proxy = LinuxDnsProxy
+        fun field(name: String) = proxy.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(proxy)
+        try {
+            val port = proxy.start()
+            assertTrue(port > 0)
+            assertEquals(port, proxy.currentPort())
+            synchronized(proxy) {
+                val last = field("lastProbeOkAt") as java.util.concurrent.atomic.AtomicLong
+                last.set(System.currentTimeMillis() - 61_000L)
+                assertEquals(0, proxy.currentPort())
+                assertEquals(port, proxy.start())
+                assertEquals(port, proxy.currentPort())
+                // While this lock is held, neither listener thread can mark its own failure.
+                (field("server") as ServerSocket).close()
+                assertEquals(0, proxy.currentPort())
+                assertEquals(port, proxy.start())
+                (field("udp") as DatagramSocket).close()
+                assertEquals(0, proxy.currentPort())
+                assertEquals(port, proxy.start())
+            }
+            assertEquals(port, proxy.currentPort())
+        } finally {
+            proxy.stop()
+        }
+        assertEquals(0, proxy.currentPort())
+    }
+
     @Test fun interruptedRebindKeepsInterruptAndPublishedPort() {
         DatagramSocket(0, host).use { blocker ->
             val busy = blocker.localPort

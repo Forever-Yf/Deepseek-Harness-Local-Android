@@ -3,6 +3,7 @@ package app.dsh.mobile.ui
 import app.dsh.mobile.engine.LinuxRootfsCatalog
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.content.Intent
 import android.graphics.drawable.GradientDrawable
 import android.os.SystemClock
 import android.view.Gravity
@@ -10,9 +11,12 @@ import android.view.View
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.TextView
+import app.dsh.mobile.LogViewerActivity
+import app.dsh.mobile.MaintenanceActivity
 import app.dsh.mobile.R
 import app.dsh.mobile.engine.BootTrace
 import app.dsh.mobile.engine.EngineModeSelector
+import app.dsh.mobile.engine.EngineSupervisor
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.progressindicator.CircularProgressIndicator
 import java.util.Locale
@@ -60,6 +64,10 @@ class SplashController(
     private val percent = view<TextView>(R.id.splashPercent)
     private val detail = view<TextView>(R.id.splashDetail)
     private val toggle = view<TextView>(R.id.splashToggle)
+    private val logs = view<View>(R.id.splashLogs)
+    private val maintenance = view<View>(R.id.splashMaintenance)
+    private var pendingRetry: EngineSupervisor.State.Backoff? = null
+    private var retryAt = 0L
     private val stepsPanel = view<View>(R.id.splashStepsPanel)
     private val steps = view<TextView>(R.id.splashSteps)
 
@@ -90,14 +98,14 @@ class SplashController(
     /**
      * 兜底看门狗：任何加载路径异常都不能让遮罩永久吞掉触摸（issue #17）。
      *
-     * 45 秒起算；期间只要引擎仍处于 Installing/Starting 就每 15 秒续期，
-     * 最多 20 次（约 5 分钟）。超过就强制收起 —— 用户宁愿看到一块空白
-     * WebView，也不愿看到一个永远转圈的遮罩点不动。
+     * 45 秒起算，安装、启动或重试期间每 15 秒续期，最多 20 次。
+     * 超时仍未就绪时提供日志和维护入口，不露出预热空白页。
      */
     private val watchdog = object : Runnable {
         override fun run() {
             if (disposed || closing) return
             if (isBusy() && watchdogExtensions < 20) {
+                showRecoveryActions()
                 watchdogExtensions++
                 root.postDelayed(this, 15_000L)
             } else {
@@ -140,6 +148,12 @@ class SplashController(
         stepsPanel.visibility = View.GONE
         toggle.setText(R.string.splash_show_steps)
 
+        logs.setOnClickListener {
+            if (!disposed && !closing) activity.startActivity(Intent(activity, LogViewerActivity::class.java))
+        }
+        maintenance.setOnClickListener {
+            if (!disposed && !closing) activity.startActivity(Intent(activity, MaintenanceActivity::class.java))
+        }
         toggle.setOnClickListener {
             if (disposed || closing) return@setOnClickListener
             expanded = !expanded
@@ -182,13 +196,32 @@ class SplashController(
         }
     }
 
+    fun showRecoveryActions() {
+        if (disposed || closing) return
+        view<View>(R.id.splashScroll).visibility = View.VISIBLE
+        logs.visibility = View.VISIBLE
+        maintenance.visibility = View.VISIBLE
+    }
+
+    /** Keep diagnostics reachable through the next attempt, but clear its countdown. */
+    fun setRetry(state: EngineSupervisor.State.Backoff?) {
+        if (disposed || closing || pendingRetry == state) return
+        pendingRetry = state
+        if (state != null) {
+            retryAt = SystemClock.uptimeMillis() + state.delayMs
+            showRecoveryActions()
+        }
+        render(BootTrace.snapshot.value)
+    }
+
     /** 渲染一帧。UI 线程调用。 */
     fun render(rawSnapshot: BootTrace.Snapshot) {
         if (disposed || closing) return
         val snapshot = snapshotForDisplay(rawSnapshot)
         renderMode()
 
-        val stage = snapshot.stage
+        val pending = pendingRetry
+        val stage = if (pending != null) BootTrace.Stage.STARTING else snapshot.stage
         val install = snapshot.install
         val failed = stage == BootTrace.Stage.FAILED
 
@@ -212,7 +245,7 @@ class SplashController(
         // 耗时行：只在文本真的变化时 setText，避免每帧重排
         val elapsedText = activity.getString(
             R.string.splash_ui_elapsed,
-            formatSeconds(snapshot.elapsedMs()),
+            formatSeconds(if (pending != null) SystemClock.uptimeMillis() - shownAt else snapshot.elapsedMs()),
         )
         if (elapsedText != lastElapsedText) {
             lastElapsedText = elapsedText
@@ -254,6 +287,11 @@ class SplashController(
 
         // 明细行：失败原因 > 文件/字节数 > 当前阶段 > 复用提示
         val detailText = when {
+            pending != null -> activity.getString(
+                R.string.status_backoff,
+                ((retryAt - SystemClock.uptimeMillis()).coerceAtLeast(0L) + 999L) / 1000L,
+                pending.attempt,
+            )
             snapshot.failure != null -> snapshot.failure.take(300)
             transfer && install.totalFiles > 0 -> buildString {
                 append(activity.getString(R.string.splash_files, install.doneFiles, install.totalFiles))
@@ -307,6 +345,8 @@ class SplashController(
         body.animate().cancel()
         ring.visibility = View.INVISIBLE
         toggle.setOnClickListener(null)
+        logs.setOnClickListener(null)
+        maintenance.setOnClickListener(null)
     }
 
     private fun finishHide() {

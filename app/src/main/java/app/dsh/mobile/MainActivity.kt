@@ -1478,6 +1478,11 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 // A local redirect may finish at a different URL than the initial
                 // navigation. Reject late callbacks for another document.
                 if (url != currentMainUrl && url != view.url) return
+                // A page from the failed boot can finish after the supervisor starts retrying.
+                if (!splashDismissed) {
+                    val current = (application as DshApp).supervisor.state.value
+                    if (loadedEngine?.let { sameEngineSession(it, current) } != true) return
+                }
                 if (mainFrameFailed) {
                     retryFailedDocument(view, url)
                     return
@@ -2813,10 +2818,14 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 val state = (application as DshApp).supervisor.state.value
                 waitingUser ||
                     state is EngineSupervisor.State.Installing ||
-                    state is EngineSupervisor.State.Starting
+                    state is EngineSupervisor.State.Starting ||
+                    state is EngineSupervisor.State.Backoff
             },
             snapshotForDisplay = { snapshot -> splashSnapshotForDisplay(snapshot) },
-            onWatchdog = { dismissSplash() },
+            onWatchdog = {
+                if (startupWebReady) dismissSplash()
+                else splashController?.showRecoveryActions()
+            },
             onHidden = {
                 splash = null
                 splashController = null
@@ -2879,7 +2888,8 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 restoreStartupSplash()
                 if (state is EngineSupervisor.State.Idle ||
                     state is EngineSupervisor.State.Installing ||
-                    state is EngineSupervisor.State.Starting || isUsableEngineState(state)
+                    state is EngineSupervisor.State.Starting ||
+                    state is EngineSupervisor.State.Backoff || isUsableEngineState(state)
                 ) return
             }
         }
@@ -3636,6 +3646,11 @@ runCatching { (application as DshApp).supervisor.webUrl() }
             if (state is EngineSupervisor.State.Installing || state is EngineSupervisor.State.Starting)
                 View.VISIBLE else View.GONE
         if (state !is EngineSupervisor.State.Starting) stopStartTicker()
+        // A transient failure must not expose the preheated about:blank document.
+        // The controller is one-shot: retries after a successful load never reopen it.
+        if (!splashDismissed) {
+            splashController?.setRetry(state as? EngineSupervisor.State.Backoff)
+        }
         // 启动遮罩：失败/停止时兜底（不能让用户卡在遮罩里看不到错误）。
         // v1.4.8：阶段文案改由 BootTrace 驱动（renderSplashTrace，订阅 + 秒表），
         // 这里只在「没有启动记录」时给一句静态兜底，避免两套文案互相覆盖。
@@ -3671,7 +3686,11 @@ runCatching { (application as DshApp).supervisor.webUrl() }
                 //   否则退避重试会让它反复弹）。用户关掉后仍可点状态栏再看。
                 FailureDialog.showOnce(this, state)
             }
-            is EngineSupervisor.State.Backoff,
+            is EngineSupervisor.State.Backoff -> {
+                if (!splashDismissed && splash?.visibility == View.VISIBLE) {
+                    logWebView("startup retry visible attempt=${state.attempt}")
+                }
+            }
             is EngineSupervisor.State.Stopped -> dismissSplash()
             else -> Unit
         }

@@ -104,6 +104,7 @@ internal class BackupLayout(
 
     fun resolveInside(name: String, usePublicDefault: Boolean): File? {
         if ('\u0000' in name || '\\' in name) return null
+        if (name.startsWith("sessions/${SessionTrash.LEGACY_PREFIX}")) return null
         if (name == REGISTRY) return registry
         if (name == "workspaces/$DEFAULT/" && usePublicDefault) return publicDefault?.let(::checked)
         val prefix = when {

@@ -8,7 +8,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
-import java.nio.charset.StandardCharsets
+import java.nio.file.StandardCopyOption
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -314,8 +314,11 @@ object ChatWiper {
     private fun writeAtomically(file: File, root: JSONObject) {
         val tmp = File.createTempFile(".workspace.json.wipe-tmp-", ".json", file.parentFile)
         try {
-            tmp.writeText(root.toString(2) + "\n", StandardCharsets.UTF_8)
-            if (!tmp.renameTo(file)) throw IOException("Cannot update workspace registry")
+            tmp.outputStream().use { out ->
+                out.write((root.toString(2) + "\n").encodeToByteArray(throwOnInvalidSequence = true))
+                out.fd.sync()
+            }
+            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } finally {
             tmp.delete()
         }

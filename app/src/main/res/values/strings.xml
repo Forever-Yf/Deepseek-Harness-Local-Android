@@ -17,8 +17,8 @@
     <string name="status_healthy">Engine ready</string>
     <string name="status_plugin_recovered">Recovered: disabled broken plugin %1$s · engine ready</string>
     <string name="status_safe_mode">Safe mode: plugin configs quarantined, engine running with an empty config (workspaces and sessions unaffected)</string>
-    <string name="status_backoff">Process exited unexpectedly, restarting in %1$d s (attempt %2$d)</string>
-    <string name="status_backoff_hint">Engine exited: %1$s - restarting in %2$d s (attempt #%3$d)</string>
+    <string name="status_backoff">Engine not ready. Retrying in %1$d s (attempt %2$d)</string>
+    <string name="status_backoff_hint">%1$s · Retrying in %2$d s (attempt %3$d)</string>
     <string name="status_failed">Start failed: %1$s</string>
     <string name="btn_restart">Restart</string>
     <string name="btn_start_engine">Start engine</string>

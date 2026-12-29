@@ -17,8 +17,8 @@
     <string name="status_healthy">引擎已就绪</string>
     <string name="status_plugin_recovered">已恢复：已停用故障插件 %1$s · 引擎已就绪</string>
     <string name="status_safe_mode">安全模式：插件配置已隔离归档，引擎以空配置运行（工作区与会话不受影响）</string>
-    <string name="status_backoff">进程异常退出，%1$d 秒后自动重启（第 %2$d 次）</string>
-    <string name="status_backoff_hint">进程异常退出：%1$s · %2$d 秒后自动重启（第 %3$d 次）</string>
+    <string name="status_backoff">引擎尚未就绪，%1$d 秒后重试（第 %2$d 次）</string>
+    <string name="status_backoff_hint">%1$s · %2$d 秒后重试（第 %3$d 次）</string>
     <string name="status_failed">启动失败：%1$s</string>
     <string name="btn_restart">重启</string>
     <string name="btn_start_engine">启动引擎</string>

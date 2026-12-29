@@ -12,7 +12,23 @@ controller = (root / 'app/src/main/java/app/dsh/mobile/ui/SplashController.kt').
 dialog = (root / 'app/src/main/java/app/dsh/mobile/FailureDialog.kt').read_text(encoding='utf-8')
 themed = (root / 'app/src/main/java/app/dsh/mobile/ThemedActivity.kt').read_text(encoding='utf-8')
 main_layout = (root / 'app/src/main/res/layout/activity_main.xml').read_text(encoding='utf-8')
+splash_layout = (root / 'app/src/main/res/layout/view_boot_splash.xml').read_text(encoding='utf-8')
+splash_states = text.split('private fun render(state:', 1)[-1].split('statusBar.text = when', 1)[0]
+retry_branch = splash_states.split('is EngineSupervisor.State.Backoff -> {', 1)[-1].split(
+    'is EngineSupervisor.State.Stopped ->', 1)[0]
 checks = {
+    'cold retry keeps the startup UI until the new engine page loads':
+        'splashController?.setRetry(state as? EngineSupervisor.State.Backoff)' in splash_states
+        and 'startup retry visible attempt=' in retry_branch and 'dismissSplash()' not in retry_branch
+        and 'is EngineSupervisor.State.Stopped -> dismissSplash()' in splash_states
+        and 'FailureDialog.showOnce(this, state)' in splash_states
+        and 'sameEngineSession(it, current)' in text.split('if (isPreheatNavigation(url))', 1)[-1].split('dropPreheatHistory()', 1)[0],
+    'backoff survives watchdog and diagnostics remain reachable':
+        'state is EngineSupervisor.State.Backoff' in text.split('isBusy = {', 1)[-1].split('},', 1)[0]
+        and 'else splashController?.showRecoveryActions()' in text
+        and 'R.string.status_backoff' in controller
+        and 'LogViewerActivity::class.java' in controller and 'MaintenanceActivity::class.java' in controller
+        and '@+id/splashLogs' in splash_layout and '@+id/splashMaintenance' in splash_layout,
     'only retain state for an already ready page':
         'override fun onRetainNonConfigurationInstance()' in text
         and 'webPageReady && isUsableEngineState(state)' in text

@@ -17,8 +17,8 @@
     <string name="status_healthy">เอนจินพร้อม</string>
     <string name="status_plugin_recovered">กู้คืนแล้ว: ปิดใช้งานปลั๊กอินที่เสียหาย %1$s · เอนจินพร้อมแล้ว</string>
     <string name="status_safe_mode">เซฟโหมด: การกำหนดค่าปลั๊กอินถูกกักกัน กลไกทำงานโดยมีการกำหนดค่าว่าง (พื้นที่ทำงานและเซสชันไม่ได้รับผลกระทบ)</string>
-    <string name="status_backoff">กระบวนการออกโดยไม่คาดคิด เริ่มต้นใหม่ใน %1$d วินาที (ลอง %2$d)</string>
-    <string name="status_backoff_hint">ออกจากเอนจิน: %1$s - รีสตาร์ทใน %2$d วินาที (ลอง #%3$d)</string>
+    <string name="status_backoff">เอนจินยังไม่พร้อม ลองอีกครั้งใน %1$d วินาที (ครั้งที่ %2$d)</string>
+    <string name="status_backoff_hint">%1$s · ลองอีกครั้งใน %2$d วินาที (ครั้งที่ %3$d)</string>
     <string name="status_failed">การเริ่มต้นล้มเหลว: %1$s</string>
     <string name="btn_restart">รีสตาร์ท</string>
     <string name="btn_start_engine">สตาร์ทเอนจิน</string>

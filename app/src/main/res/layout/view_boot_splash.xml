@@ -208,6 +208,24 @@
                         android:background="?attr/colorOutlineVariant" />
 
                     <com.google.android.material.button.MaterialButton
+                        android:id="@+id/splashLogs"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp"
+                        android:text="@string/setting_view_log"
+                        android:visibility="gone" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/splashMaintenance"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp"
+                        android:text="@string/degraded_open_maintenance"
+                        android:visibility="gone" />
+
+                    <com.google.android.material.button.MaterialButton
                         android:id="@+id/splashToggle"
                         style="@style/Widget.Material3.Button.TextButton"
                         android:layout_width="wrap_content"

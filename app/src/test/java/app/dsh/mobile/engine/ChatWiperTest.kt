@@ -63,6 +63,19 @@ class ChatWiperTest {
         assertEquals(remaining.toSet(), ChatWiper.list(home).items.map { it.sessionId }.toSet())
     }
 
+    @Test fun registryReplacementKeepsTheOldSnapshotReadableAndLeavesNoTempFile() {
+        val original = registry("gone", "kept")
+        stale.save(original)
+        log("gone")
+        stale.inputStream().use { before ->
+            assertEquals(1, ChatWiper.wipe(home, setOf("gone"), "delete"))
+            assertEquals(original, before.bufferedReader().readText())
+        }
+        val row = JSONObject(stale.readText()).getJSONObject("tables").getJSONObject("workspaces").getJSONObject("w")
+        assertEquals(listOf("kept"), WorkspaceRegistrySchema.ids(row, "sessionIds"))
+        assertFalse(stale.parentFile!!.listFiles()!!.any { it.name.startsWith(".workspace.json.wipe-tmp-") })
+    }
+
     @Test fun failedRegistryCommitReturnsFilesAndKeepsTheOriginalIndex() {
         val original = registry("active")
         stale.save(original)

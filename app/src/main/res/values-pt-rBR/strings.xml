@@ -18,8 +18,8 @@
     <string name="status_healthy">Motor pronto</string>
     <string name="status_plugin_recovered">Recuperado: plugin com falha desativado (%1$s) · motor pronto</string>
     <string name="status_safe_mode">Modo de segurança: configurações de plugins em quarentena; motor em execução com uma configuração vazia (espaços de trabalho e sessões não foram afetados)</string>
-    <string name="status_backoff">Processo encerrado inesperadamente; reiniciando em %1$d s (tentativa %2$d)</string>
-    <string name="status_backoff_hint">Motor encerrado: %1$s - reiniciando em %2$d s (tentativa nº %3$d)</string>
+    <string name="status_backoff">Motor ainda não pronto. Nova tentativa em %1$d s (tentativa %2$d)</string>
+    <string name="status_backoff_hint">%1$s · Nova tentativa em %2$d s (tentativa %3$d)</string>
     <string name="status_failed">Falha ao iniciar: %1$s</string>
     <string name="btn_restart">Reiniciar</string>
     <string name="btn_start_engine">Iniciar motor</string>

@@ -20,8 +20,8 @@
     <string name="status_healthy">Engine bereit</string>
     <string name="status_plugin_recovered">Wiederhergestellt: defektes Plugin %1$s deaktiviert · Engine bereit</string>
     <string name="status_safe_mode">Sicherheitsmodus: Plugin-Konfigurationen quarantänisiert, die Engine läuft mit leerer Konfiguration (Workspaces und Sitzungen unberührt)</string>
-    <string name="status_backoff">Prozess wurde unerwartet beendet, Neustart in %1$d s (Versuch %2$d)</string>
-    <string name="status_backoff_hint">Engine beendet: %1$s · Neustart in %2$d s (Versuch #%3$d)</string>
+    <string name="status_backoff">Engine noch nicht bereit. Neuer Versuch in %1$d s (Versuch %2$d)</string>
+    <string name="status_backoff_hint">%1$s · Neuer Versuch in %2$d s (Versuch %3$d)</string>
     <string name="status_failed">Start fehlgeschlagen: %1$s</string>
     <string name="btn_restart">Neustart</string>
     <string name="btn_start_engine">Engine starten</string>

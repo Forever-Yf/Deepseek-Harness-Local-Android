@@ -17,8 +17,8 @@
     <string name="status_healthy">引擎已就緒</string>
     <string name="status_plugin_recovered">已復原：已停用故障的外掛 %1$s · 引擎已就緒</string>
     <string name="status_safe_mode">安全模式：外掛設定已隔離，引擎以空白設定執行（工作區與工作階段不受影響）</string>
-    <string name="status_backoff">程序意外結束，將於 %1$d 秒後重新啟動（第 %2$d 次嘗試）</string>
-    <string name="status_backoff_hint">引擎已結束：%1$s - 將於 %2$d 秒後重新啟動（第 %3$d 次嘗試）</string>
+    <string name="status_backoff">引擎尚未就緒，%1$d 秒後重試（第 %2$d 次）</string>
+    <string name="status_backoff_hint">%1$s · %2$d 秒後重試（第 %3$d 次）</string>
     <string name="status_failed">啟動失敗：%1$s</string>
     <string name="btn_restart">重新啟動</string>
     <string name="btn_start_engine">啟動引擎</string>
